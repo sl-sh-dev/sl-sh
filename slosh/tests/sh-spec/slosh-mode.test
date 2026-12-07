@@ -122,10 +122,32 @@ true
 ## status: 1
 ## stderr: nonempty
 
-#### a compile error falls back to a shell command
+#### a special form is always Lisp
 (car)
-## status: 127
+## status: 1
 ## stderr: nonempty
+
+#### a macro expands once
+(defmacro m () (do (prn :expanded) nil))
+(m)
+## stdout: :expanded
+
+#### a Lisp comment with a paren does not end the form
+(defn f (x) ; returns x)
+  (+ x 1))
+(prn (f 1))
+## stdout:
+#<Lambda>
+2
+
+#### input-mode for colouring
+(prn (input-mode "(cd /tmp && pwd)"))
+(prn (input-mode "(prn 1)"))
+(prn (input-mode "ls -l"))
+## stdout:
+:posix
+:lisp
+:posix
 
 #### only the first form decides
 (prn 1) (nosuch_xyz)

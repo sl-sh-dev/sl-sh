@@ -782,6 +782,7 @@ fn exec_expr_or_run_command(res: &str, status: i32) -> i32 {
                 1
             }
         }
+        Mode::Posix { .. } if mode::only_comments(res) => status,
         Mode::Posix { lisp_error } => {
             let status = run_command(res);
             if status == 127
@@ -827,14 +828,21 @@ fn run_shell_with_stdin() -> i32 {
 fn run_units(mut input: impl BufRead) -> i32 {
     let mut status = 0;
     let mut unit = String::new();
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        let bytes = input.read_line(&mut line).unwrap_or(0);
-        if bytes == 0 {
-            break;
+        // Read bytes, not a String: a line that is not UTF-8 (a Latin-1 comment, say) must not
+        // end the script.
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                eprintln!("{}: error reading input: {err}", shell::shell_name());
+                break;
+            }
         }
-        unit.push_str(&line);
+        unit.push_str(&String::from_utf8_lossy(&line));
         if !mode::input_complete(&unit) {
             continue;
         }

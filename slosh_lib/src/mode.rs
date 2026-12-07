@@ -14,6 +14,7 @@ use compile_state::state::{CompileState, SloshVm, SloshVmTrait};
 use shell::scan::{self, Completeness};
 use sl_compiler::pass1::pass1;
 use sl_compiler::{Reader, compile};
+use slvm::Value;
 
 /// How some text will run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,9 +32,49 @@ pub fn starts_as_lisp(text: &str) -> bool {
     text.trim_start().starts_with('(')
 }
 
-/// Read the text as Lisp and compile its first form, without running anything.  Returns the
-/// error if it fails.  Only the first form is compiled because later forms can depend on it
-/// (a macro it defines, for instance).  Compiling expands macros, which runs the macro code.
+/// True if head (the first item of a list) names a special form or a macro.
+fn special_or_macro(env: &SloshVm, head: Value) -> bool {
+    let (Value::Symbol(i) | Value::Special(i)) = head else {
+        return false;
+    };
+    let Some(slot) = env.global_intern_slot(i) else {
+        return false;
+    };
+    let global = env.get_global(slot);
+    match global {
+        Value::Special(_) => true,
+        Value::Lambda(_) | Value::Closure(_) => {
+            matches!(env.get_heap_property(global, ":macro"), Some(Value::True))
+        }
+        _ => false,
+    }
+}
+
+/// True if some list in form (at any depth) starts with a special form or a macro.
+fn uses_special_or_macro(env: &SloshVm, form: Value) -> bool {
+    match form {
+        Value::Pair(_) | Value::List(_, _) => {
+            if let Some((head, _)) = form.get_pair(env)
+                && special_or_macro(env, head)
+            {
+                return true;
+            }
+            form.iter(env)
+                .collect::<Vec<Value>>()
+                .into_iter()
+                .any(|item| uses_special_or_macro(env, item))
+        }
+        _ => false,
+    }
+}
+
+/// Check that the text is Lisp, without running anything.  Returns the error if it is not.
+///
+/// The text must read as Lisp.  Then its first form is Lisp if it uses a special form or a
+/// macro anywhere (no shell command looks like that), otherwise it must compile.  Forms with
+/// macros are not compiled, because expanding a macro runs its code (and `load` and `comp-time`
+/// run code while compiling).  Only the first form is checked because later forms can depend on
+/// it (a function it defines, for instance).
 pub fn check_lisp(text: &str, env: &mut SloshVm) -> Result<(), String> {
     let reader = Reader::from_string(text.to_string(), env, "", 1, 0);
     let forms: Result<Vec<_>, _> = reader.collect();
@@ -41,6 +82,9 @@ pub fn check_lisp(text: &str, env: &mut SloshVm) -> Result<(), String> {
     let Some(first) = forms.first().copied() else {
         return Ok(());
     };
+    if uses_special_or_macro(env, first) {
+        return Ok(());
+    }
     let line_num = env.line_num();
     let mut state = CompileState::new_state("check", line_num, None);
     pass1(env, &mut state, first).map_err(|err| format!("Compile error: {err}"))?;
@@ -132,17 +176,43 @@ pub fn lisp_balanced(input: &str) -> bool {
     depth <= 0 && !double_quote && block_comment == 0
 }
 
+/// True if every line of shell text is blank or a `#` comment, so there is nothing to run.
+/// (Until the POSIX parser handles comments everywhere, this lets comment lines in scripts and
+/// at the prompt work as in sh.)
+pub fn only_comments(text: &str) -> bool {
+    text.lines().all(|line| {
+        let line = line.trim_start();
+        line.is_empty() || line.starts_with('#')
+    })
+}
+
+/// The first word inside the leading `(` of text (`cd` for `(cd /tmp; ls)`).
+fn first_word(text: &str) -> &str {
+    let rest = text.trim_start().trim_start_matches('(').trim_start();
+    let end = rest
+        .find(|ch: char| ch.is_whitespace() || "()<>;|&\"'`".contains(ch))
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
 /// True if the text is ready to run (the editor runs it on Enter, a piped script runs it as
-/// one unit): Lisp text when its delimiters are balanced or it is a complete shell command,
-/// shell text unless the shell needs more (an open quote, a trailing `|`, a line ending with a
-/// backslash...).  A shell syntax error counts as ready, so the error is shown.
+/// one unit): Lisp text when its delimiters are balanced, shell text unless the shell needs
+/// more (an open quote, a trailing `|`, a line ending with a backslash...).  A shell syntax
+/// error counts as ready, so the error is shown.
+///
+/// A `(` line that is not balanced Lisp but is a complete shell command is ready if its first
+/// word is a command: `(echo a; echo b)` is unbalanced Lisp only because `;` starts a Lisp
+/// comment.  But `(defn f (x) ; returns x)` waits for the rest of the form, since `defn` is not
+/// a command.
 pub fn input_complete(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return true;
     }
     if starts_as_lisp(trimmed) {
-        lisp_balanced(trimmed) || scan::completeness(trimmed) == Completeness::Complete
+        lisp_balanced(trimmed)
+            || (scan::completeness(trimmed) == Completeness::Complete
+                && shell::builtins::is_command(first_word(trimmed)))
     } else {
         // Trailing blanks matter for a line ending in a backslash and a space ("ls \ " is a
         // complete command), so scan the text as typed.
@@ -167,6 +237,22 @@ mod tests {
     }
 
     #[test]
+    fn comments() {
+        assert!(only_comments("# a comment"));
+        assert!(only_comments("  # indented\n\n# two"));
+        assert!(!only_comments("# a\necho b"));
+        assert!(!only_comments("echo # not only"));
+    }
+
+    #[test]
+    fn words() {
+        assert_eq!(first_word("(cd /tmp; ls)"), "cd");
+        assert_eq!(first_word("  ( echo|cat)"), "echo");
+        assert_eq!(first_word("(defn f"), "defn");
+        assert_eq!(first_word("()"), "");
+    }
+
+    #[test]
     fn forced() {
         assert!(forced_lisp("(do (car))"));
         assert!(forced_lisp("  (do\n(prn 1))"));
@@ -188,6 +274,12 @@ mod tests {
         assert!(input_complete("(echo it's)"));
         // A shell syntax error runs (to show the error).
         assert!(input_complete("echo )"));
+        // Unbalanced Lisp (the ; starts a comment) but a complete subshell.
+        assert!(input_complete("(echo a; echo b)"));
+        assert!(input_complete("(cd /; ls)"));
+        // A Lisp comment with a ) in it: wait for the rest of the form.
+        assert!(!input_complete("(defn f (x) ; returns x)"));
+        assert!(input_complete("(defn f (x) ; returns x)\n  (+ x 1))"));
         assert!(input_complete("  (prn 1)\n"));
     }
 }

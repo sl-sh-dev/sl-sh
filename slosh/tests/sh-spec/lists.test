@@ -54,6 +54,13 @@ false && true
 # a comment
 echo after
 ## stdout: after
+## stderr: empty
+
+#### indented comment and a comment with an apostrophe
+  # it's indented
+echo after
+## stdout: after
+## stderr: empty
 
 #### comment after a command
 echo a # comment ; echo b

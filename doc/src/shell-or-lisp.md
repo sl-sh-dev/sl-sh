@@ -9,6 +9,8 @@ as they do in sh or bash, while anything starting with `(` is Lisp.
 - Any other line is a **shell command**, including a line that starts with `$(`.
 - One exception: if a `(` line does not read and compile as Lisp, but is a complete shell
   command, it runs as a shell command. So a pasted subshell such as `(cd src && make)` works.
+  A form that uses a special form (`if`, `def`, `let`, `car`, `+`...) or a macro (`defn`,
+  `when`...) anywhere is always Lisp: no shell command looks like that.
 
 ```
 λ > (prn (+ 1 2))           ; Lisp
@@ -62,18 +64,23 @@ slosh: prnn: command not found
 slosh: this ran as a shell command because it is not valid Lisp: Compile error: ...
 ```
 
-**Compile errors count, not just unknown names.** A call with the wrong number of arguments,
-such as `(car)`, fails to compile, so it also runs as a shell command. Use `(do ...)` to see
-the Lisp error. Errors that happen while the code runs (such as `(car 1)`) are always Lisp
-errors.
+**Only reading and names decide.** A `(` line falls back to the shell when it does not read
+as Lisp, or when it calls something that is not defined (and uses no special form or macro).
+Any other mistake, such as the wrong number of arguments or `(car 1)`, is a Lisp error. Use
+`(do ...)` to see the Lisp error for a line that ran as a shell command.
 
 **Only the first form decides.** For `(prn 1) (nosuch)`, slosh compiles `(prn 1)`, sees valid
 Lisp, and runs the whole line as Lisp. The error from `(nosuch)` is then a Lisp error.
 
-**Checking a line expands its macros.** To decide, slosh compiles the first form, which expands
-any macros in it, and then compiles it again to run it. Syntax colouring does the same check
-as you type, once the parens balance. So a macro whose expansion has side effects (rare) will
-run them more than once.
+**Deciding runs nothing.** To decide, slosh reads the line and, for a form made only of
+function calls, compiles it (without running it). A form with a macro or special form is not
+compiled, so macro code (and `load` or `comp-time`) runs only when the line runs, not while
+slosh decides or while syntax colouring checks the line as you type.
+
+**A Lisp comment that contains `)`.** `(defn f (x) ; returns x)` looks like a complete
+subshell (`;` ends a shell command but starts a Lisp comment). Enter continues the line because
+`defn` is not a command. A `(` line counts as a complete shell command only if its first word
+is a built-in or a program on `PATH`.
 
 **A subshell with an open quote is Lisp.** `(echo it's)` is balanced Lisp, so Enter runs it.
 It is not valid Lisp, but it is not a complete shell command either (the `'` is not closed).
