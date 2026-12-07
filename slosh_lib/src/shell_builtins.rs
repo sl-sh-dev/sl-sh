@@ -3,74 +3,107 @@ use bridge_adapters::add_builtin;
 use bridge_macros::sl_sh_fn;
 use bridge_types::{LooseInt, LooseString};
 use compile_state::state::SloshVm;
-use shell::platform::{FromFileDesc, Platform, Sys};
+use shell::platform::{FileDesc, FromFileDesc, Platform, Sys};
 use slvm::io::HeapIo;
 use slvm::{VMError, VMResult, Value};
-use std::collections::HashSet;
 use std::env;
 use std::fs::File;
 use std::process;
 
 fn sh(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     let mut result = Vec::new();
-    let mut new_regs = Vec::with_capacity(registers.len());
-    new_regs.extend_from_slice(registers);
-    let mut fds_close = HashSet::new();
-    for r in new_regs.iter_mut() {
-        if let Value::Keyword(i) = r {
-            let key = vm.get_interned(*i);
-            if key.ends_with("<") {
-                match Sys::anon_pipe() {
-                    Ok((inp, outp)) => {
-                        let mut key = key.to_string();
-                        key.push_str(&format!("&{inp}"));
-                        fds_close.insert(inp);
-                        *r = vm.alloc_string(key);
-                        let file = HeapIo::from_file(unsafe { File::from_file_desc(outp) });
-                        result.push(vm.alloc_io(file));
-                    }
-                    Err(e) => return Err(VMError::new_compile(format!("sh: pipe failed {e}"))),
-                }
-            }
-            if key.ends_with(">") {
-                match Sys::anon_pipe() {
-                    Ok((inp, outp)) => {
-                        let mut key = key.to_string();
-                        key.push_str(&format!("&{outp}"));
-                        fds_close.insert(outp);
-                        *r = vm.alloc_string(key);
-                        let file = HeapIo::from_file(unsafe { File::from_file_desc(inp) });
-                        file.to_buf_reader().map_err(|e| {
-                            VMError::new_compile(format!("sh: to buf reader failed {e:?}"))
-                        })?;
-                        result.push(vm.alloc_io(file));
-                    }
-                    Err(e) => return Err(VMError::new_compile(format!("sh: pipe failed {e}"))),
-                }
-            }
-        }
+    // The command's ends of the Lisp pipes: closed here once the command has started.
+    let mut fds_close = Vec::new();
+    let status = sh_run(vm, registers, &mut result, &mut fds_close);
+    for fd in fds_close {
+        let _ = Sys::close_fd(fd);
     }
+    let status = status?;
+    if result.is_empty() {
+        Ok(status.into())
+    } else {
+        result.insert(0, status.into());
+        Ok(vm.alloc_vector(result))
+    }
+}
+
+/// Build the command for sh and run it.  A keyword :< :> or :N> becomes a pipe: Lisp gets one
+/// end (pushed on result) and the command the other, as a redirection that moves it into place
+/// (`<&fd-`).  With pipes the command runs in the background (Lisp has to be free to feed and
+/// read it) and the status is its pid.
+fn sh_run(
+    vm: &mut SloshVm,
+    registers: &[Value],
+    result: &mut Vec<Value>,
+    fds_close: &mut Vec<FileDesc>,
+) -> VMResult<i32> {
     let mut command = String::new();
-    for exp in new_regs {
-        match exp {
-            Value::String(h) => command.push_str(vm.get_string(h)),
-            Value::StringConst(i) => command.push_str(vm.get_interned(i)),
-            _ => command.push_str(&exp.display_value(vm)),
+    for reg in registers {
+        let key = match reg {
+            Value::Keyword(i) => vm.get_interned(*i).to_string(),
+            Value::String(h) => {
+                command.push_str(vm.get_string(*h));
+                command.push(' ');
+                continue;
+            }
+            Value::StringConst(i) => {
+                command.push_str(vm.get_interned(*i));
+                command.push(' ');
+                continue;
+            }
+            _ => {
+                command.push_str(&reg.display_value(vm));
+                command.push(' ');
+                continue;
+            }
+        };
+        let input = key.ends_with('<');
+        if !input && !key.ends_with('>') {
+            command.push_str(&format!(":{key} "));
+            continue;
         }
-        command.push(' ');
+        let (read, write) =
+            Sys::anon_pipe().map_err(|e| VMError::new_compile(format!("sh: pipe failed {e}")))?;
+        let (theirs, ours) = if input { (read, write) } else { (write, read) };
+        fds_close.push(theirs);
+        // Ours stays close-on-exec (no command keeps it, so they see EOF when Lisp closes it);
+        // theirs must survive into the command.
+        Sys::set_cloexec(theirs, false)
+            .map_err(|e| VMError::new_compile(format!("sh: pipe failed {e}")))?;
+        let file = HeapIo::from_file(unsafe { File::from_file_desc(ours) });
+        if !input {
+            file.to_buf_reader()
+                .map_err(|e| VMError::new_compile(format!("sh: to buf reader failed {e:?}")))?;
+        }
+        result.push(vm.alloc_io(file));
+        // A redirection after a trailing & still belongs to the command before it.
+        let redirect = format!("{key}&{theirs}- ");
+        let trimmed = command.trim_end();
+        match trimmed.strip_suffix('&') {
+            Some(before) if !before.ends_with('&') => {
+                command = format!("{before} {redirect}& ");
+            }
+            _ => command.push_str(&redirect),
+        }
     }
-    if command.is_empty() {
+    if command.trim().is_empty() {
         return Err(VMError::new_compile("sh: empty command"));
     }
-    let status = SHELL_ENV.with(|jobs_ref| {
+    SHELL_ENV.with(|jobs_ref| {
         let jobs = &mut jobs_ref.borrow_mut();
-        let program = {
+        let mut program = {
             let jobs = &*jobs;
             shell::posix::parse(&command, &|name| jobs.get_alias(name))
         }
         .map_err(|e| VMError::new_compile(format!("sh: {e}")))?;
+        let piped = !result.is_empty();
+        if piped && let Some(last) = program.0.last_mut() {
+            last.background = true;
+        }
         let before = jobs.last_background_pid();
+        jobs.set_stealth_jobs(piped);
         let mut status = shell::posix::exec::run_program(&program, jobs);
+        jobs.set_stealth_jobs(false);
         // The shell gives a background job status 0 (as sh does), but this function is
         // documented to return the job's PID (if one started: not for `false && x &`).
         if program.0.last().is_some_and(|item| item.background)
@@ -79,19 +112,8 @@ fn sh(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         {
             status = pid.into();
         }
-        Ok::<i32, VMError>(status)
-    });
-    // The commands have their copies of the pipe ends given to them (as `<&fd`).
-    for fd in fds_close {
-        let _ = Sys::close_fd(fd);
-    }
-    let fork_res = status?;
-    if result.is_empty() {
-        Ok(fork_res.into())
-    } else {
-        result.insert(0, fork_res.into());
-        Ok(vm.alloc_vector(result))
-    }
+        Ok(status)
+    })
 }
 
 /// Usage: (exit int)

@@ -46,6 +46,8 @@ pub fn parse(text: &str, aliases: Aliases) -> Result<Program> {
 /// A here-document whose body is read after the next newline.
 struct PendingHereDoc {
     id: usize,
+    /// The $(...) nesting it is in: its body follows a newline at the same depth.
+    depth: usize,
     delimiter: String,
     strip_tabs: bool,
     quoted: bool,
@@ -64,6 +66,8 @@ struct Parser<'a> {
     bodies: Vec<Option<Word>>,
     /// The text ends with a line continuation (a backslash-newline outside quotes).
     continued_at_end: bool,
+    /// How many $(...) the parser is inside.
+    depth: usize,
 }
 
 fn is_blank(ch: char) -> bool {
@@ -100,6 +104,7 @@ impl<'a> Parser<'a> {
             pending: Vec::new(),
             bodies: Vec::new(),
             continued_at_end: false,
+            depth: 0,
         }
     }
 
@@ -159,7 +164,11 @@ impl<'a> Parser<'a> {
     /// Consume a newline and read the bodies of the here-documents waiting for it.
     fn newline(&mut self) -> Result<()> {
         self.pos += 1;
-        for heredoc in std::mem::take(&mut self.pending) {
+        let (here, other) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|heredoc| heredoc.depth == self.depth);
+        self.pending = other;
+        for heredoc in here {
             let body = self.heredoc_body(&heredoc)?;
             self.bodies[heredoc.id] = Some(body);
         }
@@ -250,7 +259,24 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> Result<Command> {
-        self.skip_blanks();
+        // Substitute an alias for the command name first: its text can start a subshell.
+        let mut alias_after = None;
+        loop {
+            self.skip_blanks();
+            let start = self.pos;
+            let Some(end) = self.plain_word_end() else {
+                break;
+            };
+            let name = self.text(start, end);
+            self.pos = end;
+            match self.substitute_alias(&name, start) {
+                Some(after) => alias_after = after.or(alias_after),
+                None => {
+                    self.pos = start;
+                    break;
+                }
+            }
+        }
         let start = self.pos;
         let kind = match self.peek() {
             None => return Err(ParseError::Incomplete),
@@ -264,7 +290,7 @@ impl<'a> Parser<'a> {
                 CommandKind::Subshell(program)
             }
             Some(';' | '&' | '|' | ')' | '\n') => return Err(syntax_near(&self.token())),
-            Some(_) => return self.simple_command(start),
+            Some(_) => return self.simple_command(start, alias_after),
         };
         let mut redirects = Vec::new();
         loop {
@@ -285,20 +311,34 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The end of the word here if it is plain text (no quotes, $, ` or \\), else None.
+    fn plain_word_end(&self) -> Option<usize> {
+        let mut end = self.pos;
+        while let Some(&ch) = self.chars.get(end) {
+            if is_word_end(ch) {
+                break;
+            }
+            if matches!(ch, '\'' | '"' | '\\' | '$' | '`') {
+                return None;
+            }
+            end += 1;
+        }
+        (end > self.pos).then_some(end)
+    }
+
     /// The text of the next word (for an error message).
     fn word_text(&mut self) -> Result<String> {
         let start = self.pos;
-        self.word()?;
+        self.word(false)?;
         Ok(self.text(start, self.pos))
     }
 
-    fn simple_command(&mut self, start: usize) -> Result<Command> {
+    /// A simple command from start.  alias_after: the end of an alias's text that ended with a
+    /// blank (the word after it is checked for an alias too).
+    fn simple_command(&mut self, start: usize, mut alias_after: Option<usize>) -> Result<Command> {
         let mut assigns = Vec::new();
         let mut words: Vec<Word> = Vec::new();
         let mut redirects = Vec::new();
-        // After an alias whose text ends with a blank, the next word is checked for an alias
-        // too (the end of the alias text).
-        let mut alias_after: Option<usize> = None;
         loop {
             self.skip_blanks();
             if let Some(redirect) = self.redirect()? {
@@ -311,10 +351,16 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
             let word_start = self.pos;
-            let word = self.word()?;
+            // A tilde after = is expanded in an assignment, and in the arguments of the
+            // declaration built-ins (export NAME=~/x).
+            let assignment_place = words.is_empty()
+                || words.len() == 1
+                    && matches!(words[0].as_literal(), Some("export" | "readonly" | "local"));
+            let word = self.word(assignment_place)?;
             let after_alias = alias_after.is_some_and(|end| word_start >= end);
             if (words.is_empty() || after_alias)
-                && let Some(end) = self.substitute_alias(&word, word_start)
+                && let Some(name) = word.as_literal().map(str::to_string)
+                && let Some(end) = self.substitute_alias(&name, word_start)
             {
                 alias_after = end.or(alias_after);
                 continue;
@@ -341,8 +387,7 @@ impl<'a> Parser<'a> {
     /// If word is an alias name (unquoted, and not inside its own substitution), replace it in
     /// the text with the alias's value.  Returns None if it is not an alias, else Some with the
     /// end of the alias text if it ends with a blank (so the next word is checked too).
-    fn substitute_alias(&mut self, word: &Word, start: usize) -> Option<Option<usize>> {
-        let name = word.as_literal()?;
+    fn substitute_alias(&mut self, name: &str, start: usize) -> Option<Option<usize>> {
         self.active_aliases.retain(|(_, end)| *end > start);
         if self.active_aliases.iter().any(|(active, _)| active == name) {
             return None;
@@ -352,9 +397,15 @@ impl<'a> Parser<'a> {
         let value: Vec<char> = value.chars().collect();
         let len = value.len();
         let removed = self.pos - start;
+        let old_end = self.pos;
         self.chars.splice(start..self.pos, value);
         for (_, end) in self.active_aliases.iter_mut() {
-            *end = *end + len - removed;
+            // Ends after the replaced word move with the text; one inside it ends here.
+            *end = if *end >= old_end {
+                *end + len - removed
+            } else {
+                (*end).min(start)
+            };
         }
         self.active_aliases.push((name.to_string(), start + len));
         self.pos = start;
@@ -400,18 +451,19 @@ impl<'a> Parser<'a> {
         if self.peek().is_none_or(is_word_end) {
             return Err(syntax_near(&self.token()));
         }
-        let target = self.word()?;
+        let target = self.word(false)?;
         let target = if matches!(op, RedirOp::HereDoc | RedirOp::HereDocTabs) {
             let id = self.bodies.len();
             self.bodies.push(None);
             self.pending.push(PendingHereDoc {
                 id,
+                depth: self.depth,
                 delimiter: literal_text(&target),
                 strip_tabs: op == RedirOp::HereDocTabs,
                 quoted: target
                     .0
                     .iter()
-                    .any(|part| !matches!(part, WordPart::Lit(_))),
+                    .any(|part| matches!(part, WordPart::Quoted(_) | WordPart::DQuoted(_))),
             });
             Word(vec![WordPart::Lit(id.to_string())])
         } else {
@@ -420,12 +472,14 @@ impl<'a> Parser<'a> {
         Ok(Some(Redirect { fd, op, target }))
     }
 
-    /// Read a word (the caller has checked that one starts here).
-    fn word(&mut self) -> Result<Word> {
+    /// Read a word (the caller has checked that one starts here).  assignment_place: a word that
+    /// starts with NAME= is an assignment, where a tilde after the first = or a : is expanded.
+    fn word(&mut self, assignment_place: bool) -> Result<Word> {
         let mut parts = Vec::new();
         let mut lit = String::new();
-        // NAME= at the start: a tilde after = or : is expanded, as in an assignment.
         let mut assign_like = false;
+        // The length of lit just after the first = of NAME=.
+        let mut value_start = None;
         while let Some(ch) = self.peek() {
             if is_word_end(ch) {
                 break;
@@ -451,9 +505,9 @@ impl<'a> Parser<'a> {
                     WordPart::DQuoted(self.dquoted(false)?)
                 }
                 '$' => self.dollar(false)?,
-                '`' => self.backquote()?,
+                '`' => self.backquote(false)?,
                 '~' if (parts.is_empty() && lit.is_empty())
-                    || (assign_like && (lit.ends_with('=') || lit.ends_with(':'))) =>
+                    || (assign_like && (Some(lit.len()) == value_start || lit.ends_with(':'))) =>
                 {
                     match self.tilde(assign_like) {
                         Some(part) => part,
@@ -467,7 +521,8 @@ impl<'a> Parser<'a> {
                 _ => {
                     self.pos += 1;
                     lit.push(ch);
-                    if ch == '=' && parts.is_empty() && !assign_like {
+                    if ch == '=' && assignment_place && parts.is_empty() && value_start.is_none() {
+                        value_start = Some(lit.len());
                         assign_like = lit[..lit.len() - 1]
                             .chars()
                             .next()
@@ -505,7 +560,7 @@ impl<'a> Parser<'a> {
     fn tilde(&mut self, assign_like: bool) -> Option<WordPart> {
         let mut end = self.pos + 1;
         while let Some(&ch) = self.chars.get(end) {
-            if ch == '/' || is_word_end(ch) || (assign_like && ch == ':') {
+            if ch == '/' || ch == '}' || is_word_end(ch) || (assign_like && ch == ':') {
                 break;
             }
             if !(is_name_char(ch) || ch == '.' || ch == '-') {
@@ -555,7 +610,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 '$' => self.dollar(true)?,
-                '`' => self.backquote()?,
+                '`' => self.backquote(true)?,
                 _ => {
                     text.push(ch);
                     self.pos += 1;
@@ -587,18 +642,21 @@ impl<'a> Parser<'a> {
         };
         Ok(match self.peek() {
             Some('(') if self.peek_at(1) == Some('(') => {
+                let start = self.pos;
                 self.pos += 2;
-                self.arithmetic()?
+                match self.arithmetic() {
+                    // $((cmd) ...) is a command substitution of a subshell, as in bash.
+                    Err(ParseError::Syntax(_)) => {
+                        self.pos = start;
+                        self.command_subst()?
+                    }
+                    result => result?,
+                }
             }
-            Some('(') => {
-                self.pos += 1;
-                let program = self.program(Some(')'))?;
-                self.pos += 1;
-                WordPart::CmdSubst(program)
-            }
+            Some('(') => self.command_subst()?,
             Some('{') => {
                 self.pos += 1;
-                self.brace_param()?
+                self.brace_param(dquoted)?
             }
             Some('\'') if !dquoted => {
                 self.pos += 1;
@@ -623,6 +681,16 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// $( program ) from the (.
+    fn command_subst(&mut self) -> Result<WordPart> {
+        self.pos += 1;
+        self.depth += 1;
+        let program = self.program(Some(')'));
+        self.depth -= 1;
+        self.pos += 1;
+        Ok(WordPart::CmdSubst(program?))
+    }
+
     /// $(( expression )) after the $((: the text up to the matching )).
     fn arithmetic(&mut self) -> Result<WordPart> {
         let start = self.pos;
@@ -637,6 +705,7 @@ impl<'a> Parser<'a> {
                     self.pos += 2;
                     return Ok(WordPart::Arith(expr));
                 }
+                Some(')') if self.peek_at(1).is_none() => return Err(ParseError::Incomplete),
                 Some(')') => return Err(syntax_near(")")),
                 _ => {}
             }
@@ -644,8 +713,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// ${...} after the ${.
-    fn brace_param(&mut self) -> Result<WordPart> {
+    /// ${...} after the ${.  dquoted: it is inside "...".
+    fn brace_param(&mut self, dquoted: bool) -> Result<WordPart> {
         let bad = || ParseError::Syntax("bad substitution".to_string());
         let length = self.peek() == Some('#') && self.peek_at(1).is_some_and(|ch| ch != '}');
         if length {
@@ -684,7 +753,9 @@ impl<'a> Parser<'a> {
                 return Err(bad());
             }
             self.pos += op.len();
-            Some((op.to_string(), self.brace_word()?))
+            // In "${x-word}" the word follows "..." rules (in a pattern, quotes still quote).
+            let dquoted = dquoted && !op.starts_with(['#', '%']);
+            Some((op.to_string(), self.brace_word(dquoted)?))
         };
         if self.peek() != Some('}') {
             return Err(ParseError::Incomplete);
@@ -698,22 +769,32 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// The word in ${name<op>word}: up to the closing }, with blanks as part of it.
-    fn brace_word(&mut self) -> Result<Word> {
+    /// The word in ${name<op>word}: up to the closing }, with blanks as part of it.  dquoted:
+    /// inside "...", where ' is an ordinary character and \ quotes only $ ` " \ and }.
+    fn brace_word(&mut self, dquoted: bool) -> Result<Word> {
         let mut parts = Vec::new();
         let mut lit = String::new();
         loop {
             let part = match self.peek() {
                 None => return Err(ParseError::Incomplete),
                 Some('}') => break,
+                Some('\\') if self.peek_at(1) == Some('\n') => {
+                    self.pos += 2;
+                    continue;
+                }
                 Some('\\') => match self.peek_at(1) {
                     None => return Err(ParseError::Incomplete),
-                    Some(ch) => {
+                    Some(ch) if !dquoted || matches!(ch, '$' | '`' | '"' | '\\' | '}') => {
                         self.pos += 2;
                         WordPart::Quoted(ch.to_string())
                     }
+                    Some(_) => {
+                        self.pos += 1;
+                        lit.push('\\');
+                        continue;
+                    }
                 },
-                Some('\'') => {
+                Some('\'') if !dquoted => {
                     self.pos += 1;
                     WordPart::Quoted(self.until('\'')?)
                 }
@@ -721,8 +802,18 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     WordPart::DQuoted(self.dquoted(false)?)
                 }
-                Some('$') => self.dollar(false)?,
-                Some('`') => self.backquote()?,
+                Some('$') => self.dollar(dquoted)?,
+                Some('`') => self.backquote(dquoted)?,
+                Some('~') if !dquoted && parts.is_empty() && lit.is_empty() => {
+                    match self.tilde(false) {
+                        Some(part) => part,
+                        None => {
+                            self.pos += 1;
+                            lit.push('~');
+                            continue;
+                        }
+                    }
+                }
                 Some(ch) => {
                     lit.push(ch);
                     self.pos += 1;
@@ -801,16 +892,19 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `...` after the opening backquote: a backslash quotes only $ ` and \, then the text is
-    /// parsed as a program.
-    fn backquote(&mut self) -> Result<WordPart> {
+    /// `...` at the opening backquote: a backslash quotes only $ ` and \ (and " inside "..."),
+    /// then the text is parsed as a program.
+    fn backquote(&mut self, dquoted: bool) -> Result<WordPart> {
         self.pos += 1;
         let mut text = String::new();
         loop {
             match self.peek() {
                 None => return Err(ParseError::Incomplete),
                 Some('`') => break,
-                Some('\\') if matches!(self.peek_at(1), Some('$' | '`' | '\\')) => {
+                Some('\\')
+                    if matches!(self.peek_at(1), Some('$' | '`' | '\\'))
+                        || dquoted && self.peek_at(1) == Some('"') =>
+                {
                     text.push(self.peek_at(1).unwrap_or_default());
                     self.pos += 2;
                     continue;
@@ -839,9 +933,26 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             let mut line = self.text(start, self.pos);
-            let at_end = self.peek().is_none();
+            let mut at_end = self.peek().is_none();
             if !at_end {
                 self.pos += 1;
+            }
+            // In a body that is expanded, a backslash-newline joins lines before the delimiter
+            // is looked for.
+            while !heredoc.quoted
+                && !at_end
+                && line.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 1
+            {
+                line.pop();
+                let start = self.pos;
+                while self.peek().is_some_and(|ch| ch != '\n') {
+                    self.pos += 1;
+                }
+                line.push_str(&self.text(start, self.pos));
+                at_end = self.peek().is_none();
+                if !at_end {
+                    self.pos += 1;
+                }
             }
             if heredoc.strip_tabs {
                 line = line.trim_start_matches('\t').to_string();
@@ -858,9 +969,22 @@ impl<'a> Parser<'a> {
         if heredoc.quoted {
             return Ok(Word(vec![WordPart::Quoted(body)]));
         }
+        // The body is complete, so an unfinished $( or ` in it is a syntax error.
         let mut parser = Parser::new(&body, self.aliases);
-        let parts = parser.dquoted(true)?;
-        Ok(Word(vec![WordPart::DQuoted(parts)]))
+        let word = parser.dquoted(true).and_then(|parts| {
+            let mut word = Word(vec![WordPart::DQuoted(parts)]);
+            if !parser.pending.is_empty() {
+                return Err(ParseError::Incomplete);
+            }
+            parser.fill_heredocs_word(&mut word)?;
+            Ok(word)
+        });
+        word.map_err(|err| match err {
+            ParseError::Incomplete => {
+                ParseError::Syntax("unexpected end of file in a here-document".into())
+            }
+            err => err,
+        })
     }
 
     /// Put the here-document bodies into their redirections.
@@ -1112,6 +1236,65 @@ mod tests {
     }
 
     #[test]
+    fn review_cases() {
+        let parse_ok =
+            |text: &str| parse(text, &no_aliases).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+        // In "${x-word}" a ' is an ordinary character and \ quotes little.
+        assert_eq!(
+            parse_ok("echo \"${u:-it's}\"").to_string(),
+            "echo \"${u:-it's}\""
+        );
+        assert_eq!(
+            parse_ok("echo \"${u:-\\a}\"").to_string(),
+            "echo \"${u:-\\a}\""
+        );
+        // A ` inside "..." removes the backslash before ".
+        assert_eq!(
+            parse_ok("echo \"`echo \\\"a\\\"`\"").to_string(),
+            "echo \"$(echo \"a\")\""
+        );
+        // A here-document in a here-document's $(...), and one read after a $(...) line.
+        parse_ok("cat <<EOF\n$(cat <<X\ninner\nX\n)\nEOF\n");
+        let program = parse_ok("cat <<EOF; echo $(echo a\necho b)\nbody\nEOF\n");
+        let redirect = &program.0[0].and_or.first.commands[0].redirects[0];
+        assert_eq!(redirect.target.to_string(), "\"body\n\"");
+        // Backslash-newline in an expanded body joins lines before the delimiter is checked.
+        let program = parse_ok("cat <<EOF\na\\\nEOF\nb\nEOF\n");
+        let redirect = &program.0[0].and_or.first.commands[0].redirects[0];
+        assert_eq!(redirect.target.to_string(), "\"aEOF\nb\n\"");
+        // An unfinished $( in a complete body is a syntax error, not incomplete.
+        assert!(matches!(
+            error("cat <<EOF\n$(\nEOF\n"),
+            ParseError::Syntax(_)
+        ));
+        // <<$x is not a quoted delimiter.
+        let program = parse_ok("cat <<$x\n$y\n$x\n");
+        let redirect = &program.0[0].and_or.first.commands[0].redirects[0];
+        assert_eq!(redirect.target.to_string(), "\"$y\n\"");
+        // Tilde only in assignments (after the first =) and declaration arguments.
+        assert_eq!(parse_ok("echo a=~/x").to_string(), "echo a=~/x");
+        let program = parse_ok("a=b=~/x c=~ export d=~");
+        assert!(!program.to_string().is_empty());
+        let CommandKind::Simple { assigns, words } = &program.0[0].and_or.first.commands[0].kind
+        else {
+            panic!()
+        };
+        assert_eq!(assigns[0].value.0, vec![WordPart::Lit("b=~/x".into())]);
+        assert_eq!(assigns[1].value.0, vec![WordPart::Tilde(String::new())]);
+        assert_eq!(words[1].0[1], WordPart::Tilde(String::new()));
+        // ~ at the start of ${x:-word}.
+        let program = parse_ok("echo ${u:-~}");
+        assert!(program.to_string().contains("${u:-~}"));
+        // $((cmd) ) is a command substitution; $((1+2) is unfinished.
+        assert_eq!(
+            parse_ok("echo $((echo a) )").to_string(),
+            "echo $( (echo a))"
+        );
+        check("echo $( (echo a))", "echo $( (echo a))");
+        assert_eq!(error("echo $((1+2)"), ParseError::Incomplete);
+    }
+
+    #[test]
     fn aliases() {
         let aliases = |name: &str| match name {
             "ll" => Some("ls -l".to_string()),
@@ -1125,5 +1308,17 @@ mod tests {
         assert_eq!(parse("s ll"), "sudo ls --color -l");
         assert_eq!(parse("two | c"), "a; b | c");
         assert_eq!(parse("echo ll; 'll'"), "echo ll; 'll'");
+        let aliases = |name: &str| match name {
+            "sub" => Some("(echo sub)".to_string()),
+            "a" => Some("x\\".to_string()),
+            "xfoo" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            super::parse("sub", &aliases).unwrap().to_string(),
+            "(echo sub)"
+        );
+        // Used to underflow: the alias text ends in a backslash that joins the next word.
+        let _ = super::parse("a\nfoo bar", &aliases);
     }
 }

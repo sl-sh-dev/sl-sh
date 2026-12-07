@@ -23,20 +23,37 @@ struct Field {
 /// Collects the fields of words as they are expanded.
 struct Fields<'a> {
     jobs: &'a mut Jobs,
-    /// Split unquoted expansion results into fields (off for assignments, here-documents and
-    /// redirect targets).
-    split: bool,
+    mode: Mode,
     done: Vec<Field>,
     current: Option<Field>,
 }
 
+/// What the words are expanded for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Command words: unquoted expansion results are split into fields and globbed.
+    Fields,
+    /// One string, nothing split or globbed (an assignment's value, a here-document).
+    Text,
+    /// A pattern (${x#pattern}): nothing is split, and unquoted expansion results are part of
+    /// the pattern.
+    Pattern,
+}
+
 impl<'a> Fields<'a> {
-    fn new(jobs: &'a mut Jobs, split: bool) -> Self {
+    fn new(jobs: &'a mut Jobs, mode: Mode) -> Self {
         Self {
             jobs,
-            split,
+            mode,
             done: Vec::new(),
             current: None,
+        }
+    }
+
+    /// End the current field, if there is one (between the parameters of $@).
+    fn break_field(&mut self) {
+        if let Some(field) = self.current.take() {
+            self.done.push(field);
         }
     }
 
@@ -53,7 +70,7 @@ impl<'a> Fields<'a> {
     fn quoted(&mut self, text: &str) {
         let field = self.current();
         field.text.push_str(text);
-        field.pattern.push_str(&glob::Pattern::escape(text));
+        field.pattern.push_str(&crate::glob::escape(text));
     }
 
     /// Unquoted text from the command line: globbed but not split.
@@ -64,13 +81,15 @@ impl<'a> Fields<'a> {
         let field = self.current();
         field.text.push_str(text);
         field.pattern.push_str(text);
-        field.glob |= text.contains(['*', '?', '[']);
+        field.glob |= crate::glob::has_special(text);
     }
 
     /// The result of an unquoted expansion: split on IFS (2.6.5), then globbed.
     fn expanded(&mut self, text: &str) {
-        if !self.split {
-            return self.quoted(text);
+        match self.mode {
+            Mode::Fields => {}
+            Mode::Text => return self.quoted(text),
+            Mode::Pattern => return self.unquoted(text),
         }
         let ifs = param_value(self.jobs, "IFS").unwrap_or_else(|| " \t\n".to_string());
         if ifs.is_empty() {
@@ -119,8 +138,11 @@ impl<'a> Fields<'a> {
             WordPart::Lit(text) => self.unquoted(text),
             WordPart::Quoted(text) => self.quoted(text),
             WordPart::DQuoted(parts) => {
-                // "" is an empty field.
-                self.quoted("");
+                // "" is an empty field, but "$@" with no parameters is no field at all.
+                let only_at = |part: &WordPart| matches!(part, WordPart::Param(p) if p.name == "@" && p.op.is_none() && !p.length);
+                if parts.is_empty() || !parts.iter().all(only_at) {
+                    self.quoted("");
+                }
                 self.parts(parts, true)?;
             }
             WordPart::Tilde(user) => match tilde(user) {
@@ -162,26 +184,35 @@ impl<'a> Fields<'a> {
 
     fn param(&mut self, param: &Param, quoted: bool) -> Result<(), Error> {
         let name = param.name.as_str();
-        if matches!(name, "@" | "*") && param.op.is_none() && !param.length {
+        let all_args = matches!(name, "@" | "*");
+        if all_args && param.op.is_none() && !param.length {
             let args = self.jobs.positional().to_vec();
-            if quoted && name == "@" {
-                // "$@": each parameter is a field.
+            if quoted && name == "*" || self.mode != Mode::Fields {
+                // "$*" (and $@ where nothing is split): one string, joined with the first IFS
+                // character ($@ with a space).
+                let sep = match param_value(self.jobs, "IFS") {
+                    Some(ifs) if name == "*" => ifs.chars().take(1).collect(),
+                    _ => " ".to_string(),
+                };
+                self.result(&args.join(&sep), quoted);
+            } else {
+                // "$@", unquoted $@ and $*: each parameter is a field (then split if unquoted).
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
-                        self.end_field();
+                        self.break_field();
                     }
-                    self.quoted(arg);
+                    self.result(arg, quoted);
                 }
-                return Ok(());
             }
-            let sep = param_value(self.jobs, "IFS")
-                .map_or(" ".to_string(), |ifs| ifs.chars().take(1).collect());
-            self.result(&args.join(&sep), quoted);
             return Ok(());
         }
         let value = param_value(self.jobs, name);
         if param.length {
-            let len = value.unwrap_or_default().chars().count();
+            let len = if all_args {
+                self.jobs.positional().len()
+            } else {
+                value.unwrap_or_default().chars().count()
+            };
             self.result(&len.to_string(), quoted);
             return Ok(());
         }
@@ -208,8 +239,10 @@ impl<'a> Fields<'a> {
             }
             "?" if !set => {
                 let message = expand_text(word, self.jobs)?;
-                return Err(if message.is_empty() {
+                return Err(if message.is_empty() && op.starts_with(':') {
                     format!("{name}: parameter null or not set")
+                } else if message.is_empty() {
+                    format!("{name}: parameter not set")
                 } else {
                     format!("{name}: {message}")
                 });
@@ -262,6 +295,8 @@ pub fn param_value(jobs: &Jobs, name: &str) -> Option<String> {
         "#" => Some(positional.len().to_string()),
         "-" => Some(if jobs.interactive() { "i" } else { "" }.to_string()),
         "0" => Some(jobs.arg0().to_string()),
+        // Set if there are parameters (for ${@-word}); "$@" itself is expanded by Fields::param.
+        "@" | "*" => (!positional.is_empty()).then(|| positional.join(" ")),
         _ if name.bytes().all(|b| b.is_ascii_digit()) => name
             .parse::<usize>()
             .ok()
@@ -288,9 +323,7 @@ fn tilde(user: &str) -> Option<String> {
 
 /// Remove the shortest (# %) or longest (## %%) prefix (#) or suffix (%) matching pattern.
 fn remove_affix(value: &str, pattern: &str, op: &str) -> String {
-    let Ok(pattern) = glob::Pattern::new(pattern) else {
-        return value.to_string();
-    };
+    let matches = |text: &str| crate::glob::matches(pattern, text);
     let mut cuts: Vec<usize> = value.char_indices().map(|(i, _)| i).collect();
     cuts.push(value.len());
     let longest = op.len() == 2;
@@ -299,7 +332,7 @@ fn remove_affix(value: &str, pattern: &str, op: &str) -> String {
             cuts.reverse();
         }
         cuts.into_iter()
-            .find(|&i| pattern.matches(&value[..i]))
+            .find(|&i| matches(&value[..i]))
             .map_or(value, |i| &value[i..])
             .to_string()
     } else {
@@ -307,7 +340,7 @@ fn remove_affix(value: &str, pattern: &str, op: &str) -> String {
             cuts.reverse();
         }
         cuts.into_iter()
-            .find(|&i| pattern.matches(&value[i..]))
+            .find(|&i| matches(&value[i..]))
             .map_or(value, |i| &value[..i])
             .to_string()
     }
@@ -432,7 +465,7 @@ fn brace_range(items: &[Item]) -> Option<Vec<String>> {
 
 /// Expand words into the command's arguments (fields).
 pub fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Error> {
-    let mut fields = Fields::new(jobs, true);
+    let mut fields = Fields::new(jobs, Mode::Fields);
     for word in words.iter().flat_map(brace_expand) {
         fields.parts(&word.0, false)?;
         // Each word ends a field, unless it expanded to nothing ($empty, "$@" with no
@@ -447,14 +480,14 @@ pub fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Er
 /// Expand a word to one string, without field splitting or globbing (an assignment's value, a
 /// here-document body).
 pub fn expand_text(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
-    let mut fields = Fields::new(jobs, false);
+    let mut fields = Fields::new(jobs, Mode::Text);
     fields.parts(&word.0, false)?;
     Ok(fields.finish_text().0)
 }
 
 /// Expand a word as a glob pattern (for ${x#pattern}): quoted characters match themselves.
 fn expand_pattern(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
-    let mut fields = Fields::new(jobs, false);
+    let mut fields = Fields::new(jobs, Mode::Pattern);
     fields.parts(&word.0, false)?;
     Ok(fields.finish_text().1)
 }
@@ -529,6 +562,26 @@ mod tests {
     }
 
     #[test]
+    fn all_args_and_patterns() {
+        let mut jobs = Jobs::new(false);
+        jobs.set_args("sh".into(), vec!["a b".into(), "".into(), "c".into()]);
+        assert_eq!(
+            expand("x ${@:-d} ${#@} \"${*-d}\"", &mut jobs),
+            ["x", "a", "b", "c", "3", "a b  c"]
+        );
+        jobs.set_local_var("IFS".into(), "".into());
+        assert_eq!(expand("x $@ $*", &mut jobs), ["x", "a b", "c", "a b", "c"]);
+        jobs.set_args("sh".into(), vec![]);
+        assert_eq!(expand("x \"$@\" ''\"$@\"", &mut jobs), ["x", ""]);
+        jobs.set_local_var("y".into(), "a*".into());
+        jobs.set_local_var("z".into(), "abc".into());
+        assert_eq!(
+            expand("x ${z#$y}. \"${z#\"$y\"}\" ${z#[!a]} ${z#?}", &mut jobs),
+            ["x", "bc.", "abc", "abc", "bc"]
+        );
+    }
+
+    #[test]
     fn braces() {
         let mut jobs = Jobs::new(false);
         jobs.set_local_var("v".into(), "V".into());
@@ -551,7 +604,7 @@ mod tests {
     fn ifs() {
         let mut jobs = Jobs::new(false);
         jobs.set_local_var("IFS".into(), ": ".into());
-        let mut fields = Fields::new(&mut jobs, true);
+        let mut fields = Fields::new(&mut jobs, Mode::Fields);
         // As in sh: IFS=': ' splits a::b: c into a, "", b, c.
         fields.expanded("a::b: c");
         assert_eq!(fields.finish(), ["a", "", "b", "c"]);

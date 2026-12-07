@@ -290,6 +290,8 @@ pub struct Jobs {
     positional: Vec<String>,
     /// The status of the last command substitution (the status of a command with no name).
     subst_status: Option<i32>,
+    /// New jobs are stealth jobs (see Job::set_stealth): for jobs Lisp starts and manages.
+    stealth: bool,
 }
 
 impl Jobs {
@@ -316,7 +318,13 @@ impl Jobs {
             arg0: crate::shell_name(),
             positional: Vec::new(),
             subst_status: None,
+            stealth: false,
         }
+    }
+
+    /// Make the jobs started from now on stealth jobs (not reported or listed), or not.
+    pub fn set_stealth_jobs(&mut self, stealth: bool) {
+        self.stealth = stealth;
     }
 
     /// The shell's pid (`$$`, the same in a subshell).
@@ -374,7 +382,9 @@ impl Jobs {
 
     /// Create a new job.  It has no job number until it goes on the jobs list (push_job).
     pub fn new_job(&mut self) -> Job {
-        Job::new(self.shell_pid, self.interactive)
+        let mut job = Job::new(self.shell_pid, self.interactive);
+        job.set_stealth(self.stealth);
+        job
     }
 
     /// Put a job on the jobs list (a background or stopped job) and return its job number.  A
@@ -420,7 +430,7 @@ impl Jobs {
         if self.interactive
             && let Some(job) = self.jobs.iter().find(|job| job.id == id && !job.stealth)
         {
-            eprintln!("{}", self.report_line(job, false));
+            errln!("{}", self.report_line(job, false));
         }
     }
 
@@ -574,7 +584,7 @@ impl Jobs {
         if self.interactive {
             for id in stopped {
                 if let Some(job) = self.jobs.iter().find(|job| job.id == id) {
-                    eprintln!("{}", self.report_line(job, false));
+                    errln!("{}", self.report_line(job, false));
                 }
             }
         }
@@ -586,7 +596,7 @@ impl Jobs {
             .collect();
         for job in self.jobs.iter() {
             if job.status() == JobStatus::Done && !job.stealth && self.interactive {
-                eprintln!("{}", self.report_line(job, false));
+                errln!("{}", self.report_line(job, false));
             }
         }
         // Without job control (a script), a finished job stays until `wait` collects its status,
@@ -608,9 +618,9 @@ impl Jobs {
         for id in ids {
             if let Some(job) = self.jobs.iter().find(|job| job.id == *id && !job.stealth) {
                 if pids_only {
-                    println!("{}", job.pgid());
+                    outln!("{}", job.pgid());
                 } else {
-                    println!("{}", self.report_line(job, long));
+                    outln!("{}", self.report_line(job, long));
                 }
             }
         }
@@ -632,7 +642,7 @@ impl Jobs {
         if let Some(term_settings) = &self.term_settings {
             // Restore terminal settings.
             if let Err(err) = Sys::restore_terminal(term_settings, self.shell_pid) {
-                eprintln!("Error resetting shell terminal settings: {}", err);
+                errln!("Error resetting shell terminal settings: {}", err);
             }
         }
     }
@@ -661,7 +671,7 @@ impl Jobs {
     /// it is not.
     pub fn print_alias(&self, name: &str) -> bool {
         if let Some(value) = self.alias.get(name) {
-            println!("{name}={}", sh_quote(value));
+            outln!("{name}={}", sh_quote(value));
             true
         } else {
             false

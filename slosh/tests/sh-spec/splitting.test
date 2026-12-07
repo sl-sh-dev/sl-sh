@@ -67,7 +67,6 @@ printf '[%s]\n' $@
 #### empty $@ is no arguments
 set --
 printf '[%s]\n' "$@" end
-## slosh-fails: Phase 4: set --
 ## stdout: [end]
 
 #### split words are not split again by globbing
@@ -75,3 +74,14 @@ touch 'a b'
 x='a*'
 printf '[%s]\n' $x
 ## stdout: [a b]
+
+#### "$@" with no parameters is no argument, "" still is one
+printf '[%s]' "$@" "" ''"$@"
+echo
+## stdout: [][]
+
+#### the count and default of $@ with no parameters
+printf '[%s]' ${#@} "${@-unset}"
+echo
+## skip: dash
+## stdout: [0][unset]

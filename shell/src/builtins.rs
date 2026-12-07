@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// Print an error from a builtin the way bash does: "slosh: cd: /x: No such file or directory".
 fn builtin_error(builtin: &str, msg: impl Display) {
-    eprintln!("{}: {builtin}: {msg}", crate::shell_name());
+    errln!("{}: {builtin}: {msg}", crate::shell_name());
 }
 
 /// True if name is a valid sh variable name: a letter or underscore followed by letters, digits
@@ -102,9 +102,9 @@ fn print_limit(opt: char, hard: bool, describe: bool) -> io::Result<()> {
         } else {
             format!("({unit}, -{opt}) ")
         };
-        println!("{desc:<20} {unit:>16}{shown}");
+        outln!("{desc:<20} {unit:>16}{shown}");
     } else {
-        println!("{shown}");
+        outln!("{shown}");
     }
     Ok(())
 }
@@ -167,7 +167,7 @@ fn ulimit(args: Vec<OsString>) -> i32 {
                         }
                         _ => {
                             builtin_error("ulimit", format!("-{opt}: invalid option"));
-                            eprintln!("{USAGE}");
+                            errln!("{USAGE}");
                             return 2;
                         }
                     }
@@ -176,7 +176,7 @@ fn ulimit(args: Vec<OsString>) -> i32 {
             _ if value.is_none() => value = Some(arg),
             _ => {
                 builtin_error("ulimit", "too many arguments");
-                eprintln!("{USAGE}");
+                errln!("{USAGE}");
                 return 2;
             }
         }
@@ -341,7 +341,7 @@ pub fn cd(args: Vec<OsString>) -> i32 {
         }
     }
     if print_dir && let Some(new_pwd) = new_pwd {
-        println!("{}", new_pwd.display());
+        outln!("{}", new_pwd.display());
     }
     0
 }
@@ -400,7 +400,7 @@ fn print_exports() {
         .collect();
     vars.sort();
     for (name, val) in vars {
-        println!("export {name}={}", sh_quote(&val));
+        outln!("export {name}={}", sh_quote(&val));
     }
 }
 
@@ -423,7 +423,7 @@ fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                     "export",
                     format!("{}: invalid option", arg.to_string_lossy()),
                 );
-                eprintln!("export: usage: export [-p] [name[=value] ...]");
+                errln!("export: usage: export [-p] [name[=value] ...]");
                 return 2;
             }
             continue;
@@ -481,7 +481,7 @@ fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 }
                 Some(opt) if opt.starts_with('-') => {
                     builtin_error("unset", format!("{opt}: invalid option"));
-                    eprintln!("unset: usage: unset [-f] [-v] [name ...]");
+                    errln!("unset: usage: unset [-f] [-v] [name ...]");
                     return 2;
                 }
                 _ => options_done = true,
@@ -509,10 +509,10 @@ fn umask(mask_str: Option<OsString>) -> i32 {
         match Sys::merge_and_set_umask(umask, &arg.to_string_lossy()) {
             Ok(_umask) => 0,
             Err(e) => {
-                eprintln!("umask: {e}");
+                errln!("umask: {e}");
                 // Set the umask back.
                 if let Err(e) = Sys::set_umask(umask) {
-                    eprintln!("umask: {e}");
+                    errln!("umask: {e}");
                 }
                 1
             }
@@ -520,16 +520,16 @@ fn umask(mask_str: Option<OsString>) -> i32 {
     } else {
         // put umask back, no change
         if let Err(e) = Sys::set_umask(umask) {
-            eprintln!("umask: {e}");
+            errln!("umask: {e}");
             1
         } else {
             match Sys::to_octal_string(umask) {
                 Ok(ostr) => {
-                    println!("{ostr}");
+                    outln!("{ostr}");
                     0
                 }
                 Err(e) => {
-                    eprintln!("umask: {e}");
+                    errln!("umask: {e}");
                     1
                 }
             }
@@ -540,7 +540,7 @@ fn umask(mask_str: Option<OsString>) -> i32 {
 /// Set a shell variable (NAME=value).  If NAME is already exported, the exported value changes.
 pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
     if val.as_bytes().contains(&0) {
-        eprintln!(
+        errln!(
             "{}: {}: a value can not contain a NUL byte",
             crate::shell_name(),
             key.to_string_lossy()
@@ -646,7 +646,7 @@ fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         // It ended before it could be brought back.
         return job.exit_status();
     }
-    println!("{}", job.command());
+    outln!("{}", job.command());
     let term_settings = jobs.term_settings().clone();
     let status = match Sys::foreground_job(&mut job, &term_settings) {
         Ok(status) => status,
@@ -659,7 +659,7 @@ fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     };
     if job.status() == JobStatus::Stopped {
         let id = jobs.push_job(job);
-        eprintln!();
+        errln!();
         jobs.report_job(id);
     }
     status
@@ -700,7 +700,7 @@ fn bg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             continue;
         }
         let command = job.command();
-        println!("[{id}]+ {command} &");
+        outln!("[{id}]+ {command} &");
     }
     status
 }
@@ -719,7 +719,7 @@ fn jobs_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                         'p' => pids_only = true,
                         _ => {
                             builtin_error("jobs", format!("-{opt}: invalid option"));
-                            eprintln!("jobs: usage: jobs [-lp] [jobspec ...]");
+                            errln!("jobs: usage: jobs [-lp] [jobspec ...]");
                             return 2;
                         }
                     }
@@ -812,7 +812,7 @@ fn print_signal_names() {
             .iter()
             .map(|(num, name)| format!("{num:>2}) SIG{name:<10}"))
             .collect();
-        println!("{}", line.join("\t").trim_end());
+        outln!("{}", line.join("\t").trim_end());
     }
 }
 
@@ -826,7 +826,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut rest = args.as_slice();
     match rest {
         [] => {
-            eprintln!("{USAGE}");
+            errln!("{USAGE}");
             return 2;
         }
         [opt, more @ ..] if opt == "-l" || opt == "-L" => {
@@ -842,14 +842,14 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                     .map(|n| if n > 128 { n - 128 } else { n });
                 match num {
                     Ok(num) => match Sys::signal_names().iter().find(|(n, _)| *n == num) {
-                        Some((_, name)) => println!("{name}"),
+                        Some((_, name)) => outln!("{name}"),
                         None => {
                             builtin_error("kill", format!("{spec}: invalid signal specification"));
                             status = 1;
                         }
                     },
                     Err(_) => match Sys::signal_number(spec) {
-                        Some(num) => println!("{num}"),
+                        Some(num) => outln!("{num}"),
                         None => {
                             builtin_error("kill", format!("{spec}: invalid signal specification"));
                             status = 1;
@@ -892,7 +892,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         rest = more;
     }
     if rest.is_empty() {
-        eprintln!("{USAGE}");
+        errln!("{USAGE}");
         return 2;
     }
     let cont = Sys::signal_number("CONT").unwrap_or(0);
@@ -960,7 +960,7 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         "umask" => match (args.next(), args.next()) {
             (arg, None) => umask(arg),
             _ => {
-                eprintln!("umask: takes one optional argument");
+                errln!("umask: takes one optional argument");
                 1
             }
         },

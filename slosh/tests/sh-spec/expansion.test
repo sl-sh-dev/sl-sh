@@ -160,3 +160,30 @@ x='a  b'
 cat <<<"some $x"
 ## skip: dash
 ## stdout: some a  b
+
+#### a quote inside "${u:-...}" is an ordinary character
+printf '%s %s\n' "${u:-it's}" "${u:-\a\$}"
+## stdout: it's \a$
+
+#### an unquoted expansion in a pattern is a pattern
+x=abc y='a*'
+echo ${x#$y} "${x#"$y"}" ${x#[!a]} ${x%?}
+## stdout: bc abc abc ab
+
+#### $? after a command substitution
+false; echo $(true) $?
+$(false); echo $?
+x=$(exit 3); echo $?
+## stdout:
+1
+1
+3
+
+#### a backquote inside double quotes removes the backslash before "
+echo "`echo \"a\"`"
+## stdout: a
+
+#### $( (subshell)) is a command substitution
+echo $((echo a) )
+## skip: dash
+## stdout: a

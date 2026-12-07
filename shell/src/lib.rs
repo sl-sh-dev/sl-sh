@@ -1,3 +1,20 @@
+/// println! that ignores a failed write (stdout closed or a pipe with no reader) instead of
+/// panicking: a built-in's output must never bring the shell down.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// eprintln! that ignores a failed write (2>&-), as outln! does.
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub mod builtins;
 pub mod config;
 pub mod glob;

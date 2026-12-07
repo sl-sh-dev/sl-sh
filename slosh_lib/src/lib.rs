@@ -631,6 +631,7 @@ pub fn run(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
 }
 
 pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
+    shell::signals::save_startup_signals();
     let mut status = 0;
     if let Some(config) = get_config() {
         ENV.with(|renv| {

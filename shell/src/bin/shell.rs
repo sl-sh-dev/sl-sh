@@ -19,6 +19,7 @@ fn run_line(line: &str, jobs: &mut Jobs) -> i32 {
 }
 
 fn main() {
+    shell::signals::save_startup_signals();
     let Some(config) = get_config() else {
         return;
     };

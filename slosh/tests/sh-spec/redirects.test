@@ -173,3 +173,56 @@ grep -c nonexistent both.txt
 echo hidden >&-
 echo shown
 ## stdout: shown
+
+#### a built-in's redirection to a closed fd is undone
+: 3>f
+echo x >&3 2>/dev/null
+echo $?
+## skip: dash
+## stdout: 1
+
+#### a here-document inside a here-document's $(...)
+cat <<EOF
+a $(cat <<X
+inner
+X
+) b
+EOF
+## stdout: a inner b
+
+#### a here-document after a line with $( on it
+cat <<EOF; echo $(echo x
+echo y)
+body
+EOF
+## stdout:
+body
+x y
+
+#### backslash-newline joins lines before the delimiter is found
+cat <<EOF
+a\
+EOF
+EOF
+## stdout: aEOF
+
+#### an expansion in the delimiter does not quote it
+x=1 y=2
+cat <<$x
+$y
+$x
+## stdout: 2
+
+#### a directory is not a command
+mkdir d
+./d 2>/dev/null
+echo $?
+## stdout: 126
+
+#### a script whose interpreter is missing
+printf '#!/nonexistent/sh\n' > s
+chmod +x s
+./s 2>/dev/null
+echo $?
+## skip: dash
+## stdout: 126

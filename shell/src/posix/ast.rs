@@ -318,7 +318,12 @@ impl Display for WordPart {
                 }
                 f.write_str("}")
             }
-            WordPart::CmdSubst(program) => write!(f, "$({program})"),
+            WordPart::CmdSubst(program) => {
+                // $( (sub)) needs the space, or it would be read as $((...)).
+                let text = program.to_string();
+                let space = if text.starts_with('(') { " " } else { "" };
+                write!(f, "$({space}{text})")
+            }
             WordPart::Arith(expr) => write!(f, "$(({expr}))"),
             WordPart::Tilde(user) => write!(f, "~{user}"),
         }

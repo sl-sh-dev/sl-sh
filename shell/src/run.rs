@@ -9,11 +9,11 @@ pub fn setup_shell_tty(shell_terminal: FileDesc) {
     mask_signals();
 
     if let Err(err) = Sys::set_self_pgroup() {
-        eprintln!("Couldn't put the shell in its own process group: {}\n", err)
+        errln!("Couldn't put the shell in its own process group: {}\n", err)
     }
     /* Grab control of the terminal.  */
     if let Err(err) = Sys::grab_terminal(shell_terminal) {
-        eprintln!("Couldn't grab control of terminal: {err}");
+        errln!("Couldn't grab control of terminal: {err}");
         return;
     }
 
@@ -38,7 +38,7 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
             jobs.set_last_background_pid(pid);
             // An interactive shell shows the job number and pid: [1] 12345
             if jobs.interactive() && !stealth {
-                eprintln!("[{id}] {pid}");
+                errln!("[{id}] {pid}");
             }
         }
         0
@@ -49,7 +49,7 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
             let id = jobs.push_job(job);
             // The terminal shows ^Z, start a new line for the report.
             if jobs.interactive() {
-                eprintln!();
+                errln!();
             }
             jobs.report_job(id);
         }

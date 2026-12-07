@@ -1,6 +1,6 @@
 Still figuring this out currently allows things like this (syntax will probably change):
 
-Current iteration uses :< (same as :0<) to connect a file stdin and :> (same as :1>) to connect a file to stdout. These can also be used with file descriptors (for example :2> will connect a file to stderr). They can be mixed with other shell redirects and will just become part of the redirect stack. Each lisp redirect will return a file in a list (first element will be the PID of the final process).
+Current iteration uses :< (same as :0<) to connect a file stdin and :> (same as :1>) to connect a file to stdout. These can also be used with file descriptors (for example :2> will connect a file to stderr). They can be mixed with other shell redirects and will just become part of the redirect stack. Each lisp redirect will return a file in a list (first element will be the PID of the final process).  With a lisp redirect the command runs in the background, so the lisp code can write its input and read its output while it runs (it is not listed by `jobs`).  As in sh, a redirect can't come before a `( ... )` subshell: use `(sh "(cmd1; cmd2)" :< :>)`.
 
 Examples:
 (let ([pid, out] (sh "ls" :>)) (iter::for l in (iter::iter out) (pr l)))
