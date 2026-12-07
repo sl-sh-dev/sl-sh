@@ -32,8 +32,8 @@
             cargoLock = {
               lockFile = ./Cargo.lock;
               outputHashes = {
-                "sl-console-0.10.1" = "sha256-vsmqQFaVKGB4/pa0flHTcj4aCxIdRgtw336+nHGOWhM=";
-                "sl-liner-0.7.0" = "sha256-+cHY4UlVmL2BbPkh17QFI/pzOs+xBQm+s1nCRU4T5YI=";
+                "sl-console-0.11.0" = "sha256-eXcGyAcJTc6g8Xazg+GZbHkwwawZsc7JNm+euWr97Gk=";
+                "sl-liner-0.8.0" = "sha256-koYCVGMuuy1S2KnYSyaoQ12UJQH50iYadwYMuXWyhak=";
               };
             };
 

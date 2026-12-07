@@ -6,7 +6,7 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git" }
+sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git", branch = "modernize-2024" }
 nix = { workspace = true, features = [
     "signal",
     "process",

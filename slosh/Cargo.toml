@@ -13,7 +13,7 @@ unicode_reader = { workspace = true }
 sl-compiler = { workspace = true }
 bridge_adapters = { path = "../bridge_adapters" }
 slosh_lib = { path = "../slosh_lib" }
-sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git" }
+sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git", branch = "modernize-2024" }
 slvm = { workspace = true }
 builtins = { path = "../builtins" }
 compile_state = { workspace = true }
