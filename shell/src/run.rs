@@ -16,6 +16,7 @@ pub fn setup_shell_tty(shell_terminal: FileDesc) {
         errln!("Couldn't grab control of terminal: {err}");
         return;
     }
+    Sys::keep_terminal(shell_terminal);
 
     if !install_sigint_handler() {
         std::process::exit(1)
@@ -45,6 +46,9 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
     } else {
         // wait_job only returns None for a job with no processes.
         let status = Sys::wait_job(&mut job).unwrap_or(0);
+        if job.killed_by(nix::libc::SIGINT) {
+            crate::signals::note_interrupt();
+        }
         if job.status() == JobStatus::Stopped {
             let id = jobs.push_job(job);
             // The terminal shows ^Z, start a new line for the report.

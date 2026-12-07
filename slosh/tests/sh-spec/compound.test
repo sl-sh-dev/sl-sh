@@ -281,3 +281,49 @@ for 1 in a; do :; done
 ## status: 2
 ## stderr: nonempty
 
+
+#### a reserved word after a compound command needs no separator
+if (true) then echo a; fi
+if { true; } then (echo b) fi
+{ { echo c; } }
+for i in d; do for j in e; do echo $i$j; done done
+case f in f) case g in g) echo fg;; esac esac
+## stdout:
+a
+b
+c
+de
+fg
+
+#### a reserved word that doesn't end the list is still an error
+{ echo a; } if
+## status: 2
+## stderr: nonempty
+
+#### an alias can stand for a reserved word
+alias end=fi
+alias d='do echo'
+if true; then echo y; end
+for i in a; d $i; done
+## stdout:
+y
+a
+
+#### esac can be a pattern
+case esac in (esac) echo e;; esac
+## stdout: e
+
+#### a command that exits 130 doesn't stop a loop
+for i in 1 2; do sh -c 'exit 130'; echo i=$i; done
+echo rest
+## stdout:
+i=1
+i=2
+rest
+
+#### a loop with stdin redirected
+printf 'x\ny\n' > in
+for i in 1 2; do head -1; done < in
+## stdout:
+x
+y

@@ -173,6 +173,13 @@ impl Job {
         self.set_pid_status(pid, PidStatus::Signaled(pid, signal));
     }
 
+    /// True if a process of the job was killed by signal.
+    pub fn killed_by(&self, signal: OsSignal) -> bool {
+        self.pids
+            .iter()
+            .any(|pid| matches!(pid, PidStatus::Signaled(_, sig) if *sig == signal))
+    }
+
     /// True if every process in the job has finished.
     pub fn all_finished(&self) -> bool {
         self.pids.iter().all(PidStatus::finished)
@@ -411,7 +418,7 @@ impl Jobs {
     }
 
     pub fn cap_term(&mut self) {
-        self.term_settings = Sys::get_term_settings(STDIN_FILENO).ok();
+        self.term_settings = Sys::get_term_settings(Sys::terminal()).ok();
     }
 
     /// Create a new job.  It has no job number until it goes on the jobs list (push_job).
@@ -669,7 +676,6 @@ impl Jobs {
 
     /// Restore terminal settings and put the shell back into the foreground.
     pub fn restore_terminal(&self) {
-        // This assumes file descriptor 0 (STDIN) is the terminal.
         // Move the shell back into the foreground.
         if let Some(term_settings) = &self.term_settings {
             // Restore terminal settings.

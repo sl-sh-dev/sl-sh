@@ -60,6 +60,9 @@ struct Parser<'a> {
     /// Aliases being substituted: the name and the end of its text (an alias is not substituted
     /// again inside its own text).
     active_aliases: Vec<(String, usize)>,
+    /// Where the text of the last alias substituted for a command name ends, if that text ended
+    /// with a blank (the word after it is checked for an alias too).
+    alias_after: Option<usize>,
     /// Here-documents waiting for the next newline.
     pending: Vec<PendingHereDoc>,
     /// Here-document bodies by id; a here-document's target holds its id until it is filled in.
@@ -108,6 +111,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             aliases,
             active_aliases: Vec::new(),
+            alias_after: None,
             pending: Vec::new(),
             bodies: Vec::new(),
             continued_at_end: false,
@@ -213,11 +217,14 @@ impl<'a> Parser<'a> {
                 Some(ch) if Some(ch) == close => break,
                 _ => {}
             }
+            // An alias can stand for the word that ends the list (alias end=fi).
+            self.command_aliases();
             if ends.contains(&";;") && self.looking_at(";;")
                 || self
                     .reserved_word()
                     .is_some_and(|word| ends.contains(&word))
             {
+                self.alias_after = None;
                 break;
             }
             let and_or = self.and_or()?;
@@ -234,6 +241,14 @@ impl<'a> Parser<'a> {
                 Some(';') if ends.contains(&";;") => false,
                 None | Some('\n') => false,
                 Some(ch) if Some(ch) == close => false,
+                // The word that ends the list needs no separator after a compound command
+                // (`if (a) then`, `{ { a; } }`).
+                _ if self
+                    .reserved_word()
+                    .is_some_and(|word| ends.contains(&word)) =>
+                {
+                    false
+                }
                 _ => return Err(syntax_near(&self.token())),
             };
             items.push(ListItem { and_or, background });
@@ -281,28 +296,9 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> Result<Command> {
-        // Substitute an alias for the command name first: its text can start a subshell.  A
-        // reserved word is not an alias.
-        let mut alias_after = None;
-        loop {
-            self.skip_blanks();
-            if self.reserved_word().is_some() {
-                break;
-            }
-            let start = self.pos;
-            let Some(end) = self.plain_word_end() else {
-                break;
-            };
-            let name = self.text(start, end);
-            self.pos = end;
-            match self.substitute_alias(&name, start) {
-                Some(after) => alias_after = after.or(alias_after),
-                None => {
-                    self.pos = start;
-                    break;
-                }
-            }
-        }
+        // Substitute an alias for the command name first: its text can start a subshell.
+        self.command_aliases();
+        let alias_after = self.alias_after.take();
         let start = self.pos;
         let kind = match self.peek() {
             None => return Err(ParseError::Incomplete),
@@ -327,6 +323,9 @@ impl<'a> Parser<'a> {
             self.skip_blanks();
             if let Some(redirect) = self.redirect()? {
                 redirects.push(redirect);
+            } else if self.reserved_word().is_some() {
+                // `if (a) then`: the list it ends decides if the word belongs there.
+                break;
             } else if self.peek().is_some_and(|ch| !is_word_end(ch)) {
                 return Err(syntax_near(&self.word_text()?));
             } else {
@@ -341,6 +340,30 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Substitute aliases for the word here, where a command starts (after blanks), until it is
+    /// not an alias.  A reserved word is not an alias.
+    fn command_aliases(&mut self) {
+        loop {
+            self.skip_blanks();
+            if self.reserved_word().is_some() {
+                return;
+            }
+            let start = self.pos;
+            let Some(end) = self.plain_word_end() else {
+                return;
+            };
+            let name = self.text(start, end);
+            self.pos = end;
+            match self.substitute_alias(&name, start) {
+                Some(after) => self.alias_after = after.or(self.alias_after),
+                None => {
+                    self.pos = start;
+                    return;
+                }
+            }
+        }
+    }
+
     /// The reserved word here, if there is one (a plain word that is one of RESERVED).
     fn reserved_word(&self) -> Option<&'static str> {
         let end = self.plain_word_end()?;
@@ -351,6 +374,12 @@ impl<'a> Parser<'a> {
     /// Consume the reserved word `word` (after any newlines), or fail.
     fn expect(&mut self, word: &str) -> Result<()> {
         self.skip_linebreaks()?;
+        // then, do and the rest are where a command starts, so an alias can stand for them;
+        // `in` is not.
+        if word != "in" {
+            self.command_aliases();
+            self.alias_after = None;
+        }
         match self.reserved_word() {
             Some(found) if found == word => {
                 self.pos += word.len();
@@ -1438,6 +1467,20 @@ mod tests {
         // Reserved words only where a command starts.
         check("echo if then fi { } in", "echo if then fi { } in");
         check("{ echo }; }", "{ echo }; }");
+        // The word that ends a list needs no separator after a compound command.
+        check("if (a) then b; fi", "if (a); then b; fi");
+        check("if { a; } then (b) fi", "if { a; }; then (b); fi");
+        check("{ { a; } }", "{ { a; }; }");
+        check(
+            "for i in a; do for j in b; do c; done done",
+            "for i in a; do for j in b; do c; done; done",
+        );
+        check("case a in a) (b) esac", "case a in a) (b);; esac");
+        // A bare esac as the first pattern needs its parenthesis.
+        check(
+            "case esac in (esac) a;; esac",
+            "case esac in (esac) a;; esac",
+        );
         // A here-document inside a compound command gets its body.
         let program = parse("if a; then cat <<E\nbody\nE\nfi", &no_aliases).unwrap();
         let CommandKind::If { branches, .. } = &program.0[0].and_or.first.commands[0].kind else {
@@ -1477,6 +1520,8 @@ mod tests {
             ("case a in a) b;; esac esac", "esac"),
             ("if a; then b; done", "done"),
             ("case a in ) b;; esac", ")"),
+            ("{ a; } if", "if"),
+            ("while a; do b; done done", "done"),
         ] {
             assert_eq!(
                 error(input),
@@ -1617,5 +1662,25 @@ mod tests {
         );
         // Used to underflow: the alias text ends in a backslash that joins the next word.
         let _ = super::parse("a\nfoo bar", &aliases);
+        // An alias can stand for a reserved word where a command starts.
+        let aliases = |name: &str| match name {
+            "end" => Some("fi".to_string()),
+            "d" => Some("do echo".to_string()),
+            "s" => Some("sudo ".to_string()),
+            "in" => Some("x".to_string()),
+            _ => None,
+        };
+        let parse = |text| super::parse(text, &aliases).unwrap().to_string();
+        assert_eq!(parse("if a; then b; end"), "if a; then b; fi");
+        assert_eq!(
+            parse("for i in a; d $i; done"),
+            "for i in a; do echo $i; done"
+        );
+        assert_eq!(
+            parse("for i in a; do s end; done"),
+            "for i in a; do sudo fi; done"
+        );
+        assert_eq!(parse("case a in a) b;; esac"), "case a in a) b;; esac");
+        assert_eq!(parse("for i in a; do b; done"), "for i in a; do b; done");
     }
 }

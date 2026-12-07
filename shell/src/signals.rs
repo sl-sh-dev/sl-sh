@@ -7,6 +7,10 @@ use nix::{
 
 static SIG_INT: AtomicBool = AtomicBool::new(false);
 
+/// Ctrl-C happened: the shell got SIGINT before a wait, or a foreground command was killed by
+/// SIGINT (see note_interrupt).
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
 /// Signals (a bit per number) that commands started from here keep ignored: those ignored when
 /// the shell started (nohup, `trap '' INT` in the parent), and those a background subshell
 /// ignores.  The shell's own handlers and ignores are reset in its children.
@@ -93,4 +97,17 @@ pub fn mask_signals() {
 
 pub fn test_clear_sigint() -> bool {
     SIG_INT.swap(false, Ordering::Relaxed)
+}
+
+/// Record a Ctrl-C the shell should act on: a foreground command killed by SIGINT, or a
+/// SIGINT that came while the shell was busy.  An interactive shell then stops the loop or
+/// list it is running (take_interrupt).
+pub fn note_interrupt() {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Was there a Ctrl-C since the last call (note_interrupt, or SIGINT to the shell)?  Clears it.
+pub fn take_interrupt() -> bool {
+    let noted = INTERRUPTED.swap(false, Ordering::Relaxed);
+    test_clear_sigint() || noted
 }

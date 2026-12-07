@@ -979,12 +979,12 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
 fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let count = match args.as_slice() {
         [] => 1,
-        [arg] => match arg.to_string_lossy().parse::<usize>() {
-            Ok(0) => {
-                builtin_error(name, "0: loop count out of range");
+        [arg] => match arg.to_string_lossy().parse::<i64>() {
+            Ok(n) if n <= 0 => {
+                builtin_error(name, format!("{n}: loop count out of range"));
                 return 1;
             }
-            Ok(n) => n,
+            Ok(n) => usize::try_from(n).unwrap_or(usize::MAX),
             Err(_) => {
                 builtin_error(
                     name,

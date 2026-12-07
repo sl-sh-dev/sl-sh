@@ -40,6 +40,10 @@ pub fn capture_text(text: &str, jobs: &mut Jobs) -> Result<String, ParseError> {
 /// Run a program (a whole command line or script unit): a break, continue or Ctrl-C that
 /// reaches the top ends here.
 pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
+    // Forget a Ctrl-C from before (while Lisp code ran, for instance).
+    if jobs.interactive() {
+        crate::signals::take_interrupt();
+    }
     let status = run_list(program, jobs);
     jobs.set_jump(None);
     status
@@ -187,9 +191,10 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
             }
         }
     };
-    // Ctrl-C (a foreground command killed by SIGINT) stops everything in an interactive shell:
-    // the rest of the line, and any loop.
-    if !background && jobs.interactive() && status == 128 + libc::SIGINT {
+    // Ctrl-C (the shell got SIGINT, or a foreground command was killed by it) stops everything
+    // in an interactive shell: the rest of the line, and any loop.  A command that only exits
+    // with status 130 does not.
+    if !background && jobs.interactive() && crate::signals::take_interrupt() {
         jobs.set_jump(Some(Jump::Interrupt));
     }
     let status = if pipeline.bang && !background {
@@ -561,7 +566,13 @@ pub fn capture(program: &Program, jobs: &mut Jobs) -> String {
         result.and_then(|()| file.read_to_end(&mut output).map(|_| ()))
     });
     let status = match started {
-        Ok(()) => Sys::wait_job(&mut job).unwrap_or(0),
+        Ok(()) => {
+            let status = Sys::wait_job(&mut job).unwrap_or(0);
+            if job.killed_by(libc::SIGINT) {
+                crate::signals::note_interrupt();
+            }
+            status
+        }
         Err(err) => {
             if !job.is_empty() {
                 Sys::wait_job(&mut job);

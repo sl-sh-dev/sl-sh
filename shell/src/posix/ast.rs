@@ -348,7 +348,12 @@ fn write_compound(f: &mut Formatter<'_>, kind: &CommandKind) -> fmt::Result {
         CommandKind::Case { word, arms } => {
             write!(f, "case {word} in")?;
             for arm in arms {
-                f.write_str(" ")?;
+                // A bare esac first would end the case: (esac) keeps it a pattern.
+                let esac = arm
+                    .patterns
+                    .first()
+                    .is_some_and(|p| p.to_string() == "esac");
+                f.write_str(if esac { " (" } else { " " })?;
                 join(f, &arm.patterns, "|")?;
                 f.write_str(")")?;
                 if !arm.body.0.is_empty() {
