@@ -301,3 +301,10 @@ wait $!
 echo $?
 ## slosh-fails: Phase 1: $!
 ## stdout: 127
+
+#### kill -0 checks that a process exists
+sleep 2 &
+kill -0 $! && echo alive
+kill $!
+## slosh-fails: Phase 1: $!
+## stdout: alive

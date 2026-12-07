@@ -74,3 +74,20 @@ x=1
 echo | x=2
 echo $x
 ## stdout: 1
+
+#### the first command of a pipe reads the shell's stdin
+cat | wc -c | tr -d ' '
+## stdout: 0
+
+#### a background command blocked on a FIFO does not block the shell
+mkfifo f
+cat < f &
+echo through-fifo > f
+wait
+## stdout: through-fifo
+
+#### an alias that uses its own name in a pipe
+alias ls='ls | cat'
+touch a b
+ls | wc -l | tr -d ' '
+## stdout: 2

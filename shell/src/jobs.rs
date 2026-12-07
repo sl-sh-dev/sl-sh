@@ -503,7 +503,11 @@ impl Jobs {
             }
             if job.all_finished() {
                 job.mark_done();
-            } else if job.status() == JobStatus::Stopped && was != JobStatus::Stopped {
+            } else if job.status() == JobStatus::Stopped
+                && was != JobStatus::Stopped
+                && !job.stealth
+            {
+                // A hidden job (from the Lisp sh) has no number, so it can't be current.
                 stopped.push(job.id);
             }
         }

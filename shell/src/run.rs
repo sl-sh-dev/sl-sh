@@ -200,7 +200,11 @@ fn pipe_command(
     let mut command = command.clone();
     if let Some(command_name) = command.command(jobs) {
         let command_name = command_name?;
-        if let Some(mut alias_run) = jobs.get_alias(command_name.to_string_lossy()) {
+        let name = command_name.to_string_lossy().to_string();
+        if let Some(init_alias_run) = jobs.remove_alias(&name) {
+            // Remove the alias while it runs, so an alias that uses its own name (alias
+            // ls='ls | cat') runs the command instead of expanding again (forever, in a subshell).
+            let mut alias_run = init_alias_run.clone();
             alias_run.push_stdin_front(next_in);
             alias_run.push_stdout_front(next_out);
             for arg in command.args_iter() {
@@ -209,14 +213,14 @@ fn pipe_command(
             if let Some(stdios) = command.stdios() {
                 alias_run.extend_redirs_end(stdios)
             }
-            match alias_run {
+            let result = match alias_run {
                 Run::Command(command) | Run::BackgroundCommand(command) => {
-                    Sys::fork_exec(&command, job, jobs)?;
+                    Sys::fork_exec(&command, job, jobs)
                 }
-                _ => {
-                    Sys::fork_run(&alias_run, job, jobs)?;
-                }
-            }
+                _ => Sys::fork_run(&alias_run, job, jobs),
+            };
+            jobs.add_alias_run(name, init_alias_run);
+            result?;
         } else {
             command.push_stdin_front(next_in);
             command.push_stdout_front(next_out);
@@ -249,10 +253,9 @@ fn run_pipe(new_job: &[Run], job: &mut Job, jobs: &mut Jobs) -> Result<bool, io:
                 program.push_stdin_front(next_in);
                 program.push_stdout_front(next_out);
                 if let Run::Subshell(sub_run) = &mut program {
+                    // The job keeps the terminal until it is done (finish_run gives it back).
                     match Sys::fork_run(&*sub_run, job, jobs) {
-                        Ok(()) => {
-                            jobs.restore_terminal();
-                        }
+                        Ok(()) => {}
                         Err(err) => {
                             // Make sure we restore the terminal...
                             jobs.restore_terminal();
@@ -270,8 +273,10 @@ fn run_pipe(new_job: &[Run], job: &mut Job, jobs: &mut Jobs) -> Result<bool, io:
             }
             Run::Empty => {}
         }
+        // The next command (going backwards) writes into the pipe this one reads.  It reads
+        // from a new pipe, unless it is the first command of the pipeline.
         next_out = Some(upcoming_out);
-        if i < (progs - 1) {
+        if i + 2 < progs {
             let (p_in, p_out) = Sys::anon_pipe()?;
             upcoming_out = p_out;
             next_in = Some(p_in);

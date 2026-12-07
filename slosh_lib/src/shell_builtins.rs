@@ -78,11 +78,13 @@ fn sh(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     let background = false; // !result.is_empty();
     SHELL_ENV.with(|jobs_ref| {
         let jobs = &mut jobs_ref.borrow_mut();
+        let before = jobs.last_background_pid();
         fork_res = shell::run::run_job(&run, jobs, background);
         // The shell gives a background job status 0 (as sh does), but this function is
-        // documented to return the job's PID.
+        // documented to return the job's PID (if one started: not for `false && x &`).
         if run.ends_in_background()
             && let (Ok(_), Some(pid)) = (&fork_res, jobs.last_background_pid())
+            && Some(pid) != before
         {
             fork_res = Ok(pid.into());
         }

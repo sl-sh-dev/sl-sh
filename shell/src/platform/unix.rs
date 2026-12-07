@@ -130,6 +130,7 @@ impl Platform for Sys {
         let pid = unsafe {
             match result {
                 0 => {
+                    reset_child_signals();
                     setup_group_term(UnixPid(unistd::getpid().into()), job);
 
                     let redir_fds = run.get_internal_fds();
@@ -179,6 +180,7 @@ impl Platform for Sys {
         let pid = unsafe {
             match result {
                 0 => {
+                    reset_child_signals();
                     libc::close(input);
                     jobs.set_no_tty();
                     jobs.set_interactive(false);
@@ -217,11 +219,12 @@ impl Platform for Sys {
                 }
             }
         }
-        // Wait for the child to exec or exit; either closes its end of the pipe.  The child
-        // reports its own errors, so nothing is ever written to this pipe.
+        // Wait for a foreground child to exec or exit; either closes its end of the pipe.  The
+        // child reports its own errors, so nothing is ever written to this pipe.  Don't wait for
+        // a background child: its redirects can block (opening a FIFO, for instance).
         let mut input = unsafe { File::from_raw_fd(input) };
         let mut bytes = [0; 8];
-        loop {
+        while !job.background() {
             match input.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(_) => {}
@@ -268,12 +271,20 @@ impl Platform for Sys {
     }
 
     fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error> {
-        let signal = Signal::try_from(signal)?;
+        // Signal 0 sends nothing, it only checks that the process exists (kill -0 pid).
+        let signal = if signal == 0 {
+            None
+        } else {
+            Some(Signal::try_from(signal)?)
+        };
         Ok(kill(unistd::Pid::from_raw(pid), signal)?)
     }
 
     fn signal_number(name: &str) -> Option<OsSignal> {
         if let Ok(num) = name.parse::<i32>() {
+            if num == 0 {
+                return Some(0);
+            }
             return Signal::try_from(num).ok().map(|signal| signal as i32);
         }
         let upper = name.to_ascii_uppercase();
@@ -548,10 +559,19 @@ where
         unsafe { libc::_exit(1) };
     }
 
-    // Set the signals the shell catches or ignores back to the default.  Ignored signals stay
-    // ignored across exec, and the Rust runtime ignores SIGPIPE, so without this a program
-    // writing to a closed pipe (yes | head -1) would never stop.  This can only fail for an
-    // invalid signal, so the errors are ignored.
+    unsafe {
+        libc::execvp(program.as_ptr(), argv.as_ptr());
+    }
+    Err(io::Error::last_os_error())
+}
+
+/// Set the signals the shell catches or ignores back to the default, in a new child process
+/// (right after fork, before redirects or anything else that can block).  Ignored signals stay
+/// ignored across exec, and the Rust runtime ignores SIGPIPE, so without this a program writing
+/// to a closed pipe (yes | head -1) would never stop, and a child blocked opening a FIFO could
+/// not be stopped with Ctrl-C or Ctrl-Z.  This can only fail for an invalid signal, so the
+/// errors are ignored.
+fn reset_child_signals() {
     for sig in [
         Signal::SIGINT,
         Signal::SIGHUP,
@@ -565,10 +585,6 @@ where
     ] {
         let _ = unsafe { signal::signal(sig, SigHandler::SigDfl) };
     }
-    unsafe {
-        libc::execvp(program.as_ptr(), argv.as_ptr());
-    }
-    Err(io::Error::last_os_error())
 }
 
 /// Wait for every process in the job to exit or stop.
@@ -581,6 +597,9 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
     let mut stop_status = None;
     let mut int_cnt = 0;
     let pgid = job.pgid();
+    // Forget a SIGINT from before this wait (Ctrl-C while the shell itself was busy), or it
+    // would interrupt this job.
+    test_clear_sigint();
     let mut i = 0;
     while let Some(pid) = job.pids().get(i) {
         if stop_status.is_some() {
@@ -588,6 +607,11 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
             break;
         }
         i += 1;
+        if pid.finished() {
+            // Already reaped (by update_jobs, for a job that ran in the background); waiting
+            // again would fail and lose its status.
+            continue;
+        }
         let pid = pid.pid();
         loop {
             // SIGINT interrupts waitpid (the handler is installed without SA_RESTART).  A
@@ -743,12 +767,9 @@ fn setup_group_term(pid: UnixPid, job: &Job) {
         {
             // Ignore, do in parent and child.
         }
-    } else {
-        // If not interactive then put all procs into the shells process group.
-        if let Err(_err) = unistd::setpgid(pid, unistd::Pid::from_raw(job.shell_pid().0)) {
-            // Ignore, do in parent and child.
-        }
     }
+    // Without job control a child stays in the process group it was born in (the shell's, or a
+    // subshell's), as in sh.
 }
 
 fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {

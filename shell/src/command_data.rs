@@ -158,6 +158,11 @@ enum RedirType {
 impl Display for RedirType {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            // The shell's own fds (pipes) are not part of the command as typed (`jobs` shows it).
+            RedirType::In(_, RedirArg::InternalFd(_))
+            | RedirType::Out(_, RedirArg::InternalFd(_))
+            | RedirType::OutTrunc(_, RedirArg::InternalFd(_))
+            | RedirType::InOut(_, RedirArg::InternalFd(_)) => Ok(()),
             RedirType::In(fd, arg) => write!(f, " {fd}<{arg}"),
             RedirType::InDirect(fd, arg) => write!(f, " {fd}<<{arg}"),
             RedirType::Out(fd, arg) => write!(f, " {fd}>>{arg}"),

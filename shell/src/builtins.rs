@@ -412,8 +412,13 @@ fn print_exports() {
 fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     let mut names = 0;
+    let mut options = true;
     for arg in args {
-        if names == 0 && arg.as_bytes().starts_with(b"-") {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg.as_bytes().starts_with(b"-") {
             if arg != "-p" {
                 builtin_error(
                     "export",
@@ -424,6 +429,7 @@ fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
             continue;
         }
+        options = false;
         names += 1;
         let (name, value) = match split_assignment(&arg) {
             Some((name, value)) => (name, Some(value.to_os_string())),
@@ -1015,6 +1021,32 @@ where
         _ => return None,
     };
     Some(status)
+}
+
+/// The names of the shell's built-in commands (the ones run_builtin runs).
+pub const BUILTIN_NAMES: &[&str] = &[
+    "alias", "bg", "cd", "export", "fg", "jobs", "kill", "ulimit", "umask", "unalias", "unset",
+    "wait",
+];
+
+/// True if name would run something as a command: a built-in, a path to an executable file,
+/// or an executable file in a $PATH directory.  (Aliases are not checked.)
+pub fn is_command(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &std::path::Path| {
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if name.is_empty() {
+        false
+    } else if BUILTIN_NAMES.contains(&name) {
+        true
+    } else if name.contains('/') {
+        executable(std::path::Path::new(name))
+    } else {
+        env::var_os("PATH")
+            .is_some_and(|paths| env::split_paths(&paths).any(|dir| executable(&dir.join(name))))
+    }
 }
 
 /// Takes a PathBuf, if it contains ~ then replaces it with HOME and returns the new PathBuf, else
