@@ -241,20 +241,23 @@ fn string_to_seed(str_seed: &str) -> [u8; 32] {
 /// Section: random
 ///
 /// Example:
-/// (test::assert-equal (vec 1 9 91) (random-seq 100 3 "42"))
+/// (test::assert-equal (vec 1 9 90) (random-seq 100 3 "42"))
 #[sl_sh_fn(fn_name = "random-seq")]
 fn generate_random_sequence(
     limit: usize,
     count: usize,
     seed_string: Option<String>,
 ) -> VMResult<Vec<usize>> {
+    if limit == 0 {
+        return Err(VMError::new("rand", "Expected positive limit"));
+    }
     if let Some(seed_string) = seed_string {
         let seed = string_to_seed(&seed_string);
         let mut rng = StdRng::from_seed(seed);
-        Ok((0..count).map(|_| rng.random_range(0..=limit)).collect())
+        Ok((0..count).map(|_| rng.random_range(0..limit)).collect())
     } else {
         let mut rng = rand::rng();
-        Ok((0..count).map(|_| rng.random_range(0..=limit)).collect())
+        Ok((0..count).map(|_| rng.random_range(0..limit)).collect())
     }
 }
 
