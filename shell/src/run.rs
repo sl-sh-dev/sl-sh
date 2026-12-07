@@ -34,16 +34,27 @@ pub fn setup_shell_tty(shell_terminal: FileDesc) {
 fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32 {
     job.mark_running();
     let status = if background {
-        if let Some(pid) = job.pids().last() {
-            jobs.set_last_background_pid(pid.pid());
+        let last_pid = job.pids().last().map(|pid| pid.pid());
+        let stealth = job.stealth();
+        let id = jobs.push_job(job);
+        if let Some(pid) = last_pid {
+            jobs.set_last_background_pid(pid);
+            // An interactive shell shows the job number and pid: [1] 12345
+            if jobs.interactive() && !stealth {
+                eprintln!("[{id}] {pid}");
+            }
         }
-        jobs.push_job(job);
         0
     } else {
         // wait_job only returns None for a job with no processes.
         let status = Sys::wait_job(&mut job).unwrap_or(0);
         if job.status() == JobStatus::Stopped {
-            jobs.push_job(job);
+            let id = jobs.push_job(job);
+            // The terminal shows ^Z, start a new line for the report.
+            if jobs.interactive() {
+                eprintln!();
+            }
+            jobs.report_job(id);
         }
         status
     };
@@ -87,6 +98,7 @@ fn run_command(
                 None => {
                     let mut job = jobs.new_job();
                     job.set_stealth(stealth);
+                    job.set_background(background);
                     match Sys::fork_exec(command, &mut job, jobs) {
                         Ok(()) => finish_run(background, job, jobs),
                         Err(err) => {
@@ -110,6 +122,10 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
         Run::Pipe(pipe) => {
             let mut job = jobs.new_job();
             job.set_stealth(force_background);
+            // The pipeline is in the background if its last command ends with &.  This has
+            // to be known before the first process starts, so it doesn't take the terminal.
+            let background = matches!(pipe.last(), Some(Run::BackgroundCommand(_)));
+            job.set_background(force_background || background);
             match run_pipe(&pipe[..], &mut job, jobs) {
                 Ok(background) => finish_run(force_background || background, job, jobs),
                 Err(err) => {
@@ -151,8 +167,9 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
         Run::Subshell(sub_run) => {
             let mut job = jobs.new_job();
             job.set_stealth(force_background);
+            job.set_background(force_background);
             match Sys::fork_run(sub_run, &mut job, jobs) {
-                Ok(()) => finish_run(false, job, jobs),
+                Ok(()) => finish_run(force_background, job, jobs),
                 Err(err) => {
                     // Make sure we restore the terminal...
                     jobs.restore_terminal();

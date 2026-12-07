@@ -58,7 +58,7 @@ use slvm::{INT_BITS, INT_MAX, INT_MIN, VMError, VMResult, Value};
 
 thread_local! {
     /// Env (job control status, etc) for the shell.
-    pub static SHELL_ENV: RefCell<shell::jobs::Jobs> = RefCell::new(shell::jobs::Jobs::new(true));
+    pub static SHELL_ENV: RefCell<shell::jobs::Jobs> = RefCell::new(shell::jobs::Jobs::new(false));
 }
 
 thread_local! {
@@ -652,9 +652,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 command.push(' ');
                 command.push_str(a);
             }
-            if Sys::is_tty(STDIN_FILENO) {
-                shell::run::setup_shell_tty(STDIN_FILENO);
-            }
+            // No job control for -c (as in sh): commands stay in slosh's process group.
             let tcommand = command.trim_start();
             status = if tcommand.starts_with('(') || tcommand.starts_with("$(") {
                 ENV.with(|env| {
@@ -677,9 +675,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         } else if let Some(script) = config.script {
             load_core_slosh();
             load_sloshrc_inner();
-            if Sys::is_tty(STDIN_FILENO) {
-                shell::run::setup_shell_tty(STDIN_FILENO);
-            }
+            // No job control for scripts (as in sh): commands stay in slosh's process group.
             status = ENV.with(|renv| {
                 let mut env = renv.borrow_mut();
                 let script = env.intern(&script);
@@ -731,28 +727,40 @@ fn run_shell_tty() -> i32 {
     if let Err(e) = con.history.set_file_name_and_load_history(history_file()) {
         eprintln!("Error loading history: {e}");
     }
+    // An interactive shell on a terminal has job control.
     shell::run::setup_shell_tty(STDIN_FILENO);
     SHELL_ENV.with(|jobs| {
-        jobs.borrow_mut().cap_term();
+        let mut jobs = jobs.borrow_mut();
+        jobs.set_interactive(true);
+        jobs.cap_term();
     });
     let mut status = 0;
+    let mut input_errors = 0;
     loop {
         SHELL_ENV.with(|jobs| {
             jobs.borrow_mut().reap_procs();
         });
         let prompt = ENV.with(|env| get_prompt(&mut env.borrow_mut()));
         let res = match con.read_line(Prompt::from(prompt), get_color_closure()) {
-            Ok(input) => input,
+            Ok(input) => {
+                input_errors = 0;
+                input
+            }
             Err(err) => match err.kind() {
-                ErrorKind::UnexpectedEof => {
-                    status = 1;
-                    break;
-                }
+                // Ctrl-D: exit with the last status, as sh does.
+                ErrorKind::UnexpectedEof => break,
                 ErrorKind::Interrupted => {
                     continue;
                 }
                 _ => {
-                    // Usually can just restore the tty and be back in action.
+                    // Usually can just restore the tty and be back in action, but don't spin
+                    // forever if the input is gone (the terminal closed, for instance).
+                    input_errors += 1;
+                    if input_errors > 3 {
+                        eprintln!("Error on input: {err}, exiting.");
+                        status = 1;
+                        break;
+                    }
                     SHELL_ENV.with(|jobs| {
                         jobs.borrow_mut().restore_terminal();
                     });

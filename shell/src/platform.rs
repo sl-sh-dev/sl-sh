@@ -37,16 +37,35 @@ pub trait Platform {
         jobs: &mut Jobs,
     ) -> Result<(), io::Error>;
     fn try_wait_pid(pid: Pid, job: &mut Job) -> (bool, Option<i32>);
+    /// Wait for the job to finish or stop and return its exit status (None for a job with no
+    /// processes).
     fn wait_job(job: &mut Job) -> Option<i32>;
-    /// Move the job for job_num to te foreground.
-    fn foreground_job(job: &mut Job, term_settings: &Option<TermSettings>)
-    -> Result<(), io::Error>;
+    /// Like wait_job, but stop waiting and return None if the shell gets SIGINT (for the `wait`
+    /// builtin).
+    fn wait_job_interruptible(job: &mut Job) -> Option<i32>;
+    /// Move the job to the foreground, continue it if stopped, and wait for it.  Returns its
+    /// exit status.
+    fn foreground_job(
+        job: &mut Job,
+        term_settings: &Option<TermSettings>,
+    ) -> Result<i32, io::Error>;
+    /// Send signal to pid (a negative pid is a process group).
+    fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error>;
+    /// The signal number for a name (TERM, SIGTERM or term) or a number.
+    fn signal_number(name: &str) -> Option<OsSignal>;
+    /// The names of the signals (without SIG) with their numbers, in number order.
+    fn signal_names() -> Vec<(OsSignal, String)>;
+    /// The description of a signal as the C library gives it ("Terminated", or "Terminated: 15"
+    /// on macOS); bash uses this to report a job killed by the signal.
+    fn signal_description(signal: OsSignal) -> String;
     /// Move the job for job_num to te background and running (start a stopped job in the background).
     fn background_job(job: &mut Job) -> Result<(), io::Error>;
     /// Duplicate a raw file descriptor to another file descriptor.
     fn dup2_fd(src_fd: FileDesc, dst_fd: FileDesc) -> Result<FileDesc, io::Error>;
     /// Get the current PID.
     fn getpid() -> Pid;
+    /// A Pid from its number.
+    fn pid_from_raw(pid: i32) -> Pid;
     /// Get the current machines hostname if available.
     fn gethostname() -> Option<OsString>;
     /// Get current UID of the process.

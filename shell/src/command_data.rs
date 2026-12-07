@@ -38,18 +38,29 @@ impl Arg {
                 let (input, output) = Sys::anon_pipe()?;
                 let mut run = run.clone();
                 run.push_stdout_front(Some(output));
+                // As in sh, a command substitution has no job control: it stays in the shell's
+                // process group and never takes the terminal.
                 let mut job = jobs.new_job();
+                job.set_no_job_control();
                 Sys::fork_run(&run, &mut job, jobs)?;
                 let lines = io::BufReader::new(unsafe { File::from_file_desc(input) }).lines();
                 let mut val = String::new();
+                let mut result = Ok(());
                 for (i, line) in lines.enumerate() {
                     if i > 0 {
                         val.push(' ');
                     }
-                    let line = line?;
-                    val.push_str(line.trim());
+                    match line {
+                        Ok(line) => val.push_str(line.trim()),
+                        Err(err) => {
+                            result = Err(err);
+                            break;
+                        }
+                    }
                 }
-                Ok(val.into())
+                // Wait for it so it doesn't stay a zombie.
+                Sys::wait_job(&mut job);
+                result.map(|_| val.into())
             }
             Self::Var(var_name) => {
                 if let Some(val) = jobs.get_env_or_local_var(var_name) {

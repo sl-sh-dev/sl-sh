@@ -229,7 +229,7 @@ impl Platform for Sys {
                 Err(_) => break,
             }
         }
-        job.add_process(UnixPid(pid), program.to_string_lossy());
+        job.add_process(UnixPid(pid), command.to_string());
         Ok(())
     }
 
@@ -237,97 +237,91 @@ impl Platform for Sys {
         wait_pid(pid, job, false)
     }
 
-    /// Wait for every process in the job to exit or stop.
-    ///
-    /// Returns the exit status of the job (the status of its last process, as sh does for a
-    /// pipeline).  A process killed by a signal has status 128 plus the signal number.  If the job
-    /// stopped, it is marked stopped and the status is 128 plus the stop signal.
     fn wait_job(job: &mut Job) -> Option<i32> {
-        let mut stop_status = None;
-        let mut int_cnt = 0;
-        let pgid = job.pgid();
-        let mut i = 0;
-        while let Some(pid) = job.pids().get(i) {
-            if stop_status.is_some() {
-                // The job stopped, go back to the shell (the rest of the job was stopped too).
-                break;
-            }
-            i += 1;
-            let pid = pid.pid();
-            loop {
-                // SIGINT interrupts waitpid (the handler is installed without SA_RESTART), so
-                // pass it on to the job here.  A SIGINT that arrives between this check and the
-                // waitpid call is passed on with the next one.
-                if test_clear_sigint() {
-                    if int_cnt == 0 {
-                        if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGINT) {
-                            eprintln!("ERROR sending SIGINT to child process group {pgid}, {err}");
-                        }
-                    } else if int_cnt == 1 {
-                        if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGTERM) {
-                            eprintln!("ERROR sending SIGTERM to child process group {pgid}, {err}");
-                        }
-                    } else if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGKILL) {
-                        eprintln!("ERROR sending SIGKILL to child process group {pgid}, {err}");
-                    }
-                    int_cnt += 1;
-                }
-                let (finished, status) = wait_pid(pid, job, true);
-                if finished {
-                    if job.status() == JobStatus::Stopped {
-                        stop_status = status;
-                    }
-                    break;
-                }
-            }
-        }
-        if stop_status.is_some() {
-            return stop_status;
-        }
-        job.pids().last().map(|last| match last {
-            PidStatus::Done(_, status) => *status,
-            PidStatus::Signaled(_, signal) => 128 + signal,
-            // The status was lost (the wait failed), treat it as a failure.
-            PidStatus::Error(_) | PidStatus::Running(_) => 1,
-        })
+        wait_job_inner(job, false)
     }
 
-    /// Move the job for job_num to te foreground.
+    fn wait_job_interruptible(job: &mut Job) -> Option<i32> {
+        wait_job_inner(job, true)
+    }
+    /// Move the job to the foreground (give it the terminal), continue it if it is stopped, and
+    /// wait for it.  Returns its exit status.
     fn foreground_job(
         job: &mut Job,
         term_settings: &Option<UnixTermSettings>,
-    ) -> Result<(), io::Error> {
+    ) -> Result<i32, io::Error> {
         let pgid = job.pgid();
+        job.set_background(false);
+        unistd::tcsetpgrp(
+            UnixFileDesc(libc::STDIN_FILENO),
+            unistd::Pid::from_raw(pgid.0),
+        )?;
         if let JobStatus::Stopped = job.status() {
-            let ppgid = unistd::Pid::from_raw(-pgid.0);
-            signal::kill(ppgid, Signal::SIGCONT)?;
-            let ppgid = unistd::Pid::from_raw(pgid.0);
-            unistd::tcsetpgrp(UnixFileDesc(libc::STDIN_FILENO), ppgid)?;
-            job.mark_running();
-            Self::wait_job(job);
-            if let Some(term_settings) = term_settings {
-                Self::restore_terminal(term_settings, job.shell_pid())?;
-            }
-        } else {
-            let ppgid = unistd::Pid::from_raw(pgid.0);
-            // The job is running, so no sig cont needed...
-            unistd::tcsetpgrp(UnixFileDesc(libc::STDIN_FILENO), ppgid)?;
-            Self::wait_job(job);
-            if let Some(term_settings) = term_settings {
-                Self::restore_terminal(term_settings, job.shell_pid())?;
-            }
+            signal::kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGCONT)?;
         }
-        Ok(())
+        job.mark_running();
+        let status = Self::wait_job(job).unwrap_or(0);
+        if let Some(term_settings) = term_settings {
+            Self::restore_terminal(term_settings, job.shell_pid())?;
+        }
+        Ok(status)
     }
 
-    /// Move the job for job_num to te background and running (start a stopped job in the background).
+    fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error> {
+        let signal = Signal::try_from(signal)?;
+        Ok(kill(unistd::Pid::from_raw(pid), signal)?)
+    }
+
+    fn signal_number(name: &str) -> Option<OsSignal> {
+        if let Ok(num) = name.parse::<i32>() {
+            return Signal::try_from(num).ok().map(|signal| signal as i32);
+        }
+        let upper = name.to_ascii_uppercase();
+        let full = if upper.starts_with("SIG") {
+            upper
+        } else {
+            format!("SIG{upper}")
+        };
+        Signal::iterator()
+            .find(|signal| signal.as_str() == full)
+            .map(|signal| signal as i32)
+    }
+
+    fn signal_names() -> Vec<(OsSignal, String)> {
+        let mut names: Vec<(OsSignal, String)> = Signal::iterator()
+            .map(|signal| {
+                let name = signal.as_str();
+                (
+                    signal as i32,
+                    name.strip_prefix("SIG").unwrap_or(name).to_string(),
+                )
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn signal_description(signal: OsSignal) -> String {
+        // strsignal returns a pointer to a static (or thread local) string, copy it right away.
+        let desc = unsafe { libc::strsignal(signal) };
+        if desc.is_null() {
+            format!("Signal {signal}")
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(desc) }
+                .to_string_lossy()
+                .to_string()
+        }
+    }
+
+    /// Continue a stopped job in the background.
     fn background_job(job: &mut Job) -> Result<(), io::Error> {
         let pgid = job.pgid();
+        job.set_background(true);
         if let JobStatus::Stopped = job.status() {
             let ppgid = unistd::Pid::from_raw(-pgid.0);
             signal::kill(ppgid, Signal::SIGCONT)?;
-            job.mark_running();
         }
+        job.mark_running();
         Ok(())
     }
 
@@ -341,6 +335,10 @@ impl Platform for Sys {
     /// Get the current PID.
     fn getpid() -> UnixPid {
         UnixPid(unistd::getpid().into())
+    }
+
+    fn pid_from_raw(pid: i32) -> UnixPid {
+        UnixPid(pid)
     }
 
     /// Get the current machines hostname if available.
@@ -573,6 +571,62 @@ where
     Err(io::Error::last_os_error())
 }
 
+/// Wait for every process in the job to exit or stop.
+///
+/// Returns the exit status of the job (the status of its last process, as sh does for a
+/// pipeline).  A process killed by a signal has status 128 plus the signal number.  If the job
+/// stopped, it is marked stopped and the status is 128 plus the stop signal.  Returns None for
+/// a job with no processes, or (when interruptible) if the shell got SIGINT while waiting.
+fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
+    let mut stop_status = None;
+    let mut int_cnt = 0;
+    let pgid = job.pgid();
+    let mut i = 0;
+    while let Some(pid) = job.pids().get(i) {
+        if stop_status.is_some() {
+            // The job stopped, go back to the shell (the rest of the job was stopped too).
+            break;
+        }
+        i += 1;
+        let pid = pid.pid();
+        loop {
+            // SIGINT interrupts waitpid (the handler is installed without SA_RESTART).  A
+            // SIGINT that arrives between this check and the waitpid call is seen with the
+            // next one.
+            if test_clear_sigint() {
+                if interruptible {
+                    return None;
+                }
+                // A job in its own process group did not get the SIGINT (the shell got it from
+                // something other than the terminal), so pass it on, harder each time.  A job
+                // without job control is in the shell's group and already got it.
+                if job.interactive() {
+                    let signal = match int_cnt {
+                        0 => Signal::SIGINT,
+                        1 => Signal::SIGTERM,
+                        _ => Signal::SIGKILL,
+                    };
+                    if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), signal) {
+                        eprintln!("ERROR sending {signal} to child process group {pgid}, {err}");
+                    }
+                    int_cnt += 1;
+                }
+            }
+            let (finished, status) = wait_pid(pid, job, true);
+            if finished {
+                if job.status() == JobStatus::Stopped {
+                    stop_status = status;
+                }
+                break;
+            }
+        }
+    }
+    if stop_status.is_some() {
+        return stop_status;
+    }
+    job.pids().last().map(PidStatus::exit_status)
+}
+
 /// Wait for pid and record what happened to it in job.
 ///
 /// Returns (finished, status).  finished is true if the process exited, was killed or stopped
@@ -608,7 +662,11 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
             job.process_signaled(UnixPid(pid.into()), signal as i32);
             (true, Some(128 + signal as i32))
         }
-        Ok(WaitStatus::Continued(_)) => (false, None),
+        Ok(WaitStatus::Continued(_)) => {
+            // Continued by someone else (kill -CONT).
+            job.mark_running();
+            (false, None)
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Ok(WaitStatus::PtraceEvent(_pid, _signal, _)) => (false, None),
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -679,8 +737,10 @@ fn setup_group_term(pid: UnixPid, job: &Job) {
         if let Err(_err) = unistd::setpgid(pid, pgid) {
             // Ignore, do in parent and child.
         }
-        // XXXX only if foreground
-        if let Err(_err) = unistd::tcsetpgrp(UnixFileDesc(libc::STDIN_FILENO), pgid) {
+        // Only a foreground job gets the terminal.
+        if !job.background()
+            && let Err(_err) = unistd::tcsetpgrp(UnixFileDesc(libc::STDIN_FILENO), pgid)
+        {
             // Ignore, do in parent and child.
         }
     } else {
