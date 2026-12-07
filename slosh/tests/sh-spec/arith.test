@@ -1,0 +1,166 @@
+# Arithmetic expansion $((...)) (POSIX 2.6.4), and bash's ((...)) and for ((...)).
+
+#### precedence and parentheses
+echo $((1 + 2 * 3 - 4 / 2)) $(( (1 + 2) * 3 )) $((2 * (3 + 4) % 5))
+## stdout: 5 9 4
+
+#### division and remainder truncate toward zero
+echo $((7 / 2)) $((-7 / 2)) $((7 % 3)) $((-7 % 3))
+## stdout: 3 -3 1 -1
+
+#### unary operators
+echo $((-3)) $((+3)) $((!0)) $((!7)) $((~0)) $((- -3))
+## stdout: -3 3 1 0 -1 3
+
+#### comparison and logic
+echo $((1 < 2)) $((2 <= 1)) $((3 >= 3)) $((1 == 1)) $((1 != 1)) $((2 && 3)) $((0 || 0))
+## stdout: 1 0 1 1 0 1 0
+
+#### bit operators
+echo $((6 & 3)) $((6 | 3)) $((6 ^ 3)) $((1 << 4)) $((256 >> 4))
+## stdout: 2 7 5 16 16
+
+#### conditional
+echo $((1 ? 10 : 20)) $((0 ? 10 : 20)) $((0 ? 1 : 0 ? 2 : 3))
+## stdout: 10 20 3
+
+#### hex and octal constants
+echo $((0x1F)) $((0xff)) $((010)) $((0))
+## stdout: 31 255 8 0
+
+#### variables with and without $
+x=6
+echo $((x * 7)) $(($x * 7)) $(( x+x ))
+## stdout: 42 42 12
+
+#### an unset or empty variable is 0
+unset u
+e=
+echo $((u + 1)) $((e + 2))
+## stdout: 1 2
+
+#### assignment operators
+x=10
+: $((x += 5)) $((y = x * 2))
+echo $x $y
+: $((x -= 1)) $((x *= 2)) $((x /= 4)) $((x %= 4)) $((x <<= 3)) $((x >>= 1)) $((x |= 1)) $((x &= 7)) $((x ^= 2))
+echo $x
+## stdout:
+15 30
+7
+
+#### only the branch taken is evaluated
+x=0
+: $((0 && (x = 1))) $((1 || (x = 2))) $((1 ? 0 : (x = 3)))
+echo $x
+echo $((0 && 1 / 0))
+## stdout:
+0
+0
+
+#### expansions inside an expression
+n=4
+echo $(( $(echo 3) + n )) $((`echo 2` * 2)) $(( ${n} * 2 ))
+## stdout: 7 4 8
+
+#### double quotes in an expression are removed
+echo $(( "3" + 4 ))
+## skip: dash
+## stdout: 7
+
+#### a result in double quotes and inside a word
+echo "$((2 + 3))" x$((4))y
+## stdout: 5 x4y
+
+#### an unquoted result is split
+IFS=-
+for w in $((0 - 12)); do echo "<$w>"; done
+## stdout:
+<>
+<12>
+
+#### the value of a variable can be an expression
+v='2 + 3'
+echo $((v * 2))
+## skip: dash
+## stdout: 10
+
+#### division by zero is an error
+echo $((1 / 0))
+## status: nonzero
+## stderr: nonempty
+
+#### a syntax error
+echo $((1 +))
+## status: nonzero
+## stderr: nonempty
+
+#### a command substitution starting with a subshell
+echo $((echo a) | tr a b)
+## skip: dash
+## stdout: b
+
+#### 64-bit integers wrap
+echo $((9223372036854775807 + 1))
+## stdout: -9223372036854775808
+
+#### bash: increment, decrement, power, comma and bases
+n=3
+echo $((n++)) $n $((++n)) $((n--)) $((--n)) $((2 ** 10)) $((1, 2)) $((2#101)) $((16#ff))
+## skip: dash
+## stdout: 3 4 5 5 3 1024 2 5 255
+
+#### bash: the (( )) command
+((5 > 3)) && echo gt
+((0)) || echo zero
+((z = 4))
+echo z=$z
+((x = 1)) > /dev/null
+echo x=$x
+if ((z == 4)); then echo four; fi
+## skip: dash
+## stdout:
+gt
+zero
+z=4
+x=1
+four
+
+#### bash: (( )) status
+((0)); echo $?
+((-1)); echo $?
+## skip: dash
+## stdout:
+1
+0
+
+#### bash: ((a) ...) is still a nested subshell
+((echo a) | tr a b)
+## skip: dash
+## stdout: b
+
+#### bash: the C-style for loop
+for ((i = 0; i < 3; i++)); do echo $i; done
+## skip: dash
+## stdout:
+0
+1
+2
+
+#### bash: for (( )) with continue, break and empty parts
+for ((i = 0; i < 6; i++)); do
+  if ((i == 1)); then continue; fi
+  if ((i == 4)); then break; fi
+  echo $i
+done
+k=0
+for ((; k < 2;)); do k=$((k + 1)); echo k$k; done
+for (( ; ; )); do echo once; break; done
+## skip: dash
+## stdout:
+0
+2
+3
+k1
+k2
+once

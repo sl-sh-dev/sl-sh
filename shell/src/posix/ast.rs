@@ -74,6 +74,15 @@ pub enum CommandKind {
     },
     /// `case word in pattern|pattern) body;; ... esac`
     Case { word: Word, arms: Vec<CaseArm> },
+    /// `(( expression ))` (bash): status 0 if the expression is not 0.
+    Arith(Word),
+    /// `for (( init; cond; step )); do body; done` (bash).
+    ArithFor {
+        init: Word,
+        cond: Word,
+        step: Word,
+        body: Program,
+    },
 }
 
 /// One `pattern|pattern) body;;` of a case command.
@@ -98,7 +107,8 @@ impl CommandKind {
                 .chain(otherwise.as_mut())
                 .collect(),
             CommandKind::Loop { cond, body, .. } => vec![cond, body],
-            CommandKind::For { body, .. } => vec![body],
+            CommandKind::For { body, .. } | CommandKind::ArithFor { body, .. } => vec![body],
+            CommandKind::Arith(_) => Vec::new(),
             CommandKind::Case { arms, .. } => arms.iter_mut().map(|arm| &mut arm.body).collect(),
         }
     }
@@ -196,8 +206,9 @@ pub enum WordPart {
     Param(Param),
     /// $(...) or `...`
     CmdSubst(Program),
-    /// $((...)): the expression text.
-    Arith(String),
+    /// $((...)): the expression, with its parameter expansions and command substitutions (as in
+    /// "...", but a `"` is removed).
+    Arith(Word),
     /// ~ or ~user at the start of a word (or after = and : in an assignment).
     Tilde(String),
 }
@@ -285,7 +296,10 @@ impl Display for Command {
                 }
             }
             CommandKind::Subshell(program) => {
-                write!(f, "({program})")?;
+                // ( (a) ) needs the space, or it would be read as ((...)).
+                let text = program.to_string();
+                let space = if text.starts_with('(') { " " } else { "" };
+                write!(f, "({space}{text})")?;
                 sep = " ";
             }
             kind => {
@@ -345,6 +359,26 @@ fn write_compound(f: &mut Formatter<'_>, kind: &CommandKind) -> fmt::Result {
             }
             write!(f, "; do {} done", List(body))
         }
+        CommandKind::Arith(expr) => {
+            f.write_str("((")?;
+            write_arith(f, expr)?;
+            f.write_str("))")
+        }
+        CommandKind::ArithFor {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            // Each expression keeps its own blanks.
+            f.write_str("for ((")?;
+            write_arith(f, init)?;
+            f.write_str(";")?;
+            write_arith(f, cond)?;
+            f.write_str(";")?;
+            write_arith(f, step)?;
+            write!(f, ")); do {} done", List(body))
+        }
         CommandKind::Case { word, arms } => {
             write!(f, "case {word} in")?;
             for arm in arms {
@@ -402,6 +436,29 @@ impl Display for Word {
 }
 
 /// Write text in single quotes ('it'\''s').
+/// The parts of a "..." word, or of an arithmetic expression, without the quotes.
+fn write_dquoted(f: &mut Formatter<'_>, parts: &[WordPart]) -> fmt::Result {
+    for part in parts {
+        match part {
+            WordPart::Quoted(text) => {
+                for ch in text.chars() {
+                    if matches!(ch, '$' | '`' | '"' | '\\') {
+                        f.write_str("\\")?;
+                    }
+                    write!(f, "{ch}")?;
+                }
+            }
+            part => write!(f, "{part}")?,
+        }
+    }
+    Ok(())
+}
+
+/// An arithmetic expression: written as it was, as in "..." (a " in it was removed).
+fn write_arith(f: &mut Formatter<'_>, expr: &Word) -> fmt::Result {
+    write_dquoted(f, &expr.0)
+}
+
 fn single_quote(f: &mut Formatter<'_>, text: &str) -> fmt::Result {
     write!(f, "'{}'", text.replace('\'', r"'\''"))
 }
@@ -413,19 +470,7 @@ impl Display for WordPart {
             WordPart::Quoted(text) => single_quote(f, text),
             WordPart::DQuoted(parts) => {
                 f.write_str("\"")?;
-                for part in parts {
-                    match part {
-                        WordPart::Quoted(text) => {
-                            for ch in text.chars() {
-                                if matches!(ch, '$' | '`' | '"' | '\\') {
-                                    f.write_str("\\")?;
-                                }
-                                write!(f, "{ch}")?;
-                            }
-                        }
-                        part => write!(f, "{part}")?,
-                    }
-                }
+                write_dquoted(f, parts)?;
                 f.write_str("\"")
             }
             WordPart::Param(param) => {
@@ -445,7 +490,11 @@ impl Display for WordPart {
                 let space = if text.starts_with('(') { " " } else { "" };
                 write!(f, "$({space}{text})")
             }
-            WordPart::Arith(expr) => write!(f, "$(({expr}))"),
+            WordPart::Arith(expr) => {
+                f.write_str("$((")?;
+                write_arith(f, expr)?;
+                f.write_str("))")
+            }
             WordPart::Tilde(user) => write!(f, "~{user}"),
         }
     }

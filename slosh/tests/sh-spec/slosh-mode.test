@@ -168,3 +168,15 @@ true
 true; (cd /)
 case $PWD in /) echo moved;; *) echo stayed;; esac
 ## stdout: stayed
+
+#### a line starting with (( )) is a shell arithmetic command
+((5 > 3)) && echo gt
+n=1
+((n == 1)) && echo one
+## stdout:
+gt
+one
+
+#### Lisp that starts with (( stays Lisp
+((fn (x) (prn x)) 1)
+## stdout: 1

@@ -2,7 +2,7 @@
 //! redirections undone afterwards; everything else runs in forked children.
 
 use super::ast::*;
-use super::expand::{expand_pattern, expand_target, expand_text, expand_words};
+use super::expand::{eval_arith, expand_pattern, expand_target, expand_text, expand_words};
 use super::parse::{ParseError, parse};
 use crate::builtins::{self, run_builtin};
 use crate::jobs::{Job, Jobs, Jump};
@@ -380,6 +380,14 @@ fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
         })),
         CommandKind::For { name, words, body } => run_for(name, words.as_deref(), body, jobs),
         CommandKind::Case { word, arms } => run_case(word, arms, jobs),
+        // ((expr)): 0 if the value is not 0, else 1.
+        CommandKind::Arith(expr) => eval_arith(expr, jobs).map(|value| i32::from(value == 0)),
+        CommandKind::ArithFor {
+            init,
+            cond,
+            step,
+            body,
+        } => run_arith_for(init, cond, step, body, jobs),
     };
     result.unwrap_or_else(report)
 }
@@ -451,6 +459,43 @@ fn run_for(
         }
         Some(run_list(body, jobs))
     }))
+}
+
+/// for ((init; cond; step)): init once, then the body while cond is not 0 (an empty cond is
+/// 1), with step after each pass (also after continue).
+fn run_arith_for(
+    init: &Word,
+    cond: &Word,
+    step: &Word,
+    body: &Program,
+    jobs: &mut Jobs,
+) -> Result<i32, String> {
+    eval_arith(init, jobs)?;
+    let mut first = true;
+    let mut error = None;
+    let status = run_loop(jobs, |jobs| {
+        let mut test = || {
+            if !std::mem::take(&mut first) {
+                eval_arith(step, jobs)?;
+            }
+            if cond.0.is_empty() {
+                return Ok(true);
+            }
+            eval_arith(cond, jobs).map(|value| value != 0)
+        };
+        match test() {
+            Ok(true) => Some(run_list(body, jobs)),
+            Ok(false) => None,
+            Err(err) => {
+                error = Some(err);
+                None
+            }
+        }
+    });
+    match error {
+        Some(err) => Err(err),
+        None => Ok(status),
+    }
 }
 
 /// case: run the body of the first arm with a pattern matching the word.  The status is the

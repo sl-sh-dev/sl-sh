@@ -1,11 +1,15 @@
 //! Decides whether text from the user is Lisp or a shell (POSIX sh) command.
 //!
 //! The rule: text whose first non-blank character is `(` is Lisp, everything else is a shell
-//! command.  One refinement: a `(` line that does not read and compile as Lisp, but is a
-//! complete shell command, runs as a shell command, so a pasted subshell like
-//! `(cd dir && make)` works.  `(do ...)` always forces Lisp; to force a shell subshell use
-//! `{ (...); }` (a group, once the POSIX parser supports it) or start the line with something
-//! other than `(`.
+//! command.  Two refinements:
+//! - A `(` line that does not read and compile as Lisp, but is a complete shell command, runs
+//!   as a shell command, so a pasted subshell like `(cd dir && make)` works.
+//! - A line that starts with bash's arithmetic command, `(( expression ))`, is a shell
+//!   command (`((n > 3)) && echo big`), as bash reads it: the text up to the matching `))`
+//!   must be an expression, so Lisp like `((fn (x) x) 1)` stays Lisp.
+//!
+//! `(do ...)` always forces Lisp; to force a shell subshell use `{ (...); }` or start the line
+//! with something other than `(`.
 //!
 //! The REPL, `slosh -c`, piped stdin, the editor's Enter key, completion and syntax colouring
 //! all use this module so they agree.
@@ -107,6 +111,9 @@ pub fn classify(text: &str, env: &mut SloshVm) -> Mode {
     }
     if forced_lisp(text) {
         return Mode::Lisp;
+    }
+    if posix::starts_with_arith_command(text.trim()) {
+        return Mode::Posix { lisp_error: None };
     }
     match check_lisp(text, env) {
         Ok(()) => Mode::Lisp,

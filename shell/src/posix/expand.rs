@@ -154,8 +154,9 @@ impl<'a> Fields<'a> {
                 let output = exec::capture(program, self.jobs);
                 self.result(output.trim_end_matches('\n'), quoted);
             }
-            WordPart::Arith(_) => {
-                return Err("arithmetic expansion is not supported yet".to_string());
+            WordPart::Arith(expr) => {
+                let value = eval_arith(expr, self.jobs)?;
+                self.result(&value.to_string(), quoted);
             }
         }
         Ok(())
@@ -483,6 +484,32 @@ pub fn expand_text(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     let mut fields = Fields::new(jobs, Mode::Text);
     fields.parts(&word.0, false)?;
     Ok(fields.finish_text().0)
+}
+
+/// Expand and evaluate an arithmetic expression ($((...)), ((...))).
+pub fn eval_arith(expr: &Word, jobs: &mut Jobs) -> Result<i64, Error> {
+    let text = {
+        let mut fields = Fields::new(jobs, Mode::Text);
+        fields.parts(&expr.0, true)?;
+        fields.finish_text().0
+    };
+    super::arith::eval(&text, &mut ShellVars(jobs))
+}
+
+/// The shell's variables, for arithmetic.
+struct ShellVars<'a>(&'a mut Jobs);
+
+impl super::arith::Vars for ShellVars<'_> {
+    fn get(&self, name: &str) -> Option<String> {
+        param_value(self.0, name)
+    }
+
+    fn set(&mut self, name: &str, value: i64) -> Result<(), String> {
+        match crate::builtins::set_var(self.0, name.into(), value.to_string().into()) {
+            0 => Ok(()),
+            _ => Err(format!("{name}: can not assign")),
+        }
+    }
 }
 
 /// Expand a word as a glob pattern (for ${x#pattern}): quoted characters match themselves.
