@@ -535,7 +535,15 @@ impl Jobs {
                 eprintln!("{}", self.report_line(job, false));
             }
         }
-        self.jobs.retain(|job| job.status() != JobStatus::Done);
+        // Without job control (a script), a finished job stays until `wait` collects its status,
+        // as in sh.  An interactive shell drops it once reported.
+        let interactive = self.interactive;
+        let gone = |job: &Job| job.status() == JobStatus::Done && (interactive || job.stealth);
+        let done: Vec<u32> = done
+            .into_iter()
+            .filter(|id| self.jobs.iter().any(|job| job.id == *id && gone(job)))
+            .collect();
+        self.jobs.retain(|job| !gone(job));
         self.recent.retain(|id| !done.contains(id));
     }
 
@@ -602,10 +610,11 @@ impl Jobs {
         self.alias.insert(name, value);
     }
 
-    /// Print the alias for name (as `alias name='value'`) if set, returns false if it is not.
+    /// Print the alias for name (as `name='value'`, the POSIX format) if set, returns false if
+    /// it is not.
     pub fn print_alias(&self, name: &str) -> bool {
         if let Some(value) = self.alias.get(name) {
-            println!("alias {name}={}", sh_quote(&value.to_string()));
+            println!("{name}={}", sh_quote(&value.to_string()));
             true
         } else {
             false
