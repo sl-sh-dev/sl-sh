@@ -97,33 +97,28 @@ fn check_balanced_delimiters(input: &str) -> bool {
 }
 
 // Like the liner default but make '(' and ')' their own words for cleaner completions.
+// Words are split on any whitespace (a newline of a multi-line buffer, a tab),
+// a backslash escapes a space or paren (not a newline or tab).
 fn get_liner_words(buf: &Buffer) -> Vec<(usize, usize)> {
     let mut res = Vec::new();
 
     let mut word_start = None;
-    let mut just_had_backslash = false;
+    let mut escaped = false;
 
-    for (i, str) in buf.range_graphemes_all().enumerate() {
-        if str == "\\" {
-            just_had_backslash = true;
-            continue;
-        }
-
-        if let Some(start) = word_start {
-            if (str == " " || str == "(" || str == ")") && !just_had_backslash {
+    for (i, g) in buf.range_graphemes_all().enumerate() {
+        let is_space = !g.is_empty() && g.chars().all(char::is_whitespace);
+        let is_paren = (g == "(" || g == ")") && !escaped;
+        if (is_space && !(escaped && g == " ")) || is_paren {
+            if let Some(start) = word_start.take() {
                 res.push((start, i));
-                if str == "(" || str == ")" {
-                    res.push((i, i + 1));
-                }
-                word_start = None;
             }
-        } else if str == "(" || str == ")" {
-            res.push((i, i + 1));
-        } else if str != " " {
+            if is_paren {
+                res.push((i, i + 1));
+            }
+        } else if word_start.is_none() {
             word_start = Some(i);
         }
-
-        just_had_backslash = false;
+        escaped = g == "\\" && !escaped;
     }
 
     if let Some(start) = word_start {
@@ -156,4 +151,36 @@ pub fn make_editor_rules() -> Box<dyn EditorRules> {
         NewlineForBackSlashAndSlShSyntaxRule {},
     );
     Box::new(editor_rules)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(s: &str) -> Vec<String> {
+        let buf = Buffer::from(s);
+        get_liner_words(&buf)
+            .into_iter()
+            .map(|(a, b)| buf.range(a, b).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn liner_words() {
+        assert_eq!(words("(ls -l)"), ["(", "ls", "-l", ")"]);
+        assert_eq!(words("  a  b "), ["a", "b"]);
+        // Any whitespace splits, the lines of a multi-line buffer.
+        assert_eq!(words("(if x\n\tfoo)"), ["(", "if", "x", "foo", ")"]);
+        assert_eq!(words("a\r\nb"), ["a", "b"]);
+        // A backslash escapes a space or paren.
+        assert_eq!(words("cd my\\ dir"), ["cd", "my\\ dir"]);
+        assert_eq!(words("\\ a"), ["\\ a"]);
+        assert_eq!(words("f\\(x"), ["f\\(x"]);
+        // But not a newline (line continuation) or a tab.
+        assert_eq!(words("ls \\\nfoo"), ["ls", "\\", "foo"]);
+        assert_eq!(words("a\\\tb"), ["a\\", "b"]);
+        // An escaped backslash does not escape.
+        assert_eq!(words("a\\\\ b"), ["a\\\\", "b"]);
+        assert!(words("").is_empty());
+    }
 }

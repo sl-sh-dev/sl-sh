@@ -100,33 +100,28 @@ fn load_repl_settings(repl_settings: &Expression) -> ReplSettings {
 }
 
 // Like the liner default but make '(' and ')' their own words for cleaner completions.
+// Words are split on any whitespace (a newline of a multi-line buffer, a tab),
+// a backslash escapes a space or paren (not a newline or tab).
 fn get_liner_words(buf: &Buffer) -> Vec<(usize, usize)> {
     let mut res = Vec::new();
 
     let mut word_start = None;
-    let mut just_had_backslash = false;
+    let mut escaped = false;
 
-    for (i, str) in buf.range_graphemes_all().enumerate() {
-        if str == "\\" {
-            just_had_backslash = true;
-            continue;
-        }
-
-        if let Some(start) = word_start {
-            if (str == " " || str == "(" || str == ")") && !just_had_backslash {
+    for (i, g) in buf.range_graphemes_all().enumerate() {
+        let is_space = !g.is_empty() && g.chars().all(char::is_whitespace);
+        let is_paren = (g == "(" || g == ")") && !escaped;
+        if (is_space && !(escaped && g == " ")) || is_paren {
+            if let Some(start) = word_start.take() {
                 res.push((start, i));
-                if str == "(" || str == ")" {
-                    res.push((i, i + 1));
-                }
-                word_start = None;
             }
-        } else if str == "(" || str == ")" {
-            res.push((i, i + 1));
-        } else if str != " " {
+            if is_paren {
+                res.push((i, i + 1));
+            }
+        } else if word_start.is_none() {
             word_start = Some(i);
         }
-
-        just_had_backslash = false;
+        escaped = g == "\\" && !escaped;
     }
 
     if let Some(start) = word_start {
