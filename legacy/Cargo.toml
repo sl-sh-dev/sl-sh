@@ -14,11 +14,10 @@ glob = "0.3"
 nix = "0.23.1"
 unicode-segmentation = "1.7.1"
 unicode_reader = "1"
-unicode-width = "0.1"
-rand = "0.8.3"
+unicode-width = "0.2"
+rand = "0.10"
 walkdir = "2"
 same-file = "1.0.6"
-remove_dir_all = "0.8"
 #jemallocator = "0.3.2"
 regex = "1.5"
 sl-sh-proc-macros = { git = "https://github.com/sl-sh-dev/sl-sh-proc-macros.git" }
@@ -36,7 +35,7 @@ lto = true
 panic = "abort"
 
 [dev-dependencies]
-criterion = "0.3"
+criterion = "0.8"
 
 [[bench]]
 name = "start_benchmark"
