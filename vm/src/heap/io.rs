@@ -35,6 +35,12 @@ impl HeapIo {
         Self { io }
     }
 
+    /// An io that is already closed (what a collected io's slot holds).
+    pub fn closed() -> Self {
+        let io = Arc::new(Mutex::new(Io::Closed));
+        Self { io }
+    }
+
     pub fn close(&self) {
         if let Ok(mut guard) = self.io.lock() {
             *guard = Io::Closed

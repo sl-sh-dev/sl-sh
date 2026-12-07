@@ -35,3 +35,7 @@
 (let ([pid, out, err] (sh "echo o; echo e >&2" :> :2>))
   (test::assert-equal "o\n" (read-all out))
   (test::assert-equal "e\n" (read-all err)))
+
+;; Files Lisp never closes are collected, so their fds don't run out.
+(dotimes-i i 1000 (let ([pid, out] (sh "true" :>)) (read-all out)))
+(test::assert-true (int? (first (sh "true" :>))))
