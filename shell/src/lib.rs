@@ -6,6 +6,7 @@ pub mod jobs;
 pub mod parse;
 pub mod platform;
 pub mod run;
+pub mod scan;
 pub mod signals;
 
 /// The name to start error messages with, as sh and bash do ("bash: foo: command not found").
