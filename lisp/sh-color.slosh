@@ -209,7 +209,7 @@ Section: shell
                  (set! in-sys-command #f)
                  (set! in-quote #f)
                  (set! last-ch \space)
-                 (set! is-lisp (str-starts-with line \())
+                 (set! is-lisp (identical? (input-mode line) :lisp))
 
                  (if (<= (len line) 1) (clear! sys-syms))
                  (set! out (str-map line str-mapper-fn))

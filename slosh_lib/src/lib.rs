@@ -36,6 +36,7 @@ use sl_liner::{ColorClosure, Context, Prompt, keymap};
 mod completions;
 pub mod debug;
 mod liner_rules;
+pub mod mode;
 
 pub use sl_compiler::load_eval::load_one_expression;
 pub use sl_compiler::load_eval::run_reader;
@@ -43,6 +44,7 @@ mod shell_builtins;
 
 use crate::completions::ShellCompleter;
 use crate::liner_rules::make_editor_rules;
+use crate::mode::Mode;
 use crate::shell_builtins::add_shell_builtins;
 use debug::*;
 use shell::builtins::expand_tilde;
@@ -652,23 +654,10 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 command.push(' ');
                 command.push_str(a);
             }
+            // Core Lisp but not init.slosh (as sh -c does not read a startup file).
+            load_core_slosh();
             // No job control for -c (as in sh): commands stay in slosh's process group.
-            let tcommand = command.trim_start();
-            status = if tcommand.starts_with('(') || tcommand.starts_with("$(") {
-                ENV.with(|env| {
-                    exec_expression(command, &mut env.borrow_mut());
-                });
-                0
-            } else {
-                SHELL_ENV.with(|jobs| {
-                    shell::run::run_one_command(&command, &mut jobs.borrow_mut()).unwrap_or_else(
-                        |err| {
-                            eprintln!("ERROR executing {command}: {err}");
-                            1
-                        },
-                    )
-                })
-            };
+            status = run_units(command.as_bytes());
             SHELL_ENV.with(|jobs| {
                 jobs.borrow_mut().reap_procs();
             });
@@ -774,33 +763,46 @@ fn run_shell_tty() -> i32 {
             continue;
         }
 
-        let res = if res.contains("\\\n") {
-            res.replace("\\\n", "")
-        } else {
-            res
-        };
         con.history.push(&res).expect("Failed to push history.");
         status = exec_expr_or_run_command(&res, status);
     }
     status
 }
 
-fn exec_expr_or_run_command(res: &String, mut status: i32) -> i32 {
-    if res.starts_with('(') || res.starts_with("$(") {
-        ENV.with(|env| {
-            exec_expression(res.clone(), &mut env.borrow_mut());
-        });
-    } else {
-        status = run_command(res);
+/// Run some input as Lisp or as a shell command, as mode::classify decides.  Returns the
+/// status of the shell command; for Lisp, 1 on an error, otherwise status unchanged.
+fn exec_expr_or_run_command(res: &str, status: i32) -> i32 {
+    let mode = ENV.with(|env| mode::classify(res, &mut env.borrow_mut()));
+    match mode {
+        Mode::Lisp => {
+            // A Lisp error is status 1, otherwise the status of the last shell command stays.
+            if ENV.with(|env| exec_expression(res.to_string(), &mut env.borrow_mut())) {
+                status
+            } else {
+                1
+            }
+        }
+        Mode::Posix { lisp_error } => {
+            let status = run_command(res);
+            if status == 127
+                && let Some(err) = lisp_error
+            {
+                // Probably a Lisp mistake (a misspelled function), say why it ran as a command.
+                eprintln!(
+                    "{}: this ran as a shell command because it is not valid Lisp: {err}",
+                    shell::shell_name()
+                );
+            }
+            status
+        }
     }
-    status
 }
 
-fn run_command(res: &String) -> i32 {
+fn run_command(res: &str) -> i32 {
     let status = SHELL_ENV.with(|jobs| {
         shell::run::run_one_command(res, &mut jobs.borrow_mut()).unwrap_or_else(|err| {
-            eprintln!("ERROR executing {res}: {err}");
-            1
+            eprintln!("{}: {err}", shell::shell_name());
+            2
         })
     });
     ENV.with(|env| {
@@ -812,23 +814,41 @@ fn run_command(res: &String) -> i32 {
     status
 }
 
+/// Run stdin when it is not a terminal (`slosh < file`, `cmd | slosh`), see run_units.
 fn run_shell_with_stdin() -> i32 {
-    // No tty so just grab lines from stdin and try to use them....
-    let mut res = String::new();
-    let stdin = std::io::stdin();
+    run_units(std::io::stdin().lock())
+}
+
+/// Run script text (from `slosh -c` or stdin) one unit at a time.  Lines are collected until
+/// they make a complete unit (balanced Lisp, or a complete shell command), then the unit runs
+/// as Lisp or a shell command (mode::classify).  So multi-line Lisp forms, shell commands
+/// continued with `\`, `|` or an open quote, and Lisp and shell lines mixed together all work.
+/// Returns the status of the last shell command.
+fn run_units(mut input: impl BufRead) -> i32 {
     let mut status = 0;
-    while let Ok(bytes) = stdin.lock().read_line(&mut res) {
-        SHELL_ENV.with(|jobs| {
-            jobs.borrow_mut().reap_procs();
-        });
+    let mut unit = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = input.read_line(&mut line).unwrap_or(0);
         if bytes == 0 {
             break;
         }
-        if res.is_empty() {
+        unit.push_str(&line);
+        if !mode::input_complete(&unit) {
             continue;
         }
-        status = exec_expr_or_run_command(&res, status);
-        res.clear();
+        SHELL_ENV.with(|jobs| {
+            jobs.borrow_mut().reap_procs();
+        });
+        if !unit.trim().is_empty() {
+            status = exec_expr_or_run_command(unit.trim_end_matches(['\n', '\r']), status);
+        }
+        unit.clear();
+    }
+    // Run what is left at the end (it is incomplete, so this reports the error).
+    if !unit.trim().is_empty() {
+        status = exec_expr_or_run_command(unit.trim_end_matches(['\n', '\r']), status);
     }
     SHELL_ENV.with(|jobs| {
         jobs.borrow_mut().reap_procs();
@@ -841,21 +861,25 @@ fn read_expression_to_list(res: String, env: &mut SloshVm) -> Result<Vec<Value>,
     reader.collect()
 }
 
-fn exec_expression(res: String, env: &mut SloshVm) {
+/// Read, compile and run Lisp text, printing each non-nil result.  Errors are printed to
+/// stderr; returns false if there was one.  A form that fails to compile stops the rest, one
+/// that fails while running does not.
+fn exec_expression(res: String, env: &mut SloshVm) -> bool {
     let exps = read_expression_to_list(res, env);
     match exps {
         Ok(exps) => {
+            let mut ok = true;
             for exp in exps {
                 let line_num = env.line_num();
                 let mut state = CompileState::new_state(PROMPT_FN, line_num, None);
                 if let Err(e) = pass1(env, &mut state, exp) {
                     eprintln!("Compile error (pass1), line {}: {}", env.line_num(), e);
-                    return;
+                    return false;
                 }
                 if let Err(e) = compile(env, &mut state, exp, 0) {
                     if e.key == "compile" || e.key == "read" {
                         eprintln!("Compile error, line {}: {}", env.line_num(), e);
-                        return;
+                        return false;
                     } else {
                         eprintln!("Comp Time ERROR: {}", e.display(env));
                         if let Some(err_frame) = env.err_frame() {
@@ -868,6 +892,7 @@ fn exec_expression(res: String, env: &mut SloshVm) {
                             );
                         }
                         debug(env);
+                        return false;
                     }
                 }
                 if let Err(e) = state.chunk.encode0(RET, env.own_line()) {
@@ -876,7 +901,7 @@ fn exec_expression(res: String, env: &mut SloshVm) {
                         env.line_num(),
                         e
                     );
-                    return;
+                    return false;
                 }
                 let chunk = Arc::new(state.chunk.clone());
                 match env.execute(chunk.clone()) {
@@ -897,11 +922,16 @@ fn exec_expression(res: String, env: &mut SloshVm) {
                             );
                         }
                         debug(env);
+                        ok = false;
                     }
                 }
             }
+            ok
         }
-        Err(err) => println!("Reader error: {err}"),
+        Err(err) => {
+            eprintln!("Reader error: {err}");
+            false
+        }
     }
 }
 

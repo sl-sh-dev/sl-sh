@@ -254,7 +254,46 @@ Example:
 #t
 "#,
     );
+    add_builtin(
+        env,
+        "input-mode",
+        input_mode,
+        r#"Usage: (input-mode text) -> :lisp or :posix
+
+Returns how the REPL would run text: :lisp or :posix (a shell command).  Text that starts
+with ( is Lisp, unless it does not compile as Lisp but is a complete shell command (a
+subshell such as (cd /tmp && ls)).  Everything else is a shell command.  Text that starts
+with ( but is not finished yet is :lisp.  Used for syntax colouring.
+
+Section: shell
+
+Example:
+(test::assert-equal :lisp (input-mode "(prn 1)"))
+(test::assert-equal :posix (input-mode "ls -l"))
+(test::assert-equal :posix (input-mode "(echo hi)"))
+(test::assert-equal :lisp (input-mode "(prn 1"))
+"#,
+    );
     intern_unset_env(env);
     intern_set_env(env);
     intern_get_env(env);
+}
+
+fn input_mode(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
+    let text = match registers {
+        [Value::String(h)] => vm.get_string(*h).to_string(),
+        [Value::StringConst(i)] => vm.get_interned(*i).to_string(),
+        _ => return Err(VMError::new_compile("input-mode: takes one string")),
+    };
+    // Only finished Lisp text is compiled (this runs for each key typed).
+    let lisp = if crate::mode::starts_as_lisp(&text) && crate::mode::lisp_balanced(&text) {
+        crate::mode::classify(&text, vm) == crate::mode::Mode::Lisp
+    } else {
+        crate::mode::starts_as_lisp(&text)
+    };
+    Ok(Value::Keyword(vm.intern(if lisp {
+        "lisp"
+    } else {
+        "posix"
+    })))
 }
