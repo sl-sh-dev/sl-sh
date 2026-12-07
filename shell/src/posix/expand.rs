@@ -1,0 +1,559 @@
+//! Word expansion (XCU 2.6): tilde, parameters, command substitution, field splitting,
+//! pathname expansion and quote removal, in that order.
+
+use super::ast::{Param, Word, WordPart};
+use super::exec;
+use crate::jobs::Jobs;
+use std::env;
+use std::ffi::OsString;
+
+/// A failed expansion (`${x?}`, a bad substitution): the message to print.
+pub type Error = String;
+
+/// A field being built: its text, and the same text as a glob pattern (quoted characters
+/// escaped).
+#[derive(Default)]
+struct Field {
+    text: String,
+    pattern: String,
+    /// An unquoted *, ? or [ is in it.
+    glob: bool,
+}
+
+/// Collects the fields of words as they are expanded.
+struct Fields<'a> {
+    jobs: &'a mut Jobs,
+    /// Split unquoted expansion results into fields (off for assignments, here-documents and
+    /// redirect targets).
+    split: bool,
+    done: Vec<Field>,
+    current: Option<Field>,
+}
+
+impl<'a> Fields<'a> {
+    fn new(jobs: &'a mut Jobs, split: bool) -> Self {
+        Self {
+            jobs,
+            split,
+            done: Vec::new(),
+            current: None,
+        }
+    }
+
+    fn current(&mut self) -> &mut Field {
+        self.current.get_or_insert_with(Field::default)
+    }
+
+    fn end_field(&mut self) {
+        let field = self.current.take().unwrap_or_default();
+        self.done.push(field);
+    }
+
+    /// Text used as it is (quoted, or the result of tilde expansion).
+    fn quoted(&mut self, text: &str) {
+        let field = self.current();
+        field.text.push_str(text);
+        field.pattern.push_str(&glob::Pattern::escape(text));
+    }
+
+    /// Unquoted text from the command line: globbed but not split.
+    fn unquoted(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let field = self.current();
+        field.text.push_str(text);
+        field.pattern.push_str(text);
+        field.glob |= text.contains(['*', '?', '[']);
+    }
+
+    /// The result of an unquoted expansion: split on IFS (2.6.5), then globbed.
+    fn expanded(&mut self, text: &str) {
+        if !self.split {
+            return self.quoted(text);
+        }
+        let ifs = param_value(self.jobs, "IFS").unwrap_or_else(|| " \t\n".to_string());
+        if ifs.is_empty() {
+            return self.unquoted(text);
+        }
+        // Blank IFS characters only separate fields; others each end one (so a:b: is two).
+        let mut blank_seen = false;
+        let mut start = None;
+        for (i, ch) in text.char_indices() {
+            if !ifs.contains(ch) {
+                if blank_seen {
+                    self.end_field();
+                    blank_seen = false;
+                }
+                start.get_or_insert(i);
+                continue;
+            }
+            if let Some(s) = start.take() {
+                self.unquoted(&text[s..i]);
+            }
+            if ch.is_whitespace() {
+                blank_seen |= self.current.is_some();
+            } else {
+                self.end_field();
+                blank_seen = false;
+            }
+        }
+        if let Some(s) = start {
+            self.unquoted(&text[s..]);
+        }
+        if blank_seen {
+            self.end_field();
+        }
+    }
+
+    fn parts(&mut self, parts: &[WordPart], quoted: bool) -> Result<(), Error> {
+        for part in parts {
+            self.part(part, quoted)?;
+        }
+        Ok(())
+    }
+
+    fn part(&mut self, part: &WordPart, quoted: bool) -> Result<(), Error> {
+        match part {
+            WordPart::Lit(text) if quoted => self.quoted(text),
+            WordPart::Lit(text) => self.unquoted(text),
+            WordPart::Quoted(text) => self.quoted(text),
+            WordPart::DQuoted(parts) => {
+                // "" is an empty field.
+                self.quoted("");
+                self.parts(parts, true)?;
+            }
+            WordPart::Tilde(user) => match tilde(user) {
+                Some(home) => self.quoted(&home),
+                None => self.quoted(&format!("~{user}")),
+            },
+            WordPart::Param(param) => self.param(param, quoted)?,
+            WordPart::CmdSubst(program) => {
+                let output = exec::capture(program, self.jobs);
+                self.result(output.trim_end_matches('\n'), quoted);
+            }
+            WordPart::Arith(_) => {
+                return Err("arithmetic expansion is not supported yet".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// The word of ${x-word} or ${x+word}: it is part of the expansion, so unquoted text in it
+    /// is split too (${x:-a b} is two fields).
+    fn op_word(&mut self, word: &Word, quoted: bool) -> Result<(), Error> {
+        for part in &word.0 {
+            match part {
+                WordPart::Lit(text) if !quoted => self.expanded(text),
+                part => self.part(part, quoted)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// The result of an expansion.
+    fn result(&mut self, text: &str, quoted: bool) {
+        if quoted {
+            self.quoted(text);
+        } else {
+            self.expanded(text);
+        }
+    }
+
+    fn param(&mut self, param: &Param, quoted: bool) -> Result<(), Error> {
+        let name = param.name.as_str();
+        if matches!(name, "@" | "*") && param.op.is_none() && !param.length {
+            let args = self.jobs.positional().to_vec();
+            if quoted && name == "@" {
+                // "$@": each parameter is a field.
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.end_field();
+                    }
+                    self.quoted(arg);
+                }
+                return Ok(());
+            }
+            let sep = param_value(self.jobs, "IFS")
+                .map_or(" ".to_string(), |ifs| ifs.chars().take(1).collect());
+            self.result(&args.join(&sep), quoted);
+            return Ok(());
+        }
+        let value = param_value(self.jobs, name);
+        if param.length {
+            let len = value.unwrap_or_default().chars().count();
+            self.result(&len.to_string(), quoted);
+            return Ok(());
+        }
+        let Some((op, word)) = &param.op else {
+            self.result(&value.unwrap_or_default(), quoted);
+            return Ok(());
+        };
+        // With a colon, an empty value counts as unset.
+        let set = match &value {
+            Some(value) => !(op.starts_with(':') && value.is_empty()),
+            None => false,
+        };
+        match op.trim_start_matches(':') {
+            "-" if !set => self.op_word(word, quoted)?,
+            "+" if set => self.op_word(word, quoted)?,
+            "+" => {}
+            "=" if !set => {
+                if !crate::builtins::is_var_name(name) {
+                    return Err(format!("${name}: cannot assign in this way"));
+                }
+                let value = expand_text(word, self.jobs)?;
+                crate::builtins::set_var(self.jobs, name.into(), value.clone().into());
+                self.result(&value, quoted);
+            }
+            "?" if !set => {
+                let message = expand_text(word, self.jobs)?;
+                return Err(if message.is_empty() {
+                    format!("{name}: parameter null or not set")
+                } else {
+                    format!("{name}: {message}")
+                });
+            }
+            "#" | "##" | "%" | "%%" => {
+                let value = value.unwrap_or_default();
+                let pattern = expand_pattern(word, self.jobs)?;
+                self.result(&remove_affix(&value, &pattern, op), quoted);
+            }
+            _ => self.result(&value.unwrap_or_default(), quoted),
+        }
+        Ok(())
+    }
+
+    /// The fields, with pathname expansion done.
+    fn finish(mut self) -> Vec<OsString> {
+        if let Some(field) = self.current.take() {
+            self.done.push(field);
+        }
+        let mut words = Vec::new();
+        for field in self.done {
+            let matches = if field.glob {
+                crate::glob::glob_paths(&field.pattern)
+            } else {
+                Vec::new()
+            };
+            if matches.is_empty() {
+                words.push(field.text.into());
+            } else {
+                words.extend(matches);
+            }
+        }
+        words
+    }
+
+    /// The text of the one field (no splitting or globbing).
+    fn finish_text(mut self) -> (String, String) {
+        let field = self.current.take().unwrap_or_default();
+        (field.text, field.pattern)
+    }
+}
+
+/// The value of a parameter, None if it is unset.
+pub fn param_value(jobs: &Jobs, name: &str) -> Option<String> {
+    let positional = jobs.positional();
+    match name {
+        "?" => Some(jobs.last_status().to_string()),
+        "$" => Some(jobs.shell_pid().to_string()),
+        "!" => jobs.last_background_pid().map(|pid| pid.to_string()),
+        "#" => Some(positional.len().to_string()),
+        "-" => Some(if jobs.interactive() { "i" } else { "" }.to_string()),
+        "0" => Some(jobs.arg0().to_string()),
+        _ if name.bytes().all(|b| b.is_ascii_digit()) => name
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| positional.get(n.checked_sub(1)?).cloned()),
+        _ => jobs
+            .get_env_or_local_var(name.as_ref())
+            .map(|value| value.to_string_lossy().into_owned()),
+    }
+}
+
+/// The home directory for ~ ($HOME, else the user's) or ~user.
+fn tilde(user: &str) -> Option<String> {
+    use nix::unistd::{User, getuid};
+    let user = if user.is_empty() {
+        if let Ok(home) = env::var("HOME") {
+            return Some(home);
+        }
+        User::from_uid(getuid())
+    } else {
+        User::from_name(user)
+    };
+    Some(user.ok()??.dir.to_string_lossy().into_owned())
+}
+
+/// Remove the shortest (# %) or longest (## %%) prefix (#) or suffix (%) matching pattern.
+fn remove_affix(value: &str, pattern: &str, op: &str) -> String {
+    let Ok(pattern) = glob::Pattern::new(pattern) else {
+        return value.to_string();
+    };
+    let mut cuts: Vec<usize> = value.char_indices().map(|(i, _)| i).collect();
+    cuts.push(value.len());
+    let longest = op.len() == 2;
+    if op.starts_with('#') {
+        if longest {
+            cuts.reverse();
+        }
+        cuts.into_iter()
+            .find(|&i| pattern.matches(&value[..i]))
+            .map_or(value, |i| &value[i..])
+            .to_string()
+    } else {
+        if !longest {
+            cuts.reverse();
+        }
+        cuts.into_iter()
+            .find(|&i| pattern.matches(&value[i..]))
+            .map_or(value, |i| &value[..i])
+            .to_string()
+    }
+}
+
+/// An unquoted character of a word, or another part (brace expansion looks only at unquoted
+/// text).
+#[derive(Clone)]
+enum Item<'a> {
+    Char(char),
+    Part(&'a WordPart),
+}
+
+/// Brace expansion, as in bash: a{b,c}d is abd acd, {1..3} is 1 2 3 and {a..c} is a b c.
+/// Only unquoted braces and commas count, and a brace with no comma or range is left alone.
+fn brace_expand(word: &Word) -> Vec<Word> {
+    let has_brace = |part: &WordPart| matches!(part, WordPart::Lit(text) if text.contains('{'));
+    if !word.0.iter().any(has_brace) {
+        return vec![word.clone()];
+    }
+    let items: Vec<Item> = word
+        .0
+        .iter()
+        .flat_map(|part| match part {
+            WordPart::Lit(text) => text.chars().map(Item::Char).collect(),
+            part => vec![Item::Part(part)],
+        })
+        .collect();
+    let mut expanded = Vec::new();
+    brace_items(&items, &mut expanded);
+    expanded
+        .into_iter()
+        .map(|items| {
+            let mut parts = Vec::new();
+            for item in items {
+                match (item, parts.last_mut()) {
+                    (Item::Char(ch), Some(WordPart::Lit(text))) => text.push(ch),
+                    (Item::Char(ch), _) => parts.push(WordPart::Lit(ch.to_string())),
+                    (Item::Part(part), _) => parts.push(part.clone()),
+                }
+            }
+            Word(parts)
+        })
+        .collect()
+}
+
+fn brace_items<'a>(items: &[Item<'a>], out: &mut Vec<Vec<Item<'a>>>) {
+    let is = |i: usize, c: char| matches!(items[i], Item::Char(ch) if ch == c);
+    for open in (0..items.len()).filter(|&i| is(i, '{')) {
+        let mut depth = 0;
+        let mut commas = Vec::new();
+        let Some(close) = (open..items.len()).find(|&i| {
+            if is(i, '{') {
+                depth += 1;
+            } else if is(i, '}') {
+                depth -= 1;
+            } else if is(i, ',') && depth == 1 {
+                commas.push(i);
+            }
+            depth == 0
+        }) else {
+            continue;
+        };
+        let alternatives: Vec<Vec<Item>> = if commas.is_empty() {
+            match brace_range(&items[open + 1..close]) {
+                Some(range) => range
+                    .iter()
+                    .map(|s| s.chars().map(Item::Char).collect())
+                    .collect(),
+                None => continue,
+            }
+        } else {
+            let bounds: Vec<usize> = std::iter::once(open).chain(commas).chain([close]).collect();
+            bounds
+                .windows(2)
+                .map(|w| items[w[0] + 1..w[1]].to_vec())
+                .collect()
+        };
+        for alternative in alternatives {
+            let mut new = items[..open].to_vec();
+            new.extend(alternative);
+            new.extend_from_slice(&items[close + 1..]);
+            brace_items(&new, out);
+        }
+        return;
+    }
+    out.push(items.to_vec());
+}
+
+/// The values of a {start..end} range of numbers or letters.
+fn brace_range(items: &[Item]) -> Option<Vec<String>> {
+    let text: String = items
+        .iter()
+        .map(|item| match item {
+            Item::Char(ch) => Some(*ch),
+            Item::Part(_) => None,
+        })
+        .collect::<Option<_>>()?;
+    let (start, end) = text.split_once("..")?;
+    let range = |a: i64, b: i64| -> Vec<i64> {
+        if a <= b {
+            (a..=b).collect()
+        } else {
+            (b..=a).rev().collect()
+        }
+    };
+    if let (Ok(a), Ok(b)) = (start.parse::<i64>(), end.parse::<i64>()) {
+        return Some(range(a, b).iter().map(i64::to_string).collect());
+    }
+    let letter = |s: &str| match s.as_bytes() {
+        [b] if b.is_ascii_alphabetic() => Some(*b as i64),
+        _ => None,
+    };
+    let values = range(letter(start)?, letter(end)?);
+    Some(
+        values
+            .into_iter()
+            .map(|b| (b as u8 as char).to_string())
+            .collect(),
+    )
+}
+
+/// Expand words into the command's arguments (fields).
+pub fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Error> {
+    let mut fields = Fields::new(jobs, true);
+    for word in words.iter().flat_map(brace_expand) {
+        fields.parts(&word.0, false)?;
+        // Each word ends a field, unless it expanded to nothing ($empty, "$@" with no
+        // parameters).
+        if let Some(field) = fields.current.take() {
+            fields.done.push(field);
+        }
+    }
+    Ok(fields.finish())
+}
+
+/// Expand a word to one string, without field splitting or globbing (an assignment's value, a
+/// here-document body).
+pub fn expand_text(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+    let mut fields = Fields::new(jobs, false);
+    fields.parts(&word.0, false)?;
+    Ok(fields.finish_text().0)
+}
+
+/// Expand a word as a glob pattern (for ${x#pattern}): quoted characters match themselves.
+fn expand_pattern(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+    let mut fields = Fields::new(jobs, false);
+    fields.parts(&word.0, false)?;
+    Ok(fields.finish_text().1)
+}
+
+/// Expand a redirection's target: it must be one field.
+pub fn expand_target(word: &Word, jobs: &mut Jobs) -> Result<OsString, Error> {
+    let mut fields = expand_words(std::slice::from_ref(word), jobs)?;
+    if fields.len() == 1 {
+        Ok(fields.remove(0))
+    } else {
+        Err(format!("{word}: ambiguous redirect"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::posix::parse;
+
+    fn expand(text: &str, jobs: &mut Jobs) -> Vec<String> {
+        let program = parse(text, &|_| None).unwrap();
+        let command = &program.0[0].and_or.first.commands[0];
+        let super::super::ast::CommandKind::Simple { words, .. } = &command.kind else {
+            panic!("not simple")
+        };
+        expand_words(words, jobs)
+            .unwrap()
+            .into_iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn splitting() {
+        let mut jobs = Jobs::new(false);
+        jobs.set_local_var("x".into(), " a  b ".into());
+        jobs.set_local_var("e".into(), "".into());
+        jobs.set_args("sh".into(), vec!["1 2".into(), "3".into()]);
+        assert_eq!(expand("echo $x", &mut jobs), ["echo", "a", "b"]);
+        assert_eq!(expand("echo \"$x\"", &mut jobs), ["echo", " a  b "]);
+        assert_eq!(
+            expand("echo c$x'd'", &mut jobs),
+            ["echo", "c", "a", "b", "d"]
+        );
+        assert_eq!(expand("echo $e \"$e\" ''", &mut jobs), ["echo", "", ""]);
+        assert_eq!(
+            expand("echo \"$@\" $#", &mut jobs),
+            ["echo", "1 2", "3", "2"]
+        );
+        assert_eq!(expand("echo $@", &mut jobs), ["echo", "1", "2", "3"]);
+        assert_eq!(expand("echo \"$*\"", &mut jobs), ["echo", "1 2 3"]);
+        assert_eq!(
+            expand("echo ${u:-a b} \"${u-a b}\" ${x:+y}", &mut jobs),
+            ["echo", "a", "b", "a b", "y"]
+        );
+        jobs.set_local_var("p".into(), "a/b/c.tar.gz".into());
+        assert_eq!(
+            expand(
+                "echo ${p#*/} ${p##*/} ${p%.*} ${p%%.*} ${#p} ${p#'a'}",
+                &mut jobs
+            ),
+            [
+                "echo",
+                "b/c.tar.gz",
+                "c.tar.gz",
+                "a/b/c.tar",
+                "a/b/c",
+                "12",
+                "/b/c.tar.gz"
+            ]
+        );
+    }
+
+    #[test]
+    fn braces() {
+        let mut jobs = Jobs::new(false);
+        jobs.set_local_var("v".into(), "V".into());
+        assert_eq!(
+            expand("echo a{b,c}d {x,y{1,2}}", &mut jobs),
+            ["echo", "abd", "acd", "x", "y1", "y2"]
+        );
+        assert_eq!(
+            expand("echo {1..3} {c..a} {$v,w}", &mut jobs),
+            ["echo", "1", "2", "3", "c", "b", "a", "V", "w"]
+        );
+        // Not expanded: no comma, quoted, or unbalanced.
+        assert_eq!(
+            expand("echo {} {a} '{a,b}' {a\\,b} {a,b", &mut jobs),
+            ["echo", "{}", "{a}", "{a,b}", "{a,b}", "{a,b"]
+        );
+    }
+
+    #[test]
+    fn ifs() {
+        let mut jobs = Jobs::new(false);
+        jobs.set_local_var("IFS".into(), ": ".into());
+        let mut fields = Fields::new(&mut jobs, true);
+        // As in sh: IFS=': ' splits a::b: c into a, "", b, c.
+        fields.expanded("a::b: c");
+        assert_eq!(fields.finish(), ["a", "", "b", "c"]);
+    }
+}

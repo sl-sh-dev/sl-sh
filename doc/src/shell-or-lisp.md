@@ -89,11 +89,33 @@ So slosh reports the Lisp error.
 **Shell keywords do not continue the line yet.** Until the POSIX parser handles compound
 commands, typing `if true; then` and pressing Enter runs the line instead of waiting for `fi`.
 
+## The shell language
+
+Shell commands follow POSIX sh, with a few bash extensions:
+
+- **Quoting:** `'...'` keeps everything. In `"..."`, `$` and backquotes expand, and a
+  backslash escapes only `$`, `` ` ``, `"`, `\` and newline, so `"\n"` is a backslash and an
+  `n`. Use `$'\n'` for a newline (bash's `$'...'` escapes).
+- **Variables** expand when the command runs, so `x=1; echo $x` prints 1. `NAME=value cmd`
+  sets `NAME` only for `cmd`. `$?`, `$$`, `$!`, `$0`, `$#` and `${...}` (`:-`, `:=`, `:?`, `:+`,
+  `#`, `##`, `%`, `%%`, `${#x}`) work as in sh.
+- **Unquoted `$x` and `$(...)`** are split into words (on `$IFS`) and globbed, as in sh. Quote
+  them to keep the value as one word: `"$x"`.
+- **Redirections:** `<<` starts a here-document and `<<<` is a here string. `&>` and `&>>` send
+  stdout and stderr to a file. A built-in's redirections last only while it runs, and
+  built-ins work in pipes (`export -p | grep HOME`).
+- **Lists:** `&` puts the whole `a && b` list in the background, `!` negates a pipeline's
+  status, and `#` starts a comment.
+- **Brace expansion** as in bash: `a{b,c}` and `{1..3}`.
+- **Aliases** are replaced by their text when a line is read, so an alias can hold a pipe or
+  a list (`alias up='tr a-z A-Z | cat'`). An alias defined on a line takes effect on the next.
+- **Not yet:** `if`, `while`, `for`, `case`, `{ ...; }`, functions and `$((...))`.
+
 ## Scripts, `-c` and piped input
 
 - **`slosh -c`:** the text is read one unit at a time. A unit is a complete Lisp form or a
-  complete shell command (lines continued with `\`, a trailing `|`, `&&` or `||`, or an open
-  quote join the next line). Each unit runs as Lisp or as a shell command. So Lisp and shell
+  complete shell command (lines continued with `\`, a trailing `|`, `&&` or `||`, an open
+  quote, or a here-document join the next lines). Each unit runs as Lisp or as a shell command. So Lisp and shell
   lines can be mixed:
 
   ```sh

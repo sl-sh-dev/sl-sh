@@ -11,7 +11,6 @@ echo ${x}def
 #### unset variable is empty
 unset nosuch
 echo "[$nosuch]"
-## slosh-fails: Phase 1: name termination (F8)
 ## stdout: []
 
 #### default value
@@ -19,7 +18,6 @@ unset x
 echo ${x:-dflt} ${x-dflt2}
 x=
 echo "[${x:-dflt}]" "[${x-dflt2}]"
-## slosh-fails: Phase 3: ${x:-y} forms
 ## stdout:
 dflt dflt2
 [dflt] []
@@ -28,7 +26,6 @@ dflt dflt2
 unset x
 echo ${x:=set}
 echo $x
-## slosh-fails: Phase 3: ${x:=y}
 ## stdout:
 set
 set
@@ -38,7 +35,6 @@ x=1
 echo "[${x:+alt}]"
 unset x
 echo "[${x:+alt}]"
-## slosh-fails: Phase 3: ${x:+y}
 ## stdout:
 [alt]
 []
@@ -54,13 +50,11 @@ echo not reached
 #### length
 x=hello
 echo ${#x}
-## slosh-fails: Phase 3: ${#x}
 ## stdout: 5
 
 #### remove prefix and suffix
 x=dir/sub/file.tar.gz
 echo ${x#*/} ${x##*/} ${x%.*} ${x%%.*}
-## slosh-fails: Phase 3: ${x#y} forms
 ## stdout: sub/file.tar.gz file.tar.gz dir/sub/file.tar dir/sub/file
 
 #### command substitution
@@ -69,7 +63,6 @@ echo $(echo hi) "$(echo there)"
 
 #### backquote substitution
 echo `echo hi`
-## slosh-fails: Phase 3: backquotes
 ## stdout: hi
 
 #### nested command substitution
@@ -79,20 +72,17 @@ echo $(echo $(echo deep))
 #### command substitution drops trailing newlines
 x=$(printf 'a\n\n\n')
 echo "[$x]"
-## slosh-fails: Phase 1: command substitution output (F5)
 ## stdout: [a]
 
 #### command substitution keeps inner newlines
 x=$(printf 'a\nb')
 echo "$x"
-## slosh-fails: Phase 1: command substitution output (F5)
 ## stdout:
 a
 b
 
 #### command substitution with a paren in a string
 echo $(echo ')')
-## slosh-fails: Phase 1: parser (quotes in $(...))
 ## stdout: )
 
 #### arithmetic
@@ -122,7 +112,6 @@ echo $x
 #### tilde expands to HOME
 test ~ = "$HOME" && echo home
 test ~/x = "$HOME/x" && echo home/x
-## slosh-fails: Phase 1: ~/path expansion
 ## stdout:
 home
 home/x
@@ -130,7 +119,6 @@ home/x
 #### tilde in an assignment
 x=~/y
 test "$x" = "$HOME/y" && echo yes
-## slosh-fails: Phase 1: ~ in assignments
 ## stdout: yes
 
 #### tilde not at the start is literal
@@ -139,7 +127,6 @@ echo a~ a/~
 
 #### dollar at the end is literal
 echo a$ $
-## slosh-fails: Phase 1: parser (a lone $)
 ## stdout: a$ $
 
 #### special parameter $$ is a number
@@ -151,3 +138,25 @@ case $$ in *[!0-9]*) echo bad;; *) echo ok;; esac
 x='a  b'
 echo "$(echo "$x")"
 ## stdout: a  b
+
+#### brace expansion
+echo a{b,c}d {x,y{1,2}} {1..3} {c..a}
+## stdout: abd acd x y1 y2 1 2 3 c b a
+# Brace expansion is a bash extension (still on with --posix).
+## skip: dash
+
+#### braces that are not expanded
+echo {} {a} '{a,b}' {a\,b} "x{a,b}"
+## stdout: {} {a} {a,b} {a,b} x{a,b}
+
+#### a variable is expanded when the command runs
+x=1; echo $x; x=2; echo $x
+## stdout:
+1
+2
+
+#### a here string
+x='a  b'
+cat <<<"some $x"
+## skip: dash
+## stdout: some a  b

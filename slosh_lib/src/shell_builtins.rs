@@ -7,10 +7,9 @@ use shell::platform::{FromFileDesc, Platform, Sys};
 use slvm::io::HeapIo;
 use slvm::{VMError, VMResult, Value};
 use std::collections::HashSet;
+use std::env;
 use std::fs::File;
-use std::io::BufRead;
 use std::process;
-use std::{env, io};
 
 fn sh(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     let mut result = Vec::new();
@@ -63,33 +62,30 @@ fn sh(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     if command.is_empty() {
         return Err(VMError::new_compile("sh: empty command"));
     }
-    let mut fork_res = Ok(0);
-    let mut run_res = Err(io::Error::other("broken parse"));
-    SHELL_ENV.with(|jobs_ref| {
+    let status = SHELL_ENV.with(|jobs_ref| {
         let jobs = &mut jobs_ref.borrow_mut();
-        run_res = shell::parse::parse_line(jobs, &command)
-    });
-    let mut run = run_res
-        .map_err(|e| VMError::new_compile(format!("sh: {e}")))?
-        .into_run();
-    if !fds_close.is_empty() {
-        run.fds_to_internal(&fds_close);
-    }
-    let background = false; // !result.is_empty();
-    SHELL_ENV.with(|jobs_ref| {
-        let jobs = &mut jobs_ref.borrow_mut();
+        let program = {
+            let jobs = &*jobs;
+            shell::posix::parse(&command, &|name| jobs.get_alias(name))
+        }
+        .map_err(|e| VMError::new_compile(format!("sh: {e}")))?;
         let before = jobs.last_background_pid();
-        fork_res = shell::run::run_job(&run, jobs, background);
+        let mut status = shell::posix::exec::run_program(&program, jobs);
         // The shell gives a background job status 0 (as sh does), but this function is
         // documented to return the job's PID (if one started: not for `false && x &`).
-        if run.ends_in_background()
-            && let (Ok(_), Some(pid)) = (&fork_res, jobs.last_background_pid())
+        if program.0.last().is_some_and(|item| item.background)
+            && let Some(pid) = jobs.last_background_pid()
             && Some(pid) != before
         {
-            fork_res = Ok(pid.into());
+            status = pid.into();
         }
+        Ok::<i32, VMError>(status)
     });
-    let fork_res = fork_res.map_err(|e| VMError::new_compile(format!("sh 2: {e}")))?;
+    // The commands have their copies of the pipe ends given to them (as `<&fd`).
+    for fd in fds_close {
+        let _ = Sys::close_fd(fd);
+    }
+    let fork_res = status?;
     if result.is_empty() {
         Ok(fork_res.into())
     } else {
@@ -131,32 +127,12 @@ fn sh_str(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     if command.is_empty() {
         return Err(VMError::new_compile("$sh: empty command"));
     }
-    let mut fork_res = Ok(0);
-    let mut run_res = Err(io::Error::other("broken parse"));
-    SHELL_ENV.with(|jobs_ref| {
-        let jobs = &mut jobs_ref.borrow_mut();
-        run_res = shell::parse::parse_line(jobs, &command)
-    });
-    let mut run = run_res
-        .map_err(|e| VMError::new_compile(format!("$sh: {e}")))?
-        .into_run();
-    let (input, output) = Sys::anon_pipe()?;
-    run.push_stdout_front(Some(output));
-    SHELL_ENV.with(|jobs_ref| {
-        let jobs = &mut jobs_ref.borrow_mut();
-        fork_res = shell::run::run_job(&run, jobs, true);
-    });
-    fork_res.map_err(|e| VMError::new_compile(format!("$sh: {e}")))?;
-    let lines = io::BufReader::new(unsafe { File::from_file_desc(input) }).lines();
-    let mut val = String::new();
-    for (i, line) in lines.enumerate() {
-        if i > 0 {
-            val.push(' ');
-        }
-        let line = line?;
-        val.push_str(line.trim());
-    }
-    Ok(vm.alloc_string(val))
+    let output = SHELL_ENV
+        .with(|jobs_ref| shell::posix::exec::capture_text(&command, &mut jobs_ref.borrow_mut()))
+        .map_err(|e| VMError::new_compile(format!("$sh: {e}")))?;
+    // The lines, each trimmed, joined with spaces.
+    let val: Vec<&str> = output.lines().map(str::trim).collect();
+    Ok(vm.alloc_string(val.join(" ")))
 }
 
 /// Usage: (unset-env "NAME_OF_ENVIRONMENT_VARIABLE")

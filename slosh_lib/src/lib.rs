@@ -775,27 +775,29 @@ fn run_shell_tty() -> i32 {
         }
 
         con.history.push(&res).expect("Failed to push history.");
-        status = exec_expr_or_run_command(&res, status);
+        status = exec_expr_or_run_command(&res, status).0;
     }
     status
 }
 
 /// Run some input as Lisp or as a shell command, as mode::classify decides.  Returns the
 /// status of the shell command; for Lisp, 1 on an error, otherwise status unchanged.
-fn exec_expr_or_run_command(res: &str, status: i32) -> i32 {
+/// Run res as Lisp or a shell command (mode::classify).  Returns the status, and true if it was
+/// a shell command with a syntax error (which ends a script, as in sh).
+fn exec_expr_or_run_command(res: &str, status: i32) -> (i32, bool) {
     let mode = ENV.with(|env| mode::classify(res, &mut env.borrow_mut()));
     match mode {
         Mode::Lisp => {
             // A Lisp error is status 1, otherwise the status of the last shell command stays.
             if ENV.with(|env| exec_expression(res.to_string(), &mut env.borrow_mut())) {
-                status
+                (status, false)
             } else {
-                1
+                (1, false)
             }
         }
-        Mode::Posix { .. } if mode::only_comments(res) => status,
+        Mode::Posix { .. } if mode::only_comments(res) => (status, false),
         Mode::Posix { lisp_error } => {
-            let status = run_command(res);
+            let (status, syntax_error) = run_command(res);
             if status == 127
                 && let Some(err) = lisp_error
             {
@@ -805,25 +807,30 @@ fn exec_expr_or_run_command(res: &str, status: i32) -> i32 {
                     shell::shell_name()
                 );
             }
-            status
+            (status, syntax_error)
         }
     }
 }
 
-fn run_command(res: &str) -> i32 {
-    let status = SHELL_ENV.with(|jobs| {
-        shell::run::run_one_command(res, &mut jobs.borrow_mut()).unwrap_or_else(|err| {
-            eprintln!("{}: {err}", shell::shell_name());
-            2
-        })
-    });
+/// Run a shell command.  Returns its status, and true if it had a syntax error (status 2).
+fn run_command(res: &str) -> (i32, bool) {
+    let (status, syntax_error) =
+        SHELL_ENV.with(
+            |jobs| match shell::run::run_one_command(res, &mut jobs.borrow_mut()) {
+                Ok(status) => (status, false),
+                Err(err) => {
+                    eprintln!("{}: {err}", shell::shell_name());
+                    (2, err.kind() == ErrorKind::InvalidInput)
+                }
+            },
+        );
     ENV.with(|env| {
         let mut env = env.borrow_mut();
         env.set_named_global("*last-status*", status.into());
         let res = env.alloc_string(res.to_string());
         env.set_named_global("*last-command*", res);
     });
-    status
+    (status, syntax_error)
 }
 
 /// Run stdin when it is not a terminal (`slosh < file`, `cmd | slosh`), see run_units.
@@ -941,13 +948,20 @@ fn run_units(mut input: impl ScriptSource) -> i32 {
             jobs.borrow_mut().reap_procs();
         });
         if !unit.trim().is_empty() {
-            status = exec_expr_or_run_command(unit.trim_end_matches(['\n', '\r']), status);
+            let syntax_error;
+            (status, syntax_error) =
+                exec_expr_or_run_command(unit.trim_end_matches(['\n', '\r']), status);
+            // As in sh, a syntax error ends a script.
+            if syntax_error {
+                unit.clear();
+                break;
+            }
         }
         unit.clear();
     }
     // Run what is left at the end (it is incomplete, so this reports the error).
     if !unit.trim().is_empty() {
-        status = exec_expr_or_run_command(unit.trim_end_matches(['\n', '\r']), status);
+        status = exec_expr_or_run_command(unit.trim_end_matches(['\n', '\r']), status).0;
     }
     SHELL_ENV.with(|jobs| {
         jobs.borrow_mut().reap_procs();

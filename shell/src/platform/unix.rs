@@ -2,18 +2,16 @@ use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString, c_char};
 use std::fmt::{Display, Formatter};
 use std::fs::File;
-use std::io::{self, Error, ErrorKind, Read};
+use std::io::{self, Error, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
 use std::ptr;
 use std::str::FromStr;
 
-use crate::command_data::{Arg, CommandWithArgs, Run};
 use crate::jobs::{Job, JobStatus, Jobs, PidStatus};
 pub use crate::platform::unix::umask::mode_t;
 use crate::platform::{FromFileDesc, Platform, RLimit, RLimitVals};
-use crate::run::run_job;
 use crate::signals::test_clear_sigint;
 use nix::libc;
 use nix::sys::signal::{self, SigHandler, Signal, kill};
@@ -125,115 +123,50 @@ impl Platform for Sys {
         Ok(())
     }
 
-    fn fork_run(run: &Run, job: &mut Job, jobs: &mut Jobs) -> Result<(), io::Error> {
-        let result = unsafe { cvt(libc::fork())? };
-        let pid = unsafe {
-            match result {
-                0 => {
-                    reset_child_signals();
-                    setup_group_term(UnixPid(unistd::getpid().into()), job);
-
-                    let redir_fds = run.get_internal_fds();
-                    close_extra_fds(&redir_fds);
-                    jobs.set_interactive(false);
-                    jobs.set_no_tty();
-                    match run_job(run, jobs, false) {
-                        Ok(status) => libc::_exit(status),
-                        Err(e) => {
-                            eprintln!("Error running subshell: {e}");
-                            libc::_exit(1);
-                        }
-                    }
-                }
-                n => n,
-            }
-        };
-        setup_group_term(UnixPid(pid), job);
-        // Close any internal FDs (from pipes for instance) in this process.
-        let redir_fds = run.get_internal_fds();
-        for fd in redir_fds {
-            if fd > STDERR_FILENO {
-                let _ = Self::close_fd(fd);
-            }
+    fn fork_child(
+        name: &str,
+        job: &mut Job,
+        jobs: &mut Jobs,
+        child: &mut dyn FnMut(&mut Jobs) -> i32,
+    ) -> Result<(), io::Error> {
+        let pid = unsafe { cvt(libc::fork())? };
+        if pid == 0 {
+            reset_child_signals();
+            setup_group_term(UnixPid(unistd::getpid().into()), job);
+            jobs.set_interactive(false);
+            jobs.set_no_tty();
+            let status = child(jobs);
+            let _ = io::Write::flush(&mut io::stdout());
+            unsafe { libc::_exit(status) };
         }
-        job.add_process(UnixPid(pid), format!("{run}"));
+        setup_group_term(UnixPid(pid), job);
+        job.add_process(UnixPid(pid), name);
         Ok(())
     }
 
-    fn fork_exec(
-        command: &CommandWithArgs,
-        job: &mut Job,
-        jobs: &mut Jobs,
-    ) -> Result<(), io::Error> {
-        let program = if let Some(program) = command.command(jobs) {
-            program?
-        } else {
-            return Err(io::Error::other("no program to execute"));
+    fn exec_argv(argv: &[OsString]) -> i32 {
+        let Some(program) = argv.first() else {
+            return 0;
         };
-        let args = command.args_iter();
-        // The child holds the write end of this pipe until it execs (the pipe is close on exec) or
-        // exits.  Reading it to EOF in the parent waits for the child to finish its setup
-        // (process group, terminal), so the parent can't race it.
-        let (UnixFileDesc(input), UnixFileDesc(output)) = Sys::anon_pipe()?;
-        let result = unsafe { cvt(libc::fork())? };
-
-        let pid = unsafe {
-            match result {
-                0 => {
-                    reset_child_signals();
-                    libc::close(input);
-                    jobs.set_no_tty();
-                    jobs.set_interactive(false);
-                    match command.process_redirects(jobs) {
-                        Ok(mut fds) => {
-                            fds.insert(UnixFileDesc(output));
-                            close_extra_fds(&fds);
-                        }
-                        Err(err) => {
-                            // Like sh, report a failed redirect from the child and exit 1.
-                            eprintln!("{}: {}", crate::shell_name(), err);
-                            libc::_exit(1);
-                        }
-                    }
-                    setup_group_term(UnixPid(unistd::getpid().into()), job);
-
-                    // exec only returns on an error.
-                    let status = match exec(&program, args, jobs) {
-                        Ok(()) => 126,
-                        Err(err) => exec_error_status(&program, &err),
-                    };
-                    libc::_exit(status);
-                }
-                n => n,
-            }
-        };
-        setup_group_term(UnixPid(pid), job);
-        unsafe {
-            libc::close(output);
-            // Close any FD for child stdio we don't care about.
-            // This means any FDs we opened for pipes etc.
-            let redir_fds = command.get_internal_fds();
-            for fd in redir_fds {
-                if fd > STDERR_FILENO {
-                    let _ = Self::close_fd(fd);
-                }
-            }
+        let mut saw_nul = false;
+        let args: Vec<CString> = argv.iter().map(|arg| os2c(arg, &mut saw_nul)).collect();
+        if saw_nul {
+            eprintln!(
+                "{}: {}: an argument contains a NUL byte",
+                crate::shell_name(),
+                program.to_string_lossy()
+            );
+            return 126;
         }
-        // Wait for a foreground child to exec or exit; either closes its end of the pipe.  The
-        // child reports its own errors, so nothing is ever written to this pipe.  Don't wait for
-        // a background child: its redirects can block (opening a FIFO, for instance).
-        let mut input = unsafe { File::from_raw_fd(input) };
-        let mut bytes = [0; 8];
-        while !job.background() {
-            match input.read(&mut bytes) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
-        }
-        job.add_process(UnixPid(pid), command.to_string());
-        Ok(())
+        let mut ptrs: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };
+        exec_error_status(program, &io::Error::last_os_error())
+    }
+
+    fn close_fds_except(keep: &HashSet<i32>) {
+        let keep: HashSet<UnixFileDesc> = keep.iter().map(|fd| UnixFileDesc(*fd)).collect();
+        unsafe { close_extra_fds(&keep) };
     }
 
     fn try_wait_pid(pid: UnixPid, job: &mut Job) -> (bool, Option<i32>) {
@@ -451,6 +384,12 @@ impl Display for UnixFileDesc {
         write!(f, "{}", self.0)
     }
 }
+impl From<UnixFileDesc> for RawFd {
+    fn from(fd: UnixFileDesc) -> Self {
+        fd.0
+    }
+}
+
 impl From<File> for UnixFileDesc {
     fn from(file: File) -> Self {
         Self(file.into_raw_fd())
@@ -510,59 +449,6 @@ fn os2c(s: &OsStr, saw_nul: &mut bool) -> CString {
         *saw_nul = true;
         CString::new("<string-with-nul>").unwrap()
     })
-}
-
-fn arg_into_args<S: AsRef<OsStr>>(
-    arg: S,
-    argv: &mut Vec<*const c_char>,
-    args_t: &mut Vec<CString>,
-    saw_nul: &mut bool,
-) {
-    // Overwrite the trailing NULL pointer in `argv` and then add a new null
-    // pointer.
-    let arg = os2c(arg.as_ref(), saw_nul);
-    argv[args_t.len()] = arg.as_ptr();
-    argv.push(ptr::null());
-    // Also make sure we keep track of the owned value to schedule a
-    // destructor for this memory.
-    args_t.push(arg);
-}
-
-/// Replace the current (forked child) process with program.
-///
-/// Only returns if the exec failed, with the error.  If an argument can't be built (a failed
-/// expansion, or a NUL byte in it) this prints the error and exits the child with status 1.
-fn exec<'arg, I, P>(program: P, args: I, jobs: &mut Jobs) -> Result<(), io::Error>
-where
-    I: IntoIterator<Item = &'arg Arg>,
-    P: AsRef<OsStr>,
-{
-    let mut saw_nul = false;
-    let program = os2c(program.as_ref(), &mut saw_nul);
-    let mut argv = vec![program.as_ptr(), ptr::null()];
-    let mut args_t = vec![program.clone()];
-    for arg in args {
-        match arg.resolve_arg(jobs) {
-            Ok(arg) => arg_into_args(arg, &mut argv, &mut args_t, &mut saw_nul),
-            Err(err) => {
-                eprintln!("{}: {err}", crate::shell_name());
-                unsafe { libc::_exit(1) };
-            }
-        }
-    }
-    if saw_nul {
-        eprintln!(
-            "{}: {}: an argument contains a NUL byte",
-            crate::shell_name(),
-            program.to_string_lossy()
-        );
-        unsafe { libc::_exit(1) };
-    }
-
-    unsafe {
-        libc::execvp(program.as_ptr(), argv.as_ptr());
-    }
-    Err(io::Error::last_os_error())
 }
 
 /// Set the signals the shell catches or ignores back to the default, in a new child process

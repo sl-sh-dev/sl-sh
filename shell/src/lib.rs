@@ -1,12 +1,10 @@
 pub mod builtins;
-pub mod command_data;
 pub mod config;
 pub mod glob;
 pub mod jobs;
-pub mod parse;
 pub mod platform;
+pub mod posix;
 pub mod run;
-pub mod scan;
 pub mod signals;
 
 /// The name to start error messages with, as sh and bash do ("bash: foo: command not found").

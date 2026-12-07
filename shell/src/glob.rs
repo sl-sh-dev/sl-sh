@@ -1,13 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-pub enum GlobOutput {
-    Arg(PathBuf),
-    Args(Vec<PathBuf>),
-}
+use std::ffi::OsString;
 
-pub fn expand_glob(pat: impl Into<PathBuf>) -> GlobOutput {
-    let pat: PathBuf = pat.into();
-    let mut files = Vec::new();
+/// The paths matching a glob pattern (in the glob crate's syntax: escape a character with
+/// glob::Pattern::escape), sorted.  Empty if nothing matches or the pattern is invalid.
+pub fn glob_paths(pattern: &str) -> Vec<OsString> {
     // As in sh a wildcard never matches a '/'.  The leading '.' rule is checked by
     // leading_dot_ok, because glob's require_literal_leading_dot drops every name that starts
     // with '.', even for a pattern like `.h*`.
@@ -16,47 +13,22 @@ pub fn expand_glob(pat: impl Into<PathBuf>) -> GlobOutput {
         require_literal_separator: true,
         require_literal_leading_dot: false,
     };
-    if let Ok(paths) = glob::glob_with(&pat.to_string_lossy(), options) {
-        for p in paths {
-            match p {
-                Ok(p) => {
-                    if leading_dot_ok(&pat, &p) {
-                        files.push(p);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("glob error while iterating {}, {}", pat.display(), err);
-                }
-            }
-        }
-        if files.is_empty() {
-            // Got nothing so fall back on pattern.
-            if pat.to_str().unwrap_or("").contains('\\') {
-                GlobOutput::Arg(remove_escapes(pat.to_str().unwrap_or("")).into())
+    let Ok(paths) = glob::glob_with(pattern, options) else {
+        return Vec::new();
+    };
+    let pat = Path::new(pattern);
+    paths
+        .filter_map(Result::ok)
+        .filter(|path| leading_dot_ok(pat, path))
+        .map(|path| {
+            // The glob crate drops a leading ./ (sh keeps it).
+            if pattern.starts_with("./") {
+                Path::new(".").join(path).into_os_string()
             } else {
-                GlobOutput::Arg(pat)
+                path.into_os_string()
             }
-        } else if pat.starts_with("./") {
-            GlobOutput::Args(
-                files
-                    .iter()
-                    .cloned()
-                    .map(|f| {
-                        let mut nf = PathBuf::new();
-                        nf.push("./");
-                        nf.push(f);
-                        nf
-                    })
-                    .collect(),
-            )
-        } else {
-            GlobOutput::Args(files)
-        }
-    } else if pat.to_str().unwrap_or("").contains('\\') {
-        GlobOutput::Arg(remove_escapes(pat.to_str().unwrap_or("")).into())
-    } else {
-        GlobOutput::Arg(pat)
-    }
+        })
+        .collect()
 }
 
 /// sh's rule for names that start with '.': a wildcard does not match the leading '.', so only a
@@ -91,56 +63,20 @@ fn leading_dot_ok(pat: &Path, found: &Path) -> bool {
     })
 }
 
-fn remove_escapes(pat: &str) -> String {
-    let mut ret = String::new();
-    let mut last_esc = false;
-    for ch in pat.chars() {
-        match ch {
-            '\\' if last_esc => {
-                ret.push('\\');
-                last_esc = false;
-            }
-            '\\' => last_esc = true,
-            '*' if last_esc => {
-                ret.push('*');
-                last_esc = false;
-            }
-            '?' if last_esc => {
-                ret.push('?');
-                last_esc = false;
-            }
-            '[' if last_esc => {
-                ret.push('[');
-                last_esc = false;
-            }
-            ']' if last_esc => {
-                ret.push(']');
-                last_esc = false;
-            }
-            _ => {
-                if last_esc {
-                    ret.push('\\');
-                }
-                ret.push(ch);
-                last_esc = false;
-            }
-        }
-    }
-    ret
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn names(out: GlobOutput) -> Vec<String> {
-        let paths = match out {
-            GlobOutput::Arg(p) => vec![p],
-            GlobOutput::Args(ps) => ps,
-        };
-        paths
+    fn names(pattern: String) -> Vec<String> {
+        glob_paths(&pattern)
             .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .map(|p| {
+                Path::new(p)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
             .collect()
     }
 
@@ -151,22 +87,19 @@ mod tests {
         std::fs::write(dir.join(".hidden"), "").unwrap();
         std::fs::write(dir.join("plain"), "").unwrap();
         let d = dir.to_string_lossy();
-        assert_eq!(names(expand_glob(format!("{d}/*"))), vec!["plain"]);
-        assert_eq!(names(expand_glob(format!("{d}/.h*"))), vec![".hidden"]);
-        assert_eq!(names(expand_glob(format!("{d}/.*"))), vec![".hidden"]);
-        assert_eq!(names(expand_glob(format!("{d}/[.p]*"))), vec!["plain"]);
+        assert_eq!(names(format!("{d}/*")), vec!["plain"]);
+        assert_eq!(names(format!("{d}/.h*")), vec![".hidden"]);
+        assert_eq!(names(format!("{d}/.*")), vec![".hidden"]);
+        assert_eq!(names(format!("{d}/[.p]*")), vec!["plain"]);
         // A wildcard directory part does not match `.` (the glob crate drops it from `./x`).
         std::fs::create_dir_all(dir.join(".hd")).unwrap();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join(".hd").join("x"), "").unwrap();
         std::fs::write(dir.join("sub").join("y"), "").unwrap();
-        assert_eq!(names(expand_glob(format!("{d}/.*/*"))), vec!["x"]);
-        assert_eq!(names(expand_glob(format!("{d}/.*/plain"))), vec!["plain"]);
-        assert!(matches!(
-            expand_glob(format!("{d}/.*/plain")),
-            GlobOutput::Arg(_)
-        ));
-        assert_eq!(names(expand_glob(format!("{d}/./*"))), vec!["plain", "sub"]);
+        assert_eq!(names(format!("{d}/.*/*")), vec!["x"]);
+        assert!(glob_paths(&format!("{d}/.*/plain")).is_empty());
+        assert_eq!(glob_paths("./Cargo.tom[l]"), ["./Cargo.toml"]);
+        assert_eq!(names(format!("{d}/./*")), vec!["plain", "sub"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

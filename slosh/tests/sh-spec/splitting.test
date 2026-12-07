@@ -1,7 +1,6 @@
 #### unquoted variable is split
 x='a   b c'
 printf '[%s]\n' $x
-## slosh-fails: Phase 3: field splitting
 ## stdout:
 [a]
 [b]
@@ -14,7 +13,6 @@ printf '[%s]\n' "$x"
 
 #### command substitution is split
 printf '[%s]\n' $(echo a b)
-## slosh-fails: Phase 3: field splitting
 ## stdout:
 [a]
 [b]
@@ -27,7 +25,6 @@ printf '[%s]\n' "$(echo a b)"
 x=a:b::c
 IFS=:
 printf '[%s]\n' $x
-## slosh-fails: Phase 3: field splitting with IFS
 ## stdout:
 [a]
 [b]
@@ -37,7 +34,6 @@ printf '[%s]\n' $x
 #### leading and trailing blanks are dropped
 x='  a b  '
 printf '[%s]\n' $x
-## slosh-fails: Phase 3: field splitting
 ## stdout:
 [a]
 [b]

@@ -16,7 +16,6 @@ mkdir x
 cd x
 cd - > /dev/null
 cd - | sed 's|.*/||'
-## slosh-fails: Phase 1: built-ins in pipes (F6)
 ## stdout: x
 
 #### cd sets PWD and OLDPWD
@@ -25,7 +24,6 @@ cd x
 echo ${PWD##*/}
 cd ..
 echo ${OLDPWD##*/}
-## slosh-fails: Phase 3: ${x##pattern}
 ## stdout:
 x
 x
@@ -60,7 +58,6 @@ mkdir real
 ln -s real link
 cd -P link
 echo ${PWD##*/}
-## slosh-fails: Phase 3: ${x##pattern}
 ## stdout: real
 
 #### export to a child
@@ -82,7 +79,6 @@ sh -c 'echo "[$Z]"'
 #### export -p lists variables
 export MYVAR=1
 export -p | grep -c MYVAR
-## slosh-fails: Phase 1: built-ins in pipes (F6)
 ## stdout: 1
 
 #### export an invalid name
@@ -94,14 +90,12 @@ export 1abc=2
 x=1
 unset x
 echo "[$x]"
-## slosh-fails: Phase 1: name termination (F8)
 ## stdout: []
 
 #### unset several variables
 a=1 b=2
 unset a b
 echo "[$a$b]"
-## slosh-fails: Phase 1: several assignments on a line
 ## stdout: []
 
 #### alias
@@ -180,12 +174,10 @@ echo $sourced
 
 #### colon does nothing and succeeds
 : ignored arguments
-## slosh-fails: Phase 1: : built-in
 ## status: 0
 
 #### true and false
 true; echo $?; false; echo $?
-## slosh-fails: Phase 1: $?
 ## stdout:
 0
 1
@@ -204,13 +196,11 @@ missing
 #### exit with a status
 exit 7
 echo not reached
-## slosh-fails: Phase 1: exit built-in
 ## status: 7
 
 #### exit with no argument uses the last status
 false
 exit
-## slosh-fails: Phase 1: exit built-in
 ## status: 1
 
 #### command runs a command
@@ -274,7 +264,6 @@ e
 
 #### ulimit with no option is -f
 test "$(ulimit)" = "$(ulimit -f)" && echo same
-## slosh-fails: Phase 1: built-in output in $(...) (F6)
 ## stdout: same
 
 #### kill -l with a number names the signal
@@ -286,7 +275,6 @@ sleep 5 &
 kill %1
 wait %1
 echo $?
-## slosh-fails: Phase 1: $?
 ## stdout: 143
 ## skip: dash
 
@@ -299,12 +287,20 @@ fg
 nosuchcommand_xyz &
 wait $!
 echo $?
-## slosh-fails: Phase 1: $!
 ## stdout: 127
 
 #### kill -0 checks that a process exists
 sleep 2 &
 kill -0 $! && echo alive
 kill $!
-## slosh-fails: Phase 1: $!
 ## stdout: alive
+
+#### an alias with a pipe, used on a later line
+alias up='tr a-z A-Z | cat'
+echo abc | up
+## stdout: ABC
+
+#### an alias whose text ends with a blank checks the next word
+alias run='env ' greet='echo hello'
+run greet
+## stdout: hello

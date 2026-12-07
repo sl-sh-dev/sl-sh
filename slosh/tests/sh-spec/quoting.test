@@ -1,6 +1,5 @@
 #### single quotes keep everything
 printf '%s\n' 'a $HOME `x` \n "q"'
-## slosh-fails: Phase 1: backslash in single quotes
 ## stdout:
 a $HOME `x` \n "q"
 
@@ -15,13 +14,11 @@ printf '[%s]\n' "a   b"
 
 #### backslash in double quotes
 printf '%s\n' "a\$b \"c\" \\ \x"
-## slosh-fails: Phase 3: POSIX "..." escapes
 ## stdout:
 a$b "c" \ \x
 
 #### backslash outside quotes
 printf '%s\n' a\ b \$x \\ \'
-## slosh-fails: Phase 1: backslash outside quotes
 ## stdout:
 a b
 $x
@@ -41,7 +38,6 @@ printf '[%s]\n' '' ""
 #### empty variable unquoted is no argument
 x=
 printf '[%s]\n' $x a
-## slosh-fails: Phase 3: field splitting
 ## stdout: [a]
 
 #### empty variable quoted is an argument
@@ -53,7 +49,6 @@ printf '[%s]\n' "$x" a
 
 #### dollar single quote
 printf '%s\n' $'a\tb' $'it\'s'
-## slosh-fails: Phase 3: $'...'
 ## stdout:
 a	b
 it's
@@ -65,7 +60,6 @@ printf '%s\n' "$(echo "inner quoted")"
 
 #### single quote inside double quotes
 printf '%s\n' "it's"
-## slosh-fails: Phase 1: ' in "..." (F9)
 ## stdout: it's
 
 #### double quote inside single quotes

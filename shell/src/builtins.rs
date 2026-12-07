@@ -1,4 +1,3 @@
-use crate::command_data::Arg;
 use crate::jobs::{JobStatus, Jobs};
 use crate::platform::{Platform, RLIM_INFINITY, RLimit, RLimitVals, Sys};
 use std::env;
@@ -539,7 +538,7 @@ fn umask(mask_str: Option<OsString>) -> i32 {
 }
 
 /// Set a shell variable (NAME=value).  If NAME is already exported, the exported value changes.
-fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
+pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
     if val.as_bytes().contains(&0) {
         eprintln!(
             "{}: {}: a value can not contain a NUL byte",
@@ -577,10 +576,7 @@ fn alias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 status = 1;
             }
             Some((name, value)) => {
-                if let Err(err) = jobs.add_alias(name.to_string(), value.to_string()) {
-                    builtin_error("alias", format!("{name}: {err}"));
-                    status = 1;
-                }
+                jobs.add_alias(name.to_string(), value.to_string());
             }
             None => {
                 if !jobs.print_alias(&arg) {
@@ -945,59 +941,22 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     status
 }
 
-pub fn run_builtin<'arg, I>(command: &OsStr, args: &mut I, jobs: &mut Jobs) -> Option<i32>
-where
-    I: Iterator<Item = &'arg Arg>,
-{
-    let command_str = command.to_string_lossy();
-    // Arguments are resolved only once it is known that this is a builtin: resolving runs
-    // command substitutions, and for an external command they run again when it runs.
-    let raw_args: Vec<&Arg> = args.collect();
-    if let Some((name, value)) = split_assignment(command)
-        && name.to_str().is_some_and(is_var_name)
-    {
-        // NAME=value on its own sets a shell variable.
-        return match raw_args.as_slice() {
-            [] => Some(set_var(jobs, name.into(), value.into())),
-            // `NAME= word` sets NAME to word.  sh instead runs word with NAME set to empty in
-            // its environment; that comes with prefix assignments in the new parser.
-            [word] if value.is_empty() => {
-                let word = word.resolve_arg(jobs).unwrap_or_default();
-                Some(set_var(jobs, name.into(), word))
-            }
-            _ => None,
-        };
-    }
-    let mut args = raw_args
-        .into_iter()
-        .map(|v| v.resolve_arg(jobs).unwrap_or_default());
+/// Run argv as a built-in if argv\[0\] is one (see BUILTIN_NAMES), returning its exit status.
+pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
+    let (name, args) = argv.split_first()?;
+    let mut args = args.iter().cloned();
     // TODO #247 how can we document builtins?
-    let status = match &*command_str {
+    let status = match &*name.to_string_lossy() {
+        ":" | "true" => 0,
+        "false" => 1,
+        "exit" => exit(args.collect(), jobs),
         "cd" => cd(args.collect()),
-        "fg" => {
-            let args = args.collect();
-            fg(args, jobs)
-        }
-        "bg" => {
-            let args = args.collect();
-            bg(args, jobs)
-        }
-        "jobs" => {
-            let args = args.collect();
-            jobs_builtin(args, jobs)
-        }
-        "wait" => {
-            let args = args.collect();
-            wait(args, jobs)
-        }
-        "kill" => {
-            let args = args.collect();
-            kill(args, jobs)
-        }
-        "export" => {
-            let args = args.collect();
-            export(args, jobs)
-        }
+        "fg" => fg(args.collect(), jobs),
+        "bg" => bg(args.collect(), jobs),
+        "jobs" => jobs_builtin(args.collect(), jobs),
+        "wait" => wait(args.collect(), jobs),
+        "kill" => kill(args.collect(), jobs),
+        "export" => export(args.collect(), jobs),
         "umask" => match (args.next(), args.next()) {
             (arg, None) => umask(arg),
             _ => {
@@ -1005,28 +964,42 @@ where
                 1
             }
         },
-        "unset" => {
-            let args = args.collect();
-            unset(args, jobs)
-        }
-        "alias" => {
-            let args = args.collect();
-            alias(args, jobs)
-        }
-        "unalias" => {
-            let args = args.collect();
-            unalias(args, jobs)
-        }
+        "unset" => unset(args.collect(), jobs),
+        "alias" => alias(args.collect(), jobs),
+        "unalias" => unalias(args.collect(), jobs),
         "ulimit" => ulimit(args.collect()),
         _ => return None,
     };
     Some(status)
 }
 
+/// exit [n]: exit the shell with status n (default the last command's status).
+fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let status = match args.as_slice() {
+        [] => jobs.last_status(),
+        [arg] => match arg.to_string_lossy().parse::<i64>() {
+            Ok(n) => (n & 0xff) as i32,
+            Err(_) => {
+                builtin_error(
+                    "exit",
+                    format!("{}: numeric argument required", arg.to_string_lossy()),
+                );
+                2
+            }
+        },
+        _ => {
+            builtin_error("exit", "too many arguments");
+            return 1;
+        }
+    };
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    std::process::exit(status);
+}
+
 /// The names of the shell's built-in commands (the ones run_builtin runs).
 pub const BUILTIN_NAMES: &[&str] = &[
-    "alias", "bg", "cd", "export", "fg", "jobs", "kill", "ulimit", "umask", "unalias", "unset",
-    "wait",
+    ":", "alias", "bg", "cd", "exit", "export", "false", "fg", "jobs", "kill", "true", "ulimit",
+    "umask", "unalias", "unset", "wait",
 ];
 
 /// True if name would run something as a command: a built-in, a path to an executable file,
