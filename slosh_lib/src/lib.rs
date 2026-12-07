@@ -642,11 +642,17 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             env.unpause_gc();
         });
         if config.command.is_none() && config.script.is_none() {
+            // The REPL, or commands from stdin (-s, or stdin is not a terminal).
             load_core_slosh();
-            load_sloshrc_inner();
             if Sys::is_tty(STDIN_FILENO) {
+                load_sloshrc_inner();
                 status = run_shell_tty();
             } else {
+                // Not interactive, so no startup file (as sh), unless -i: a script or another
+                // program feeding commands must not get init.slosh's output.
+                if config.interactive {
+                    load_sloshrc_inner();
+                }
                 status = run_shell_with_stdin();
             }
         } else if let Some(mut command) = config.command {
@@ -654,8 +660,13 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 command.push(' ');
                 command.push_str(a);
             }
-            // Core Lisp but not init.slosh (as sh -c does not read a startup file).
+            // Core Lisp but not init.slosh (as sh -c does not read a startup file), unless -i
+            // (as bash -i -c reads .bashrc; editors run `$SHELL -i -l -c env` to get the user's
+            // environment).
             load_core_slosh();
+            if config.interactive {
+                load_sloshrc_inner();
+            }
             // No job control for -c (as in sh): commands stay in slosh's process group.
             status = run_units(command.as_bytes());
             SHELL_ENV.with(|jobs| {
@@ -817,7 +828,86 @@ fn run_command(res: &str) -> i32 {
 
 /// Run stdin when it is not a terminal (`slosh < file`, `cmd | slosh`), see run_units.
 fn run_shell_with_stdin() -> i32 {
-    run_units(std::io::stdin().lock())
+    run_units(StdinScript::new())
+}
+
+/// Where run_units reads script text from.
+trait ScriptSource: BufRead {
+    /// Called before a unit runs: give back what was read past it (see StdinScript).
+    fn sync(&mut self) {}
+}
+
+impl ScriptSource for &[u8] {}
+
+/// stdin as the script, read the way sh reads it so that a command in the script that reads
+/// stdin gets the rest of the script (`sh -c read` reads the next line): a file is read in
+/// blocks, and before each unit runs the file offset is moved back to the end of the unit; a
+/// pipe can't be moved back, so it is read one byte at a time.
+struct StdinScript {
+    file: std::mem::ManuallyDrop<File>,
+    seekable: bool,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl StdinScript {
+    fn new() -> Self {
+        use std::io::Seek;
+        use std::os::fd::FromRawFd;
+        // ManuallyDrop: stdin must stay open when this goes away.
+        let mut file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
+        let seekable = file.stream_position().is_ok();
+        Self {
+            file,
+            seekable,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl std::io::Read for StdinScript {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let n = available.len().min(out.len());
+        out[..n].copy_from_slice(&available[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for StdinScript {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        use std::io::Read;
+        if self.pos >= self.buf.len() {
+            self.buf.resize(if self.seekable { 8192 } else { 1 }, 0);
+            self.pos = 0;
+            match self.file.read(&mut self.buf) {
+                Ok(n) => self.buf.truncate(n),
+                Err(err) => {
+                    self.buf.clear();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(&self.buf[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.buf.len());
+    }
+}
+
+impl ScriptSource for StdinScript {
+    fn sync(&mut self) {
+        use std::io::{Seek, SeekFrom};
+        let left = self.buf.len() - self.pos;
+        if self.seekable && left > 0 {
+            let _ = self.file.seek(SeekFrom::Current(-(left as i64)));
+        }
+        self.buf.clear();
+        self.pos = 0;
+    }
 }
 
 /// Run script text (from `slosh -c` or stdin) one unit at a time.  Lines are collected until
@@ -825,7 +915,7 @@ fn run_shell_with_stdin() -> i32 {
 /// as Lisp or a shell command (mode::classify).  So multi-line Lisp forms, shell commands
 /// continued with `\`, `|` or an open quote, and Lisp and shell lines mixed together all work.
 /// Returns the status of the last shell command.
-fn run_units(mut input: impl BufRead) -> i32 {
+fn run_units(mut input: impl ScriptSource) -> i32 {
     let mut status = 0;
     let mut unit = String::new();
     let mut line = Vec::new();
@@ -846,6 +936,7 @@ fn run_units(mut input: impl BufRead) -> i32 {
         if !mode::input_complete(&unit) {
             continue;
         }
+        input.sync();
         SHELL_ENV.with(|jobs| {
             jobs.borrow_mut().reap_procs();
         });

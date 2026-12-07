@@ -20,7 +20,8 @@ echo $?
 ## stdout: 3
 
 #### background then foreground output order
-sleep 0.2 && echo second &
+sleep 0.5 && echo second &
+sleep 0.2
 echo first
 wait
 ## slosh-fails: Phase 1: & applies to the whole and-or list (F4)

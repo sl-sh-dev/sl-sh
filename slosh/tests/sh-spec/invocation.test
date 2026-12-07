@@ -1,0 +1,60 @@
+# How other programs start the shell: $SH is the shell being tested.
+
+#### -c runs a command
+$SH -c 'echo hi'
+## stdout: hi
+
+#### options after -c
+$SH -c -l 'echo login'
+## stdout: login
+
+#### combined options
+$SH -lc 'echo lc'
+## stdout: lc
+
+#### -c passes stdin through
+echo abc | $SH -c cat
+## stdout: abc
+
+#### -c exit status
+$SH -c false || echo failed
+## stdout: failed
+
+#### -c prints nothing else and reads no startup file
+$SH -c 'echo only'
+## stdout: only
+## stderr: empty
+
+#### commands from a pipe
+echo 'echo from-pipe' | $SH
+## stdout: from-pipe
+## stderr: empty
+
+#### -s reads commands from stdin
+echo 'echo from-s' | $SH -s
+## stdout: from-s
+
+#### a command in a piped script reads the next line
+echo 'sh -c read' > s.txt
+echo hello >> s.txt
+echo 'echo after' >> s.txt
+cat s.txt | $SH
+## stdout: after
+# POSIX requires this (the sh utility, STDIN); dash reads ahead.
+## skip: dash
+## stderr: empty
+
+#### a command in a script read from a file on stdin reads the next line
+echo 'sh -c read' > s.txt
+echo hello >> s.txt
+echo 'echo after' >> s.txt
+$SH < s.txt
+## stdout: after
+# POSIX requires this (the sh utility, STDIN); dash reads ahead.
+## skip: dash
+## stderr: empty
+
+#### an invalid option
+$SH -Z -c true
+## status: 2
+## stderr: nonempty

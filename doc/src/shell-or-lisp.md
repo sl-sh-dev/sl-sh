@@ -103,9 +103,14 @@ commands, typing `if true; then` and pressing Enter runs the line instead of wai
   ```
 
   `-c` loads the core Lisp library but not `init.slosh` (as `sh -c` reads no startup file).
-- **Piped input** (`slosh < file`, `cmd | slosh`): read the same way, after loading
-  `init.slosh`. slosh reads ahead, so a command that reads stdin will not see the rest of the
-  script (sh reads a script from a pipe one byte at a time so that it would).
+  `-i` loads `init.slosh` too.
+- **Piped input** (`slosh < file`, `cmd | slosh`, `slosh -s`): read the same way, also without
+  `init.slosh` unless `-i` is given. As in sh, a command in the script that reads stdin gets
+  the rest of the script (`slosh < file` moves the file offset back after each unit, and a pipe
+  is read one byte at a time).
+- **Options** work as in sh, so other programs can start slosh as they start sh or bash:
+  `-c`, `-i`, `-l`/`--login`, `-s`, combined (`-lc`, `-ilc`) or after `-c` (`slosh -c -l
+  'cmd'`), and a login shell from a program name starting with `-`.
 - **Lisp results are printed.** In both cases, a Lisp form that returns a value other than
   `nil` prints it, as at the prompt.
 - **The exit status** is that of the last shell command. A Lisp form that works leaves the
