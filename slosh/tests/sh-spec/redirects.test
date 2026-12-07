@@ -129,7 +129,6 @@ echo three 3>&1 1>&2 2>&3 | cat
 #### redirect a group
 { echo a; echo b; } > out
 cat out
-## slosh-fails: Phase 2: { } group
 ## stdout:
 a
 b

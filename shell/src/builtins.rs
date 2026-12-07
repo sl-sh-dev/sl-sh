@@ -950,6 +950,7 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         ":" | "true" => 0,
         "false" => 1,
         "exit" => exit(args.collect(), jobs),
+        "break" | "continue" => loop_jump(&name.to_string_lossy(), args.collect(), jobs),
         "cd" => cd(args.collect()),
         "fg" => fg(args.collect(), jobs),
         "bg" => bg(args.collect(), jobs),
@@ -971,6 +972,41 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         _ => return None,
     };
     Some(status)
+}
+
+/// break [n] and continue [n]: leave n loops (default 1, at most the loops running), or for
+/// continue start the next pass of the nth.  Outside a loop they do nothing, as in sh.
+fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let count = match args.as_slice() {
+        [] => 1,
+        [arg] => match arg.to_string_lossy().parse::<usize>() {
+            Ok(0) => {
+                builtin_error(name, "0: loop count out of range");
+                return 1;
+            }
+            Ok(n) => n,
+            Err(_) => {
+                builtin_error(
+                    name,
+                    format!("{}: numeric argument required", arg.to_string_lossy()),
+                );
+                return 1;
+            }
+        },
+        _ => {
+            builtin_error(name, "too many arguments");
+            return 1;
+        }
+    };
+    let count = count.min(jobs.loop_depth());
+    if count > 0 {
+        jobs.set_jump(Some(if name == "break" {
+            crate::jobs::Jump::Break(count)
+        } else {
+            crate::jobs::Jump::Continue(count)
+        }));
+    }
+    0
 }
 
 /// exit [n]: exit the shell with status n (default the last command's status).
@@ -998,8 +1034,8 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// The names of the shell's built-in commands (the ones run_builtin runs).
 pub const BUILTIN_NAMES: &[&str] = &[
-    ":", "alias", "bg", "cd", "exit", "export", "false", "fg", "jobs", "kill", "true", "ulimit",
-    "umask", "unalias", "unset", "wait",
+    ":", "alias", "bg", "break", "cd", "continue", "exit", "export", "false", "fg", "jobs", "kill",
+    "true", "ulimit", "umask", "unalias", "unset", "wait",
 ];
 
 /// True if name would run something as a command: a built-in, a path to an executable file,

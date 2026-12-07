@@ -168,4 +168,3 @@ true
 true; (cd /)
 case $PWD in /) echo moved;; *) echo stayed;; esac
 ## stdout: stayed
-## slosh-fails: Phase 2: case

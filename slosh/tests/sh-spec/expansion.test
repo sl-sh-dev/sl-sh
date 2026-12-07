@@ -131,7 +131,6 @@ echo a$ $
 
 #### special parameter $$ is a number
 case $$ in *[!0-9]*) echo bad;; *) echo ok;; esac
-## slosh-fails: Phase 2: case
 ## stdout: ok
 
 #### variable in a double quoted command substitution

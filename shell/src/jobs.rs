@@ -290,6 +290,22 @@ pub struct Jobs {
     positional: Vec<String>,
     /// The status of the last command substitution (the status of a command with no name).
     subst_status: Option<i32>,
+    /// How many loops are running (for break and continue).
+    loop_depth: usize,
+    /// A jump out of the commands being run, waiting for the loop (or the top) to take it.
+    jump: Option<Jump>,
+}
+
+/// A jump out of the commands being run: the rest of each list is skipped until a loop (for
+/// break and continue) or the top level takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jump {
+    /// `break n`: leave n loops.
+    Break(usize),
+    /// `continue n`: leave n - 1 loops and start the next pass of the one after them.
+    Continue(usize),
+    /// Ctrl-C killed a foreground command: stop everything (an interactive shell).
+    Interrupt,
 }
 
 impl Jobs {
@@ -316,7 +332,33 @@ impl Jobs {
             arg0: crate::shell_name(),
             positional: Vec::new(),
             subst_status: None,
+            loop_depth: 0,
+            jump: None,
         }
+    }
+
+    /// How many loops are running.
+    pub fn loop_depth(&self) -> usize {
+        self.loop_depth
+    }
+
+    /// Enter (true) or leave (false) a loop.
+    pub fn set_in_loop(&mut self, entering: bool) {
+        if entering {
+            self.loop_depth += 1;
+        } else {
+            self.loop_depth = self.loop_depth.saturating_sub(1);
+        }
+    }
+
+    /// The jump waiting to be taken, if any.
+    pub fn jump(&self) -> Option<Jump> {
+        self.jump
+    }
+
+    /// Start a jump (or clear it with None).
+    pub fn set_jump(&mut self, jump: Option<Jump>) {
+        self.jump = jump;
     }
 
     /// The shell's pid (`$$`, the same in a subshell).

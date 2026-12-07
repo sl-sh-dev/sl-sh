@@ -34,7 +34,7 @@ pub type Aliases<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// `&|_| None` for none).
 pub fn parse(text: &str, aliases: Aliases) -> Result<Program> {
     let mut parser = Parser::new(text, aliases);
-    let mut program = parser.program(None)?;
+    let mut program = parser.program(None, &[])?;
     // Every here-document needs its body, and a line continued at the end needs the next line.
     if !parser.pending.is_empty() || parser.continued_at_end {
         return Err(ParseError::Incomplete);
@@ -90,6 +90,13 @@ fn is_name_char(ch: char) -> bool {
     ch == '_' || ch.is_ascii_alphanumeric()
 }
 
+/// The reserved words (2.4), recognized only where a command starts (and `in` and `do` where
+/// for and case expect them).
+const RESERVED: [&str; 15] = [
+    "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "while", "until",
+    "for", "in",
+];
+
 fn syntax_near(token: &str) -> ParseError {
     ParseError::Syntax(format!("syntax error near unexpected token `{token}'"))
 }
@@ -132,6 +139,9 @@ impl<'a> Parser<'a> {
             if self.looking_at(op) {
                 return op.to_string();
             }
+        }
+        if let Some(end) = self.plain_word_end() {
+            return self.text(self.pos, end);
         }
         match self.peek() {
             None | Some('\n') => "newline".to_string(),
@@ -188,16 +198,27 @@ impl<'a> Parser<'a> {
     }
 
     /// program: and-or lists separated by `;`, `&` or newlines, up to the end of the text or
-    /// (for a subshell or `$(...)`) the closing `)`, which is not consumed.
-    fn program(&mut self, close: Option<char>) -> Result<Program> {
+    /// (for a subshell or `$(...)`) the closing `)`, or (in a compound command) one of the
+    /// reserved words in ends where a command would start, or `;;` if ends has it.  The
+    /// closing `)` or word is not consumed.
+    fn program(&mut self, close: Option<char>, ends: &[&str]) -> Result<Program> {
         let mut items = Vec::new();
         loop {
             self.skip_linebreaks()?;
             match self.peek() {
-                None if close.is_some() => return Err(ParseError::Incomplete),
+                None if close.is_some() || !ends.is_empty() => {
+                    return Err(ParseError::Incomplete);
+                }
                 None => break,
                 Some(ch) if Some(ch) == close => break,
                 _ => {}
+            }
+            if ends.contains(&";;") && self.looking_at(";;")
+                || self
+                    .reserved_word()
+                    .is_some_and(|word| ends.contains(&word))
+            {
+                break;
             }
             let and_or = self.and_or()?;
             self.skip_blanks();
@@ -210,6 +231,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     false
                 }
+                Some(';') if ends.contains(&";;") => false,
                 None | Some('\n') => false,
                 Some(ch) if Some(ch) == close => false,
                 _ => return Err(syntax_near(&self.token())),
@@ -259,10 +281,14 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> Result<Command> {
-        // Substitute an alias for the command name first: its text can start a subshell.
+        // Substitute an alias for the command name first: its text can start a subshell.  A
+        // reserved word is not an alias.
         let mut alias_after = None;
         loop {
             self.skip_blanks();
+            if self.reserved_word().is_some() {
+                break;
+            }
             let start = self.pos;
             let Some(end) = self.plain_word_end() else {
                 break;
@@ -280,9 +306,13 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let kind = match self.peek() {
             None => return Err(ParseError::Incomplete),
+            _ if let Some(word) = self.reserved_word() => {
+                self.pos += word.chars().count();
+                self.compound(word)?
+            }
             Some('(') => {
                 self.pos += 1;
-                let program = self.program(Some(')'))?;
+                let program = self.program(Some(')'), &[])?;
                 if program.0.is_empty() {
                     return Err(syntax_near(")"));
                 }
@@ -309,6 +339,185 @@ impl<'a> Parser<'a> {
             redirects,
             text,
         })
+    }
+
+    /// The reserved word here, if there is one (a plain word that is one of RESERVED).
+    fn reserved_word(&self) -> Option<&'static str> {
+        let end = self.plain_word_end()?;
+        let word = self.text(self.pos, end);
+        RESERVED.into_iter().find(|reserved| *reserved == word)
+    }
+
+    /// Consume the reserved word `word` (after any newlines), or fail.
+    fn expect(&mut self, word: &str) -> Result<()> {
+        self.skip_linebreaks()?;
+        match self.reserved_word() {
+            Some(found) if found == word => {
+                self.pos += word.len();
+                Ok(())
+            }
+            _ if self.peek().is_none() => Err(ParseError::Incomplete),
+            _ => Err(syntax_near(&self.token())),
+        }
+    }
+
+    /// A compound command's list, up to one of the reserved words in ends: it must not be
+    /// empty.
+    fn body(&mut self, ends: &[&str]) -> Result<Program> {
+        let program = self.program(None, ends)?;
+        if program.0.is_empty() {
+            return Err(syntax_near(&self.token()));
+        }
+        Ok(program)
+    }
+
+    /// The rest of a compound command after its first reserved word (2.9.4).
+    fn compound(&mut self, word: &str) -> Result<CommandKind> {
+        Ok(match word {
+            "{" => {
+                let body = self.body(&["}"])?;
+                self.expect("}")?;
+                CommandKind::Group(body)
+            }
+            "if" => {
+                let mut branches = Vec::new();
+                let mut otherwise = None;
+                loop {
+                    let cond = self.body(&["then"])?;
+                    self.expect("then")?;
+                    branches.push((cond, self.body(&["elif", "else", "fi"])?));
+                    match self.reserved_word() {
+                        Some("elif") => self.pos += 4,
+                        Some("else") => {
+                            self.pos += 4;
+                            otherwise = Some(self.body(&["fi"])?);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                self.expect("fi")?;
+                CommandKind::If {
+                    branches,
+                    otherwise,
+                }
+            }
+            "while" | "until" => {
+                let cond = self.body(&["do"])?;
+                self.expect("do")?;
+                let body = self.body(&["done"])?;
+                self.expect("done")?;
+                CommandKind::Loop {
+                    until: word == "until",
+                    cond,
+                    body,
+                }
+            }
+            "for" => self.for_loop()?,
+            "case" => self.case()?,
+            _ => return Err(syntax_near(word)),
+        })
+    }
+
+    /// `for name [in word...]; do list; done` after the `for`.
+    fn for_loop(&mut self) -> Result<CommandKind> {
+        self.skip_blanks();
+        let Some(end) = self.plain_word_end() else {
+            return match self.peek() {
+                None => Err(ParseError::Incomplete),
+                _ => Err(syntax_near(&self.token())),
+            };
+        };
+        let name = self.text(self.pos, end);
+        if !name.chars().next().is_some_and(is_name_start) || !name.chars().all(is_name_char) {
+            return Err(ParseError::Syntax(format!(
+                "`{name}': not a valid identifier"
+            )));
+        }
+        self.pos = end;
+        self.skip_blanks();
+        let mut words = None;
+        if self.peek() == Some(';') {
+            self.pos += 1;
+        } else {
+            self.skip_linebreaks()?;
+            if self.reserved_word() == Some("in") {
+                self.pos += 2;
+                let mut list = Vec::new();
+                loop {
+                    self.skip_blanks();
+                    match self.peek() {
+                        None => return Err(ParseError::Incomplete),
+                        Some(';') if self.peek_at(1) != Some(';') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        Some('\n') => {
+                            self.newline()?;
+                            break;
+                        }
+                        Some(ch) if is_word_end(ch) => return Err(syntax_near(&self.token())),
+                        _ => list.push(self.word(false)?),
+                    }
+                }
+                words = Some(list);
+            }
+        }
+        self.expect("do")?;
+        let body = self.body(&["done"])?;
+        self.expect("done")?;
+        Ok(CommandKind::For { name, words, body })
+    }
+
+    /// `case word in [(]pattern[|pattern]...) list;; ... esac` after the `case`.
+    fn case(&mut self) -> Result<CommandKind> {
+        self.skip_blanks();
+        match self.peek() {
+            None => return Err(ParseError::Incomplete),
+            Some(ch) if is_word_end(ch) => return Err(syntax_near(&self.token())),
+            _ => {}
+        }
+        let word = self.word(false)?;
+        self.expect("in")?;
+        let mut arms = Vec::new();
+        loop {
+            self.skip_linebreaks()?;
+            if self.reserved_word() == Some("esac") {
+                self.pos += 4;
+                break;
+            }
+            if self.peek() == Some('(') {
+                self.pos += 1;
+            }
+            let mut patterns = Vec::new();
+            loop {
+                self.skip_blanks();
+                match self.peek() {
+                    None => return Err(ParseError::Incomplete),
+                    Some(ch) if is_word_end(ch) => return Err(syntax_near(&self.token())),
+                    _ => patterns.push(self.word(false)?),
+                }
+                self.skip_blanks();
+                match self.peek() {
+                    Some('|') => self.pos += 1,
+                    Some(')') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    None => return Err(ParseError::Incomplete),
+                    _ => return Err(syntax_near(&self.token())),
+                }
+            }
+            let body = self.program(None, &["esac", ";;"])?;
+            arms.push(CaseArm { patterns, body });
+            if self.looking_at(";;") {
+                self.pos += 2;
+            } else {
+                self.expect("esac")?;
+                break;
+            }
+        }
+        Ok(CommandKind::Case { word, arms })
     }
 
     /// The end of the word here if it is plain text (no quotes, $, ` or \\), else None.
@@ -684,7 +893,7 @@ impl<'a> Parser<'a> {
     fn command_subst(&mut self) -> Result<WordPart> {
         self.pos += 1;
         self.depth += 1;
-        let program = self.program(Some(')'));
+        let program = self.program(Some(')'), &[]);
         self.depth -= 1;
         self.pos += 1;
         Ok(WordPart::CmdSubst(program?))
@@ -1005,7 +1214,7 @@ impl<'a> Parser<'a> {
                                 .ok_or(ParseError::Incomplete)?;
                         }
                     }
-                    if let CommandKind::Subshell(program) = &mut command.kind {
+                    for program in command.kind.programs_mut() {
                         self.fill_heredocs_program(program)?;
                     }
                     for word in command_words(command) {
@@ -1044,14 +1253,21 @@ impl<'a> Parser<'a> {
 
 /// The words of a command, its assignment values and its redirect targets.
 fn command_words(command: &mut Command) -> impl Iterator<Item = &mut Word> {
-    let (assigns, words): (&mut [Assign], &mut [Word]) = match &mut command.kind {
-        CommandKind::Simple { assigns, words } => (assigns, words),
-        CommandKind::Subshell(_) => (&mut [], &mut []),
+    let (assigns, words, arms): (&mut [Assign], Vec<&mut Word>, &mut [CaseArm]) = match &mut command
+        .kind
+    {
+        CommandKind::Simple { assigns, words } => (assigns, words.iter_mut().collect(), &mut []),
+        CommandKind::For {
+            words: Some(words), ..
+        } => (&mut [], words.iter_mut().collect(), &mut []),
+        CommandKind::Case { word, arms } => (&mut [], vec![word], arms),
+        _ => (&mut [], Vec::new(), &mut []),
     };
     assigns
         .iter_mut()
         .map(|assign| &mut assign.value)
-        .chain(words.iter_mut())
+        .chain(words)
+        .chain(arms.iter_mut().flat_map(|arm| arm.patterns.iter_mut()))
         .chain(command.redirects.iter_mut().map(|r| &mut r.target))
 }
 
@@ -1190,6 +1406,88 @@ mod tests {
         assert_eq!(redirect.target.0, vec![WordPart::Quoted("$x\n".into())]);
         assert_eq!(error("cat <<EOF\nhi"), ParseError::Incomplete);
         assert_eq!(error("cat <<EOF"), ParseError::Incomplete);
+    }
+
+    #[test]
+    fn compound_commands() {
+        check("{ echo a; echo b; }", "{ echo a; echo b; }");
+        check("{ sleep 1 & }", "{ sleep 1 & }");
+        check(
+            "if a\nthen b\nelif c; then d\nelse e\nfi > out",
+            "if a; then b; elif c; then d; else e; fi >out",
+        );
+        check("while a; do b; done", "while a; do b; done");
+        check("until a\ndo\n  b\ndone | c", "until a; do b; done | c");
+        check(
+            "for x in a 'b c'; do echo $x; done",
+            "for x in a 'b c'; do echo $x; done",
+        );
+        check("for x\ndo echo $x; done", "for x; do echo $x; done");
+        check("for x do :; done", "for x; do :; done");
+        check("for x in; do :; done", "for x in; do :; done");
+        check(
+            "case $x in\n(a|b) echo ab;;\n*.c) ;;\nz) echo z\nesac",
+            "case $x in a|b) echo ab;; *.c);; z) echo z;; esac",
+        );
+        check("case x in esac", "case x in esac");
+        check(
+            "echo $(case a in a) echo y;; esac)",
+            "echo $(case a in a) echo y;; esac)",
+        );
+        check("if { a; }; then (b); fi", "if { a; }; then (b); fi");
+        // Reserved words only where a command starts.
+        check("echo if then fi { } in", "echo if then fi { } in");
+        check("{ echo }; }", "{ echo }; }");
+        // A here-document inside a compound command gets its body.
+        let program = parse("if a; then cat <<E\nbody\nE\nfi", &no_aliases).unwrap();
+        let CommandKind::If { branches, .. } = &program.0[0].and_or.first.commands[0].kind else {
+            panic!("not an if");
+        };
+        let target = &branches[0].1.0[0].and_or.first.commands[0].redirects[0].target;
+        assert_eq!(target.to_string(), "\"body\n\"");
+    }
+
+    #[test]
+    fn compound_errors() {
+        for input in [
+            "if a; then",
+            "if a; then b",
+            "if a; then b; else",
+            "while a",
+            "while a; do b",
+            "for x",
+            "for x in a b",
+            "for x in a; do b",
+            "case a",
+            "case a in",
+            "case a in a) b",
+            "case a in a) b;;",
+            "{ a",
+            "{ echo }",
+        ] {
+            assert_eq!(error(input), ParseError::Incomplete, "{input:?}");
+        }
+        for (input, token) in [
+            ("fi", "fi"),
+            ("then a", "then"),
+            ("if a; then fi", "fi"),
+            ("{ }", "}"),
+            ("while a; do done", "done"),
+            ("for x in a; do b; done; done", "done"),
+            ("case a in a) b;; esac esac", "esac"),
+            ("if a; then b; done", "done"),
+            ("case a in ) b;; esac", ")"),
+        ] {
+            assert_eq!(
+                error(input),
+                ParseError::Syntax(format!("syntax error near unexpected token `{token}'")),
+                "{input:?}"
+            );
+        }
+        assert!(matches!(
+            error("for 1 in a; do b; done"),
+            ParseError::Syntax(_)
+        ));
     }
 
     #[test]

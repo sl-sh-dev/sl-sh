@@ -486,7 +486,7 @@ pub fn expand_text(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
 }
 
 /// Expand a word as a glob pattern (for ${x#pattern}): quoted characters match themselves.
-fn expand_pattern(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+pub fn expand_pattern(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     let mut fields = Fields::new(jobs, Mode::Pattern);
     fields.parts(&word.0, false)?;
     Ok(fields.finish_text().1)

@@ -58,7 +58,6 @@ word
 
 #### PWD is set
 case $PWD in /*) echo absolute;; esac
-## slosh-fails: Phase 2: case
 ## stdout: absolute
 
 #### HOME is set
