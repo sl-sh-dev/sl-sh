@@ -34,11 +34,11 @@ $(echo ~v)
 
    - ($sh ) - like backticks, call to shell, and get back a slosh string, e.g. run this command and give me the output
       but we do not have a reader macro yet.
-           - this is not implemented w/ a reader macro but could be something like $(( )) except that might be ugly
-           - ($sh "git rev-parse --abbrev-ref HEAD 2>/dev/null")
-                - this returns a string, does more work for you
-                - (sh "git rev-parse --abbrev-ref HEAD 2>/dev/null")
-                  - Returns the exit status if foreground and the PID if background. Add the '&' to the string to background it.
+       - this is not implemented w/ a reader macro but could be something like $(( )) except that might be ugly
+       - ($sh "git rev-parse --abbrev-ref HEAD 2>/dev/null")
+         - this returns a string, does more work for you
+       - (sh "git rev-parse --abbrev-ref HEAD 2>/dev/null")
+         - Returns the exit status if foreground and the PID if background. Add the '&' to the string to background it.
 
 ```
 NOTE:
