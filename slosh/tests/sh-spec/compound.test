@@ -327,3 +327,28 @@ for i in 1 2; do head -1; done < in
 ## stdout:
 x
 y
+
+#### break in a subshell inside a loop ends the subshell (as dash; bash ignores it)
+for i in 1 2; do (break; echo no); echo i=$i; done
+for i in 1 2; do (for j in a; do break 2; done; echo no); echo j=$i; done
+for i in 1 2; do echo x | while read x; do break 2; done; echo k=$i; done
+## skip: bash
+## stdout:
+i=1
+i=2
+j=1
+j=2
+k=1
+k=2
+
+#### a bad loop count is an error and leaves the loops (dash exits the shell)
+for i in 1 2; do for j in a b; do continue 0; echo no; done; echo no; done
+echo $?
+## skip: dash
+## stdout: 1
+## stderr: nonempty
+
+#### a reserved word after a redirection is an error
+if (true) >/dev/null then echo y; fi
+## status: 2
+## stderr: nonempty

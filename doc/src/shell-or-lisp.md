@@ -115,6 +115,11 @@ Shell commands follow POSIX sh, with a few bash extensions:
   ... ;; esac`, and `break [n]` and `continue [n]`. Each can be redirected or piped as a whole
   (`for f in *; do echo $f; done | sort`). At the prompt, Enter inside an unfinished one starts
   a new line, and Ctrl-C stops a whole loop.
+- **`break` and `continue` in a subshell inside a loop** (`( ... )`, or a pipeline element,
+  which also runs in a subshell) act as in dash: they end the subshell, and the loop
+  outside goes on. So `for i in 1 2; do (break; echo no); echo $i; done` prints 1 and 2.
+  bash ignores them there (the subshell is not in a loop of its own) and prints `no` too.
+  POSIX leaves this unspecified.
 - **Not yet:** functions and `$((...))`.
 
 ## Scripts, `-c` and piped input

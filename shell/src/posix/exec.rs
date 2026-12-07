@@ -303,6 +303,9 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         Ok(argv) => argv,
         Err(err) => return report(err),
     };
+    if interrupted(jobs) {
+        return 128 + libc::SIGINT;
+    }
     let Some(name) = argv.first() else {
         return assign_only(assigns, &command.redirects, jobs);
     };
@@ -431,7 +434,13 @@ fn run_for(
     jobs: &mut Jobs,
 ) -> Result<i32, String> {
     let values: Vec<OsString> = match words {
-        Some(words) => expand_words(words, jobs)?,
+        Some(words) => {
+            let values = expand_words(words, jobs)?;
+            if interrupted(jobs) {
+                return Ok(128 + libc::SIGINT);
+            }
+            values
+        }
         None => jobs.positional().iter().map(OsString::from).collect(),
     };
     let mut values = values.into_iter();
@@ -448,6 +457,9 @@ fn run_for(
 /// body's, or 0 if no pattern matched.
 fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, String> {
     let word = expand_text(word, jobs)?;
+    if interrupted(jobs) {
+        return Ok(128 + libc::SIGINT);
+    }
     for arm in arms {
         for pattern in &arm.patterns {
             if crate::glob::matches(&expand_pattern(pattern, jobs)?, &word) {
@@ -582,6 +594,18 @@ pub fn capture(program: &Program, jobs: &mut Jobs) -> String {
     };
     jobs.set_subst_status(status);
     String::from_utf8_lossy(&output).into_owned()
+}
+
+/// Before running a command whose words were just expanded: was there a Ctrl-C (while a
+/// `$(...)` in them ran, or while the shell was busy)?  Then an interactive shell runs nothing
+/// more of the line (`rm $(find ...)` must not run with half the output).
+fn interrupted(jobs: &mut Jobs) -> bool {
+    if jobs.interactive() && crate::signals::take_interrupt() {
+        jobs.set_jump(Some(Jump::Interrupt));
+        true
+    } else {
+        false
+    }
 }
 
 /// Print an error the way sh does and return status 1.

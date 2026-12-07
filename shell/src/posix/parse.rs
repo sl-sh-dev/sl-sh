@@ -323,8 +323,9 @@ impl<'a> Parser<'a> {
             self.skip_blanks();
             if let Some(redirect) = self.redirect()? {
                 redirects.push(redirect);
-            } else if self.reserved_word().is_some() {
-                // `if (a) then`: the list it ends decides if the word belongs there.
+            } else if redirects.is_empty() && self.reserved_word().is_some() {
+                // `if (a) then`: the list it ends decides if the word belongs there.  Not
+                // after a redirection: `(a) >f then` is an error, as in sh.
                 break;
             } else if self.peek().is_some_and(|ch| !is_word_end(ch)) {
                 return Err(syntax_near(&self.word_text()?));
@@ -1522,6 +1523,7 @@ mod tests {
             ("case a in ) b;; esac", ")"),
             ("{ a; } if", "if"),
             ("while a; do b; done done", "done"),
+            ("if (a) >f then b; fi", "then"),
         ] {
             assert_eq!(
                 error(input),

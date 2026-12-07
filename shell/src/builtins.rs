@@ -649,7 +649,12 @@ fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     outln!("{}", job.command());
     let term_settings = jobs.term_settings().clone();
     let status = match Sys::foreground_job(&mut job, &term_settings) {
-        Ok(status) => status,
+        Ok(status) => {
+            if job.killed_by(nix::libc::SIGINT) {
+                crate::signals::note_interrupt();
+            }
+            status
+        }
         Err(err) => {
             builtin_error("fg", crate::error_reason(&err));
             jobs.restore_terminal();
@@ -795,7 +800,9 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 }
             }
             None => {
-                // Interrupted (SIGINT); the job keeps running.
+                // Interrupted (SIGINT); the job keeps running, and the shell stops what it
+                // is running (a loop, the rest of the line).
+                crate::signals::note_interrupt();
                 jobs.push_job(job);
                 return 130;
             }
@@ -981,7 +988,11 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         [] => 1,
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             Ok(n) if n <= 0 => {
+                // As bash: an error, and it leaves every loop.
                 builtin_error(name, format!("{n}: loop count out of range"));
+                if jobs.loop_depth() > 0 {
+                    jobs.set_jump(Some(crate::jobs::Jump::Break(jobs.loop_depth())));
+                }
                 return 1;
             }
             Ok(n) => usize::try_from(n).unwrap_or(usize::MAX),

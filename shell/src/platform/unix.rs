@@ -89,9 +89,18 @@ impl Platform for Sys {
     }
 
     fn keep_terminal(terminal: UnixFileDesc) {
-        // High, out of the way of fds a user redirects (as bash does), and closed in children
-        // (close_cloexec_fds).  10 if the fd limit is low.
-        let mut copy = unsafe { libc::fcntl(terminal.0, libc::F_DUPFD_CLOEXEC, 255) };
+        // High, out of the way of fds a user redirects (as bash does: 255, or the highest the
+        // fd limit allows), and closed in children (close_cloexec_fds).
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let high = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+            (limit.rlim_cur.saturating_sub(1)).clamp(10, 255) as libc::c_int
+        } else {
+            255
+        };
+        let mut copy = unsafe { libc::fcntl(terminal.0, libc::F_DUPFD_CLOEXEC, high) };
         if copy < 0 {
             copy = unsafe { libc::fcntl(terminal.0, libc::F_DUPFD_CLOEXEC, 10) };
         }
