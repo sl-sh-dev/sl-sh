@@ -1,0 +1,126 @@
+#### semicolon runs both
+echo a; echo b
+## stdout:
+a
+b
+
+#### newline runs both
+echo a
+echo b
+## stdout:
+a
+b
+
+#### and runs on success
+true && echo yes
+false && echo no
+echo end
+## stdout:
+yes
+end
+
+#### or runs on failure
+false || echo yes
+true || echo no
+## stdout: yes
+
+#### and/or are left associative with equal precedence
+false && echo a || echo b
+true || echo c && echo d
+## stdout:
+b
+d
+
+#### semicolon binds looser than and/or
+false && echo a; echo b
+## stdout: b
+
+#### status of a list is the last command
+true; false
+## status: 1
+
+#### status of a failed and list
+false && true
+## status: 1
+
+#### bang inverts the status
+! false && echo inverted
+! true
+## slosh-fails: Phase 1: !
+## stdout: inverted
+## status: 1
+
+#### comment at the start of a line
+# a comment
+echo after
+## stdout: after
+
+#### comment after a command
+echo a # comment ; echo b
+## slosh-fails: Phase 1: # comments
+## stdout: a
+
+#### an error does not stop the next line
+nosuchcommand_xyz
+echo still running
+## stdout: still running
+## stderr: nonempty
+
+#### an error does not stop the list
+nosuchcommand_xyz; echo next
+## stdout: next
+## stderr: nonempty
+
+#### and list continued on the next line
+true &&
+echo continued
+## stdout: continued
+
+#### or list continued on the next line
+false ||
+echo continued
+## stdout: continued
+
+#### trailing semicolon
+echo a;
+## stdout: a
+
+#### empty lines are ignored
+echo a
+
+
+echo b
+## stdout:
+a
+b
+
+#### leading blanks are ignored
+   echo indented
+## stdout: indented
+
+#### a lone semicolon is a syntax error
+;
+## slosh-fails: Phase 1: syntax errors
+## status: 2
+## stderr: nonempty
+
+#### two semicolons are a syntax error
+echo a ;; echo b
+## slosh-fails: Phase 1: syntax errors
+## status: 2
+## stderr: nonempty
+
+#### unmatched paren is a syntax error
+echo a )
+## slosh-fails: Phase 1: syntax errors
+## status: 2
+## stderr: nonempty
+
+#### a syntax error stops the script but earlier lines ran
+echo before
+echo a )
+echo after
+## slosh-fails: Phase 1: syntax errors
+## stdout: before
+## status: 2
+## stderr: nonempty

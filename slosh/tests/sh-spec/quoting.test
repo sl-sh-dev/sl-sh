@@ -1,0 +1,132 @@
+#### single quotes keep everything
+printf '%s\n' 'a $HOME `x` \n "q"'
+## slosh-fails: Phase 1: backslash in single quotes
+## stdout:
+a $HOME `x` \n "q"
+
+#### double quotes expand variables
+x=world
+printf '%s\n' "hello $x"
+## stdout: hello world
+
+#### double quotes keep blanks
+printf '[%s]\n' "a   b"
+## stdout: [a   b]
+
+#### backslash in double quotes
+printf '%s\n' "a\$b \"c\" \\ \x"
+## slosh-fails: Phase 3: POSIX "..." escapes
+## stdout:
+a$b "c" \ \x
+
+#### backslash outside quotes
+printf '%s\n' a\ b \$x \\ \'
+## slosh-fails: Phase 1: backslash outside quotes
+## stdout:
+a b
+$x
+\
+'
+
+#### adjacent quoted parts make one word
+printf '[%s]\n' 'a'"b"c\ d
+## stdout: [abc d]
+
+#### empty quotes are an empty argument
+printf '[%s]\n' '' ""
+## stdout:
+[]
+[]
+
+#### empty variable unquoted is no argument
+x=
+printf '[%s]\n' $x a
+## slosh-fails: Phase 3: field splitting
+## stdout: [a]
+
+#### empty variable quoted is an argument
+x=
+printf '[%s]\n' "$x" a
+## stdout:
+[]
+[a]
+
+#### dollar single quote
+printf '%s\n' $'a\tb' $'it\'s'
+## slosh-fails: Phase 3: $'...'
+## stdout:
+a	b
+it's
+## skip: dash
+
+#### quotes inside command substitution
+printf '%s\n' "$(echo "inner quoted")"
+## stdout: inner quoted
+
+#### single quote inside double quotes
+printf '%s\n' "it's"
+## slosh-fails: Phase 1: ' in "..." (F9)
+## stdout: it's
+
+#### double quote inside single quotes
+printf '%s\n' 'say "hi"'
+## stdout: say "hi"
+
+#### hash inside a word is not a comment
+printf '%s\n' a#b
+## stdout: a#b
+
+#### quoted hash is not a comment
+printf '%s\n' '#a' "#b" \#c
+## stdout:
+#a
+#b
+#c
+
+#### quoted glob characters are literal
+touch abc
+printf '%s\n' 'a*' "a?c" a\*
+## stdout:
+a*
+a?c
+a*
+
+#### quoted tilde is literal
+printf '%s\n' '~' "~"
+## stdout:
+~
+~
+
+#### quoted operators are words
+printf '%s\n' ';' '&&' '|' '>' '(' ')'
+## stdout:
+;
+&&
+|
+>
+(
+)
+
+#### backslash newline joins lines
+printf '%s\n' ab\
+cd
+## stdout: abcd
+
+#### backslash newline inside double quotes
+printf '%s\n' "ab\
+cd"
+## stdout: abcd
+
+#### backslash newline inside single quotes is kept
+printf '%s\n' 'ab\
+cd'
+## stdout:
+ab\
+cd
+
+#### multi-line single quoted string
+printf '%s\n' 'line one
+line two'
+## stdout:
+line one
+line two

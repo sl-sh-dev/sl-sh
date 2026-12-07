@@ -1,0 +1,117 @@
+#### status of success
+true
+## status: 0
+
+#### status of failure
+false
+## status: 1
+
+#### command not found is 127
+nosuchcommand_xyz
+## status: 127
+## stderr: nonempty
+
+#### not executable is 126
+touch notexec
+./notexec
+## status: 126
+## stderr: nonempty
+
+#### a directory is not executable
+mkdir d
+./d
+## status: 126
+## stderr: nonempty
+
+#### dollar question mark
+false
+echo $?
+true
+echo $?
+## slosh-fails: Phase 1: $?
+## stdout:
+1
+0
+
+#### dollar question mark after not found
+nosuchcommand_xyz 2>/dev/null
+echo $?
+## slosh-fails: Phase 1: $?
+## stdout: 127
+
+#### status of an external command
+sh -c 'exit 42'
+echo $?
+## slosh-fails: Phase 1: $?
+## stdout: 42
+
+#### killed by a signal is 128 plus the signal
+sh -c 'kill -9 $$'
+echo $?
+## slosh-fails: Phase 1: $?
+## stdout: 137
+
+#### status is from the last command of the script
+false
+true
+## status: 0
+
+#### exit in a subshell does not exit the shell
+(exit 5)
+echo $?
+## slosh-fails: by design: (exit 5) is valid Lisp, so slosh runs it as Lisp (see doc/src/shell-vs-lisp.md)
+## stdout: 5
+
+#### status of a background command is 0
+false &
+echo $?
+## slosh-fails: Phase 1: $?
+## stdout: 0
+
+#### status of a pipe with a missing command
+nosuchcommand_xyz 2>/dev/null | cat
+echo $?
+## slosh-fails: Phase 1: $?
+## stdout: 0
+
+#### a syntax error in eval exits the shell
+eval 'echo )' 2>/dev/null
+echo not reached
+## slosh-fails: Phase 4: eval
+## status: 2
+
+#### not found then the rest of the line still runs
+nosuchcommand_xyz; echo after
+## stdout: after
+## stderr: nonempty
+
+#### not found in an or list
+nosuchcommand_xyz 2>/dev/null || echo or-ran
+## stdout: or-ran
+
+#### not found in an and list
+nosuchcommand_xyz 2>/dev/null && echo and-ran
+## status: 127
+
+#### a missing file path is 127
+./nosuchfile_xyz
+## status: 127
+## stderr: nonempty
+
+#### a command killed by TERM
+sh -c 'kill -TERM $$'
+## status: 143
+
+#### SIGPIPE ends the writer quietly
+yes | head -1
+## stdout: y
+## stderr: empty
+
+#### many commands are quick
+true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; true; echo done
+## stdout: done
+
+#### a redirect failure and the next command
+cat < /nonexistent_xyz; echo after-redirect
+## stdout: after-redirect
+## stderr: nonempty

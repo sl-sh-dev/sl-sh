@@ -1,0 +1,71 @@
+#### background command runs
+echo bg > out &
+wait
+cat out
+## stdout: bg
+
+#### wait for a pid
+sleep 0.1 &
+pid=$!
+wait $pid
+echo $?
+## slosh-fails: Phase 1: $!
+## stdout: 0
+
+#### wait returns the job status
+sh -c 'exit 3' &
+wait $!
+echo $?
+## slosh-fails: Phase 1: $!
+## stdout: 3
+
+#### background then foreground output order
+sleep 0.2 && echo second &
+echo first
+wait
+## slosh-fails: Phase 1: & applies to the whole and-or list (F4)
+## stdout:
+first
+second
+
+#### kill a background job
+sleep 10 &
+kill $!
+wait $!
+echo $?
+## slosh-fails: Phase 1: $!
+## stdout: 143
+
+#### background pipeline
+echo piped | tr a-z A-Z > out &
+wait
+cat out
+## stdout: PIPED
+
+#### background subshell
+(echo sub > out) &
+wait
+cat out
+## stdout: sub
+
+#### and list in the background
+true && echo yes > out &
+wait
+cat out
+## stdout: yes
+
+#### several background jobs
+echo a > a &
+echo b > b &
+wait
+cat a b
+## stdout:
+a
+b
+
+#### no job notices in a script
+sleep 0 &
+sleep 0.2
+echo done
+## stdout: done
+## stderr: empty

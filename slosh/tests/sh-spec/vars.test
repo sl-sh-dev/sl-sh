@@ -1,0 +1,101 @@
+#### assignment
+x=1
+echo $x
+## stdout: 1
+
+#### several assignments on a line
+a=1 b=2
+echo $a$b
+## slosh-fails: Phase 1: several assignments on a line
+## stdout: 12
+
+#### assignment with no value
+x=
+echo "[$x]"
+## slosh-fails: Phase 1: name termination (F8)
+## stdout: []
+
+#### assignment value is not split
+x=$(echo a   b)
+y="$x"
+echo "$y"
+## stdout: a b
+
+#### assignment with a quoted value
+x='a  b'
+echo "$x"
+## stdout: a  b
+
+#### an equals sign in the value
+x=a=b
+echo $x
+## stdout: a=b
+
+#### prefix assignment is only for the command
+X=temp sh -c 'echo $X'
+echo "[$X]"
+## slosh-fails: Phase 1: prefix assignments
+## stdout:
+temp
+[]
+
+#### several prefix assignments
+A=1 B=2 sh -c 'echo $A$B'
+## slosh-fails: Phase 1: prefix assignments
+## stdout: 12
+
+#### an equals sign after the command is an argument
+echo x=1
+## stdout: x=1
+
+#### an invalid name is a command
+1x=2
+## status: 127
+## stderr: nonempty
+
+#### assignment then a word is a prefix assignment
+x= echo word
+echo "[$x]"
+## slosh-fails: Phase 1: prefix assignments
+## stdout:
+word
+[]
+
+#### PWD is set
+case $PWD in /*) echo absolute;; esac
+## slosh-fails: Phase 2: case
+## stdout: absolute
+
+#### HOME is set
+test -d "$HOME" && echo set
+## stdout: set
+
+#### dollar zero is set
+test -n "$0" && echo set
+## slosh-fails: Phase 1: $0
+## stdout: set
+
+#### dollar bang after a background command
+sleep 0 &
+test -n "$!" && echo set
+wait
+## slosh-fails: Phase 1: $!
+## stdout: set
+
+#### dollar hash with no arguments
+echo $#
+## slosh-fails: Phase 1: $#
+## stdout: 0
+
+#### variables with underscores and digits
+_a1=x
+echo $_a1
+## stdout: x
+
+#### a readonly variable cannot change
+readonly r=1
+r=2
+echo not reached
+## slosh-fails: Phase 4: readonly
+## status: nonzero
+## stderr: nonempty

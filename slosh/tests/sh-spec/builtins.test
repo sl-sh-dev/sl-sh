@@ -1,0 +1,303 @@
+#### cd and pwd
+mkdir -p a/b
+cd a/b
+pwd | sed 's|.*/||'
+## stdout: b
+
+#### cd with no argument goes home
+mkdir sub
+cd sub
+cd
+test "$PWD" = "$HOME" && echo home
+## stdout: home
+
+#### cd dash goes back and prints
+mkdir x
+cd x
+cd - > /dev/null
+cd - | sed 's|.*/||'
+## slosh-fails: Phase 1: built-ins in pipes (F6)
+## stdout: x
+
+#### cd sets PWD and OLDPWD
+mkdir x
+cd x
+echo ${PWD##*/}
+cd ..
+echo ${OLDPWD##*/}
+## slosh-fails: Phase 3: ${x##pattern}
+## stdout:
+x
+x
+
+#### cd to a missing directory fails
+cd /nonexistent_xyz
+## status: 1
+## skip: dash
+## stderr: nonempty
+
+#### cd with OLDPWD unset
+unset OLDPWD
+cd -
+## status: 1
+## stderr: nonempty
+## skip: dash
+
+#### cd keeps a logical path through a symlink
+mkdir real
+ln -s real link
+cd link
+echo ${PWD##*/}
+cd ..
+case $PWD in */link) echo still link;; *) echo parent;; esac
+## slosh-fails: Phase 2: case
+## stdout:
+link
+parent
+
+#### cd -P resolves symlinks
+mkdir real
+ln -s real link
+cd -P link
+echo ${PWD##*/}
+## slosh-fails: Phase 3: ${x##pattern}
+## stdout: real
+
+#### export to a child
+export X=exported
+sh -c 'echo $X'
+## stdout: exported
+
+#### export an existing variable
+Y=later
+export Y
+sh -c 'echo $Y'
+## stdout: later
+
+#### unexported variable is not seen by a child
+Z=local
+sh -c 'echo "[$Z]"'
+## stdout: []
+
+#### export -p lists variables
+export MYVAR=1
+export -p | grep -c MYVAR
+## slosh-fails: Phase 1: built-ins in pipes (F6)
+## stdout: 1
+
+#### export an invalid name
+export 1abc=2
+## status: nonzero
+## stderr: nonempty
+
+#### unset a variable
+x=1
+unset x
+echo "[$x]"
+## slosh-fails: Phase 1: name termination (F8)
+## stdout: []
+
+#### unset several variables
+a=1 b=2
+unset a b
+echo "[$a$b]"
+## slosh-fails: Phase 1: several assignments on a line
+## stdout: []
+
+#### alias
+alias hi='echo hello'
+alias hi
+## stdout: hi='echo hello'
+
+#### unalias a missing alias
+unalias nosuch_alias_xyz
+## status: 1
+## stderr: nonempty
+
+#### umask
+umask 027
+umask
+## stdout: 0027
+
+#### umask applies to new files
+umask 077
+touch f
+ls -l f | cut -c1-10
+## stdout: -rw-------
+
+#### read a line
+echo 'a b c' | { read x y; echo "$x|$y"; }
+## slosh-fails: Phase 2: { } group; Phase 4: read
+## stdout: a|b c
+
+#### read from a file
+printf 'first\nsecond\n' > f
+read line < f
+echo $line
+## slosh-fails: Phase 4: read
+## stdout: first
+
+#### read at end of input fails
+read x < /dev/null
+## status: 1
+
+#### set positional parameters
+set -- a b c
+echo $# $2
+## slosh-fails: Phase 4: set --
+## stdout: 3 b
+
+#### shift
+set -- a b c
+shift
+echo $@
+shift 2
+echo $#
+## slosh-fails: Phase 4: set -- and shift
+## stdout:
+b c
+0
+
+#### eval
+cmd='echo evaluated'
+eval $cmd
+## slosh-fails: Phase 4: eval
+## stdout: evaluated
+
+#### eval with variables
+x=y
+eval "$x=value"
+echo $y
+## slosh-fails: Phase 4: eval
+## stdout: value
+
+#### dot runs a file in this shell
+echo 'sourced=yes' > f.sh
+. ./f.sh
+echo $sourced
+## slosh-fails: Phase 4: . (source)
+## stdout: yes
+
+#### colon does nothing and succeeds
+: ignored arguments
+## slosh-fails: Phase 1: : built-in
+## status: 0
+
+#### true and false
+true; echo $?; false; echo $?
+## slosh-fails: Phase 1: $?
+## stdout:
+0
+1
+
+#### test and brackets
+[ a = a ] && echo eq
+test 1 -lt 2 && echo lt
+[ -z "" ] && echo empty
+[ ! -e /nonexistent_xyz ] && echo missing
+## stdout:
+eq
+lt
+empty
+missing
+
+#### exit with a status
+exit 7
+echo not reached
+## slosh-fails: Phase 1: exit built-in
+## status: 7
+
+#### exit with no argument uses the last status
+false
+exit
+## slosh-fails: Phase 1: exit built-in
+## status: 1
+
+#### command runs a command
+command echo via command
+## stdout: via command
+
+#### type of a builtin
+type cd > /dev/null && echo found
+## stdout: found
+
+#### return outside a function is an error
+return 1
+echo not reached
+## slosh-fails: Phase 4: return
+## status: nonzero
+
+#### wait with no jobs
+wait
+## status: 0
+
+#### jobs with no jobs
+jobs
+## status: 0
+
+#### kill -l lists signals
+kill -l | grep -c HUP
+## stdout: 1
+
+#### ulimit -n is a number
+case $(ulimit -n) in unlimited|[0-9]*) echo ok;; *) echo bad;; esac
+## slosh-fails: Phase 2: case
+## stdout: ok
+
+#### export several variables
+export A=1 B=2
+sh -c 'echo $A$B'
+## stdout: 12
+
+#### export a quoted value with a space
+export A="x y"
+sh -c 'echo "$A"'
+## stdout: x y
+
+#### unset exported variables
+export A=1 B=2
+unset A B
+sh -c 'echo "[$A$B]"'
+## stdout: []
+
+#### a failed cd keeps OLDPWD
+mkdir a
+cd a
+cd /nonexistent_xyz 2>/dev/null
+test "$OLDPWD" = "$HOME" && echo kept
+## stdout: kept
+
+#### an alias runs its command
+alias e='printf "%s\n" from-alias'
+e
+## stdout: from-alias
+
+#### ulimit with no option is -f
+test "$(ulimit)" = "$(ulimit -f)" && echo same
+## slosh-fails: Phase 1: built-in output in $(...) (F6)
+## stdout: same
+
+#### kill -l with a number names the signal
+kill -l 9
+## stdout: KILL
+
+#### kill a job by job spec
+sleep 5 &
+kill %1
+wait %1
+echo $?
+## slosh-fails: Phase 1: $?
+## stdout: 143
+## skip: dash
+
+#### fg with no jobs is an error
+fg
+## status: nonzero
+## stderr: nonempty
+
+#### wait for a job that was not found
+nosuchcommand_xyz &
+wait $!
+echo $?
+## slosh-fails: Phase 1: $!
+## stdout: 127

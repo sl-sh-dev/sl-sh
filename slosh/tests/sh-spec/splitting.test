@@ -1,0 +1,81 @@
+#### unquoted variable is split
+x='a   b c'
+printf '[%s]\n' $x
+## slosh-fails: Phase 3: field splitting
+## stdout:
+[a]
+[b]
+[c]
+
+#### quoted variable is not split
+x='a   b c'
+printf '[%s]\n' "$x"
+## stdout: [a   b c]
+
+#### command substitution is split
+printf '[%s]\n' $(echo a b)
+## slosh-fails: Phase 3: field splitting
+## stdout:
+[a]
+[b]
+
+#### quoted command substitution is not split
+printf '[%s]\n' "$(echo a b)"
+## stdout: [a b]
+
+#### IFS changes splitting
+x=a:b::c
+IFS=:
+printf '[%s]\n' $x
+## slosh-fails: Phase 3: field splitting with IFS
+## stdout:
+[a]
+[b]
+[]
+[c]
+
+#### leading and trailing blanks are dropped
+x='  a b  '
+printf '[%s]\n' $x
+## slosh-fails: Phase 3: field splitting
+## stdout:
+[a]
+[b]
+
+#### positional parameters
+set -- 'a b' c
+printf '[%s]\n' "$@"
+echo $#
+## slosh-fails: Phase 4: set --
+## stdout:
+[a b]
+[c]
+2
+
+#### $* joins with the first IFS character
+set -- a b c
+IFS=,
+echo "$*"
+## slosh-fails: Phase 4: set --
+## stdout: a,b,c
+
+#### $@ unquoted is split
+set -- 'a b' c
+printf '[%s]\n' $@
+## slosh-fails: Phase 4: set --
+## stdout:
+[a]
+[b]
+[c]
+
+#### empty $@ is no arguments
+set --
+printf '[%s]\n' "$@" end
+## slosh-fails: Phase 4: set --
+## stdout: [end]
+
+#### split words are not split again by globbing
+touch 'a b'
+x='a*'
+printf '[%s]\n' $x
+## stdout: [a b]
