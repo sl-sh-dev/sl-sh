@@ -28,8 +28,6 @@ pub trait Platform {
     fn anon_pipe() -> Result<(FileDesc, FileDesc), io::Error>;
     /// Close a raw file descriptor.
     fn close_fd(fd: FileDesc) -> Result<(), io::Error>;
-    /// Set or clear fd's close-on-exec flag (a cleared fd is inherited by commands).
-    fn set_cloexec(fd: FileDesc, cloexec: bool) -> Result<(), io::Error>;
 
     /// Fork a process for job.  The child sets its signals back to the defaults, joins the job's
     /// process group (taking the terminal for a foreground job with job control), closes the

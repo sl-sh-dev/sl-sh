@@ -354,8 +354,7 @@ impl<'a> Parser<'a> {
             // A tilde after = is expanded in an assignment, and in the arguments of the
             // declaration built-ins (export NAME=~/x).
             let assignment_place = words.is_empty()
-                || words.len() == 1
-                    && matches!(words[0].as_literal(), Some("export" | "readonly" | "local"));
+                || matches!(words[0].as_literal(), Some("export" | "readonly" | "local"));
             let word = self.word(assignment_place)?;
             let after_alias = alias_after.is_some_and(|end| word_start >= end);
             if (words.is_empty() || after_alias)

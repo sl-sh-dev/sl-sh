@@ -1,0 +1,37 @@
+(load "test.slosh")
+
+;; Lisp pipes to a shell command (doc/src/shell-redirects.md).
+(defn read-all (file)
+  (let (text "")
+    (iter::for l in (iter::iter file) (set! text (str text l)))
+    text))
+
+;; Output, and stderr to the same pipe with a shell redirect after it.
+(let ([pid, out] (sh "(echo out; echo err >&2)" :> "2>&1"))
+  (test::assert-true (int? pid))
+  (test::assert-equal "out\nerr\n" (read-all out)))
+
+;; Input and output, through a pipeline: the command runs while Lisp feeds it.
+(let ([pid, in, out] (sh :< "grep XX | cat -" :>))
+  (fprn in "XXa") (fprn in "b") (fprn in "cXX") (fclose in)
+  (test::assert-equal "XXa\ncXX\n" (read-all out)))
+
+;; Lists, subshells, newlines and comments: the pipes apply to the whole command.
+(let ([pid, in, out] (sh :< "cat; echo done" :>))
+  (fprn in "x") (fclose in)
+  (test::assert-equal "x\ndone\n" (read-all out)))
+(let ([pid, out] (sh "(echo a; echo b) # comment\n" :>))
+  (test::assert-equal "a\nb\n" (read-all out)))
+
+;; The command's own redirections can't take over the pipe's fd.
+(let ([pid, out] (sh "echo hi 5>/dev/null 6>/dev/null 7>/dev/null" :>))
+  (test::assert-equal "hi\n" (read-all out)))
+
+;; stdin is /dev/null without :<, so nothing waits for the terminal.
+(let ([pid, out] (sh "cat" :>))
+  (test::assert-equal "" (read-all out)))
+
+;; Separate stdout and stderr pipes.
+(let ([pid, out, err] (sh "echo o; echo e >&2" :> :2>))
+  (test::assert-equal "o\n" (read-all out))
+  (test::assert-equal "e\n" (read-all err)))

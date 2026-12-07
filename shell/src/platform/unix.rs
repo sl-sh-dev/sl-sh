@@ -114,12 +114,6 @@ impl Platform for Sys {
         }
     }
 
-    fn set_cloexec(fd: UnixFileDesc, cloexec: bool) -> Result<(), io::Error> {
-        let flags = if cloexec { libc::FD_CLOEXEC } else { 0 };
-        cvt(unsafe { libc::fcntl(fd.0, libc::F_SETFD, flags) })?;
-        Ok(())
-    }
-
     /// Close a raw Unix file descriptor.
     fn close_fd(fd: UnixFileDesc) -> Result<(), io::Error> {
         unsafe {

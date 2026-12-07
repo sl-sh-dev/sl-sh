@@ -27,10 +27,10 @@ fn sh(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     }
 }
 
-/// Build the command for sh and run it.  A keyword :< :> or :N> becomes a pipe: Lisp gets one
-/// end (pushed on result) and the command the other, as a redirection that moves it into place
-/// (`<&fd-`).  With pipes the command runs in the background (Lisp has to be free to feed and
-/// read it) and the status is its pid.
+/// Build the command for sh and run it.  A keyword :< :> :N< or :N> is a pipe to fd N (0 for
+/// :<, 1 for :>): Lisp gets one end (pushed on result) and the command the other.  With pipes the
+/// whole command runs in the background with the pipes in place before it starts (so its own
+/// redirections, such as 2>&1, apply after them), and the status is its pid.
 fn sh_run(
     vm: &mut SloshVm,
     registers: &[Value],
@@ -38,72 +38,55 @@ fn sh_run(
     fds_close: &mut Vec<FileDesc>,
 ) -> VMResult<i32> {
     let mut command = String::new();
+    let mut pipes = Vec::new();
     for reg in registers {
-        let key = match reg {
-            Value::Keyword(i) => vm.get_interned(*i).to_string(),
-            Value::String(h) => {
-                command.push_str(vm.get_string(*h));
-                command.push(' ');
-                continue;
+        let text = match reg {
+            Value::Keyword(i) => {
+                let key = vm.get_interned(*i).to_string();
+                match pipe_fd(&key) {
+                    Some((fd, input)) => {
+                        let (read, write) = Sys::anon_pipe()
+                            .map_err(|e| VMError::new_compile(format!("sh: pipe failed {e}")))?;
+                        let (theirs, ours) = if input { (read, write) } else { (write, read) };
+                        fds_close.push(theirs);
+                        pipes.push((fd, theirs.into()));
+                        // Ours stays close-on-exec, so no command keeps it open: the command
+                        // sees EOF when Lisp closes it.
+                        let file = HeapIo::from_file(unsafe { File::from_file_desc(ours) });
+                        if !input {
+                            file.to_buf_reader().map_err(|e| {
+                                VMError::new_compile(format!("sh: to buf reader failed {e:?}"))
+                            })?;
+                        }
+                        result.push(vm.alloc_io(file));
+                        continue;
+                    }
+                    None => format!(":{key}"),
+                }
             }
-            Value::StringConst(i) => {
-                command.push_str(vm.get_interned(*i));
-                command.push(' ');
-                continue;
-            }
-            _ => {
-                command.push_str(&reg.display_value(vm));
-                command.push(' ');
-                continue;
-            }
+            Value::String(h) => vm.get_string(*h).to_string(),
+            Value::StringConst(i) => vm.get_interned(*i).to_string(),
+            _ => reg.display_value(vm),
         };
-        let input = key.ends_with('<');
-        if !input && !key.ends_with('>') {
-            command.push_str(&format!(":{key} "));
-            continue;
-        }
-        let (read, write) =
-            Sys::anon_pipe().map_err(|e| VMError::new_compile(format!("sh: pipe failed {e}")))?;
-        let (theirs, ours) = if input { (read, write) } else { (write, read) };
-        fds_close.push(theirs);
-        // Ours stays close-on-exec (no command keeps it, so they see EOF when Lisp closes it);
-        // theirs must survive into the command.
-        Sys::set_cloexec(theirs, false)
-            .map_err(|e| VMError::new_compile(format!("sh: pipe failed {e}")))?;
-        let file = HeapIo::from_file(unsafe { File::from_file_desc(ours) });
-        if !input {
-            file.to_buf_reader()
-                .map_err(|e| VMError::new_compile(format!("sh: to buf reader failed {e:?}")))?;
-        }
-        result.push(vm.alloc_io(file));
-        // A redirection after a trailing & still belongs to the command before it.
-        let redirect = format!("{key}&{theirs}- ");
-        let trimmed = command.trim_end();
-        match trimmed.strip_suffix('&') {
-            Some(before) if !before.ends_with('&') => {
-                command = format!("{before} {redirect}& ");
-            }
-            _ => command.push_str(&redirect),
-        }
+        command.push_str(&text);
+        command.push(' ');
     }
     if command.trim().is_empty() {
         return Err(VMError::new_compile("sh: empty command"));
     }
     SHELL_ENV.with(|jobs_ref| {
         let jobs = &mut jobs_ref.borrow_mut();
-        let mut program = {
+        let program = {
             let jobs = &*jobs;
             shell::posix::parse(&command, &|name| jobs.get_alias(name))
         }
         .map_err(|e| VMError::new_compile(format!("sh: {e}")))?;
-        let piped = !result.is_empty();
-        if piped && let Some(last) = program.0.last_mut() {
-            last.background = true;
+        if !pipes.is_empty() {
+            return shell::posix::exec::run_piped(&program, &pipes, jobs)
+                .map_err(|e| VMError::new_compile(format!("sh: {e}")));
         }
         let before = jobs.last_background_pid();
-        jobs.set_stealth_jobs(piped);
         let mut status = shell::posix::exec::run_program(&program, jobs);
-        jobs.set_stealth_jobs(false);
         // The shell gives a background job status 0 (as sh does), but this function is
         // documented to return the job's PID (if one started: not for `false && x &`).
         if program.0.last().is_some_and(|item| item.background)
@@ -114,6 +97,20 @@ fn sh_run(
         }
         Ok(status)
     })
+}
+
+/// The fd of a pipe keyword (< > N< N>) and whether it is the command's input.
+fn pipe_fd(key: &str) -> Option<(i32, bool)> {
+    let (number, input) = match key.strip_suffix('<') {
+        Some(number) => (number, true),
+        None => (key.strip_suffix('>')?, false),
+    };
+    let fd = if number.is_empty() {
+        i32::from(!input)
+    } else {
+        number.parse().ok()?
+    };
+    Some((fd, input))
 }
 
 /// Usage: (exit int)

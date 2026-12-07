@@ -66,6 +66,54 @@ fn run_and_or(and_or: &AndOr, jobs: &mut Jobs) -> i32 {
     status
 }
 
+/// Start program in the background for Lisp, connected to pipes: each (fd, pipe) puts the pipe
+/// end on fd in the child (it is closed in the shell afterwards by the caller).  stdin is
+/// /dev/null unless a pipe goes to fd 0.  The job has no job control (it stays in the shell's
+/// process group, so Ctrl-C reaches it and it can't be stopped for reading the terminal) and
+/// is a stealth job (not listed or reported).  Returns the pid of the process running program.
+pub fn run_piped(program: &Program, pipes: &[(RawFd, RawFd)], jobs: &mut Jobs) -> io::Result<i32> {
+    if !jobs.interactive() {
+        // Collect the earlier ones (an interactive shell does at each prompt).
+        jobs.reap_procs();
+    }
+    let mut job = jobs.new_job();
+    job.set_background(true);
+    job.set_no_job_control();
+    job.set_stealth(true);
+    let keep: Vec<RawFd> = pipes.iter().map(|(_, pipe)| *pipe).collect();
+    let text = program.to_string();
+    fork(&mut job, jobs, &text, &keep, |jobs| {
+        if !pipes.iter().any(|(fd, _)| *fd == 0)
+            && let Ok(null) = File::open("/dev/null")
+        {
+            unsafe { libc::dup2(null.as_raw_fd(), 0) };
+        }
+        for &(fd, pipe) in pipes {
+            if fd != pipe {
+                unsafe {
+                    libc::dup2(pipe, fd);
+                    libc::close(pipe);
+                }
+            }
+        }
+        // One command (the usual case) runs in this process, so the pid is the command's.
+        match &program.0[..] {
+            [item]
+                if !item.background
+                    && item.and_or.rest.is_empty()
+                    && !item.and_or.first.bang
+                    && item.and_or.first.commands.len() == 1 =>
+            {
+                run_in_child(&item.and_or.first.commands[0], jobs)
+            }
+            _ => run_program(program, jobs),
+        }
+    })?;
+    let pid = job.pids().last().map(|pid| pid.pid().into()).unwrap_or(0);
+    finish_run(true, job, jobs);
+    Ok(pid)
+}
+
 /// Start an and-or list in the background (`&` applies to the whole list).
 fn run_background(and_or: &AndOr, jobs: &mut Jobs) -> i32 {
     // Collect the background jobs that have finished, so a script that starts many does not
@@ -165,7 +213,9 @@ fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> io::R
                 background_child_setup(i == 0 && stdin.is_none());
             }
             for (fd, target) in [(stdin, 0), (stdout, 1)] {
-                if let Some(fd) = fd {
+                if let Some(fd) = fd
+                    && fd != target
+                {
                     unsafe {
                         libc::dup2(fd, target);
                         libc::close(fd);
@@ -266,10 +316,13 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
             Ok(_) => run_program(program, jobs),
             Err(err) => report(err),
         },
-        CommandKind::Simple { assigns, words } => match expand_words(words, jobs) {
-            Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs),
-            Err(err) => report(err),
-        },
+        CommandKind::Simple { assigns, words } => {
+            jobs.take_subst_status();
+            match expand_words(words, jobs) {
+                Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs),
+                Err(err) => report(err),
+            }
+        }
     }
 }
 
@@ -291,7 +344,7 @@ fn exec_simple(
         return report(err);
     }
     if argv.is_empty() {
-        return 0;
+        return jobs.take_subst_status().unwrap_or(0);
     }
     if let Some(status) = run_builtin(argv, jobs) {
         return status;
@@ -368,9 +421,11 @@ pub fn capture(program: &Program, jobs: &mut Jobs) -> String {
     let started = Sys::anon_pipe().and_then(|(read, write)| {
         let (read, write): (RawFd, RawFd) = (read.into(), write.into());
         let result = fork(&mut job, jobs, "$(...)", &[write], |jobs| {
-            unsafe {
-                libc::dup2(write, 1);
-                libc::close(write);
+            if write != 1 {
+                unsafe {
+                    libc::dup2(write, 1);
+                    libc::close(write);
+                }
             }
             run_program(program, jobs)
         });
@@ -521,6 +576,10 @@ fn apply_redirects(
                 };
                 match number.parse::<RawFd>() {
                     Ok(source) => {
+                        // n>&m- closes m: put it back afterwards too.
+                        if close && source != fd {
+                            save_fd(source, &mut saved)?;
+                        }
                         dup_to(source, fd, close, &mut saved)?;
                         continue;
                     }

@@ -290,8 +290,6 @@ pub struct Jobs {
     positional: Vec<String>,
     /// The status of the last command substitution (the status of a command with no name).
     subst_status: Option<i32>,
-    /// New jobs are stealth jobs (see Job::set_stealth): for jobs Lisp starts and manages.
-    stealth: bool,
 }
 
 impl Jobs {
@@ -318,13 +316,7 @@ impl Jobs {
             arg0: crate::shell_name(),
             positional: Vec::new(),
             subst_status: None,
-            stealth: false,
         }
-    }
-
-    /// Make the jobs started from now on stealth jobs (not reported or listed), or not.
-    pub fn set_stealth_jobs(&mut self, stealth: bool) {
-        self.stealth = stealth;
     }
 
     /// The shell's pid (`$$`, the same in a subshell).
@@ -382,9 +374,7 @@ impl Jobs {
 
     /// Create a new job.  It has no job number until it goes on the jobs list (push_job).
     pub fn new_job(&mut self) -> Job {
-        let mut job = Job::new(self.shell_pid, self.interactive);
-        job.set_stealth(self.stealth);
-        job
+        Job::new(self.shell_pid, self.interactive)
     }
 
     /// Put a job on the jobs list (a background or stopped job) and return its job number.  A
