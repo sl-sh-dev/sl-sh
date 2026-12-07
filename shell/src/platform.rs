@@ -101,6 +101,7 @@ pub struct RLimitVals {
 }
 
 /// Abstraction over the various rlimits.
+#[derive(Copy, Clone, Debug)]
 pub enum RLimit {
     ///-b: The maximum socket buffer size. RLIMIT_SBSIZE (freebsd, dragonfly)
     SocketBufferSize,

@@ -59,7 +59,8 @@ pub fn start_interactive() -> i32 {
     unsafe {
         env::set_var("HOST", host);
     }
-    if let Ok(dir) = env::current_dir() {
+    // Keep an inherited PWD that names the current directory (it keeps symbolic links), as sh does.
+    if let Some(dir) = shell::builtins::logical_pwd() {
         unsafe {
             env::set_var("PWD", dir);
         }

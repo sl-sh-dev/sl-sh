@@ -3,10 +3,19 @@ use crate::platform::{FileDesc, FromFileDesc, Platform, STDIN_FILENO, STDOUT_FIL
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt::{Display, Formatter};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::io::{BufRead, Write};
 use std::str::FromStr;
+
+/// Open the file for a redirect.  On failure the error names the file, as sh does
+/// ("missing.txt: No such file or directory").
+fn open_redirect(path: OsString, options: &OpenOptions) -> io::Result<File> {
+    options.open(&path).map_err(|err| {
+        let reason = crate::error_reason(&err);
+        io::Error::new(err.kind(), format!("{}: {reason}", path.to_string_lossy()))
+    })
+}
 
 /// Arg to a command, either a direct string or a sub command to run to get the arg.
 #[derive(Clone, Debug)]
@@ -179,7 +188,7 @@ impl RedirType {
         match self {
             RedirType::In(fd, RedirArg::Path(arg)) => {
                 let path = arg.resolve_arg(jobs)?;
-                let f = File::open(path)?;
+                let f = open_redirect(path, File::options().read(true))?;
                 // Use as_raw_fd ot nto_raw_fd so f will close when dropped.
                 Sys::dup2_fd(f.into(), *fd)?;
                 Ok(*fd)
@@ -205,7 +214,7 @@ impl RedirType {
             }
             RedirType::Out(fd, RedirArg::Path(arg)) => {
                 let path = arg.resolve_arg(jobs)?;
-                let f = File::options().append(true).create(true).open(path)?;
+                let f = open_redirect(path, File::options().append(true).create(true))?;
                 // Use as_raw_fd ot nto_raw_fd so f will close when dropped.
                 Sys::dup2_fd(f.into(), *fd)?;
                 Ok(*fd)
@@ -216,7 +225,10 @@ impl RedirType {
             }
             RedirType::OutTrunc(fd, RedirArg::Path(arg)) => {
                 let path = arg.resolve_arg(jobs)?;
-                let f = File::create(path)?;
+                let f = open_redirect(
+                    path,
+                    File::options().write(true).create(true).truncate(true),
+                )?;
                 // Use as_raw_fd ot nto_raw_fd so f will close when dropped.
                 Sys::dup2_fd(f.into(), *fd)?;
                 Ok(*fd)
@@ -227,11 +239,9 @@ impl RedirType {
             }
             RedirType::InOut(fd, RedirArg::Path(arg)) => {
                 let path = arg.resolve_arg(jobs)?;
-                let f = File::options()
-                    .append(true)
-                    .create(true)
-                    .read(true)
-                    .open(path)?;
+                // <> opens for reading and writing at the start of the file, without truncating
+                // it (not in append mode).
+                let f = open_redirect(path, File::options().read(true).write(true).create(true))?;
                 // Use as_raw_fd ot nto_raw_fd so f will close when dropped.
                 Sys::dup2_fd(f.into(), *fd)?;
                 Ok(*fd)
@@ -657,6 +667,17 @@ impl Display for Run {
 }
 
 impl Run {
+    /// True if the last command this runs is started in the background (ends with `&`).
+    pub fn ends_in_background(&self) -> bool {
+        match self {
+            Run::BackgroundCommand(_) => true,
+            Run::Pipe(seq) | Run::Sequence(seq) | Run::And(seq) | Run::Or(seq) => {
+                seq.last().is_some_and(Run::ends_in_background)
+            }
+            Run::Command(_) | Run::Subshell(_) | Run::Empty => false,
+        }
+    }
+
     /// Push a new Run onto the Run.  If it is not the first command will add to or create a sequence.
     pub fn push_run(self, new_run: Run) -> Self {
         match self {

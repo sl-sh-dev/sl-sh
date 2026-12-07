@@ -1,10 +1,10 @@
 use crate::builtins::run_builtin;
 use crate::command_data::{CommandWithArgs, Run};
-use crate::jobs::{Job, Jobs};
+use crate::jobs::{Job, JobStatus, Jobs};
 use crate::parse::parse_line;
 use crate::platform::{FileDesc, Platform, Sys};
 use crate::signals::{install_sigint_handler, mask_signals};
-use std::{env, io};
+use std::io;
 
 pub fn setup_shell_tty(shell_terminal: FileDesc) {
     Sys::terminal_foreground(shell_terminal);
@@ -27,40 +27,37 @@ pub fn setup_shell_tty(shell_terminal: FileDesc) {
 
 /// Finish a job run.
 ///
-/// If not a background job will wait for proc to end and return the exit status
-/// or -66 if the wait fails.  If it is a background job then return the pid of
-/// the last proc in the job.
-/// Also sets the LAST_STATUS env var to the exit status (if not background) or
-/// 0 if a background job.
+/// For a foreground job, wait for it and return its exit status (128 plus the signal number if
+/// it was killed by a signal).  If it stops (Ctrl-Z) it goes on the jobs list and the status is
+/// 128 plus the stop signal, as in sh.  A background job goes on the jobs list and the status is
+/// 0, as in sh; its last pid is recorded (see Jobs::last_background_pid).
 fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32 {
     job.mark_running();
-    let status = if !background {
-        if let Some(status) = Sys::wait_job(&mut job) {
-            unsafe {
-                env::set_var("LAST_STATUS", format!("{}", status));
-            }
-            status
-        } else {
-            unsafe {
-                env::set_var("LAST_STATUS", format!("{}", -66));
-            }
-            jobs.push_job(job);
-            -66
+    let status = if background {
+        if let Some(pid) = job.pids().last() {
+            jobs.set_last_background_pid(pid.pid());
         }
-    } else {
-        unsafe {
-            env::set_var("LAST_STATUS", format!("{}", 0));
-        }
-        let pid = if let Some(p) = job.pids().last() {
-            p.pid().into()
-        } else {
-            0
-        };
         jobs.push_job(job);
-        pid
+        0
+    } else {
+        // wait_job only returns None for a job with no processes.
+        let status = Sys::wait_job(&mut job).unwrap_or(0);
+        if job.status() == JobStatus::Stopped {
+            jobs.push_job(job);
+        }
+        status
     };
     jobs.restore_terminal();
     status
+}
+
+/// Run one element of a list (;, && or ||).  As in sh, an error stops only that element: it is
+/// reported and counts as status 1, and the rest of the list still runs.
+fn run_list_element(run: &Run, jobs: &mut Jobs, force_background: bool) -> i32 {
+    run_job(run, jobs, force_background).unwrap_or_else(|err| {
+        eprintln!("{}: {err}", crate::shell_name());
+        1
+    })
 }
 
 fn run_command(
@@ -125,7 +122,7 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
         Run::Sequence(seq) => {
             let mut status = 0;
             for r in seq {
-                status = run_job(r, jobs, force_background)?;
+                status = run_list_element(r, jobs, force_background);
             }
             status
         }
@@ -133,7 +130,7 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
             // XXXX should background == true be an error?
             let mut status = 0;
             for r in seq {
-                status = run_job(r, jobs, force_background)?;
+                status = run_list_element(r, jobs, force_background);
                 if status != 0 {
                     break;
                 }
@@ -144,7 +141,7 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
             // XXXX should background == true be an error?
             let mut status = 0;
             for r in seq {
-                status = run_job(r, jobs, force_background)?;
+                status = run_list_element(r, jobs, force_background);
                 if status == 0 {
                     break;
                 }

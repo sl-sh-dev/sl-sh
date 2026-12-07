@@ -1,3 +1,4 @@
+use crate::builtins::sh_quote;
 use crate::command_data::Run;
 use crate::parse::parse_line;
 use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
@@ -207,6 +208,7 @@ pub struct Jobs {
     term_settings: Option<TermSettings>,
     alias: HashMap<String, Run>,
     local_vars: HashMap<OsString, OsString>,
+    last_background_pid: Option<Pid>,
 }
 
 impl Jobs {
@@ -225,7 +227,18 @@ impl Jobs {
             term_settings,
             alias: HashMap::new(),
             local_vars: HashMap::new(),
+            last_background_pid: None,
         }
+    }
+
+    /// The pid of the last process of the most recent background job (sh's `$!`).
+    pub fn last_background_pid(&self) -> Option<Pid> {
+        self.last_background_pid
+    }
+
+    /// Record the pid of the last process of a job just started in the background.
+    pub fn set_last_background_pid(&mut self, pid: Pid) {
+        self.last_background_pid = Some(pid);
     }
 
     pub fn cap_term(&mut self) {
@@ -356,19 +369,22 @@ impl Jobs {
         self.alias.insert(name, value);
     }
 
-    /// Print a the alias for name if set.
-    pub fn print_alias(&self, name: String) {
-        if let Some(value) = self.alias.get(&name) {
-            println!("alias {name}='{value}'");
+    /// Print the alias for name (as `alias name='value'`) if set, returns false if it is not.
+    pub fn print_alias(&self, name: &str) -> bool {
+        if let Some(value) = self.alias.get(name) {
+            println!("alias {name}={}", sh_quote(&value.to_string()));
+            true
         } else {
-            eprintln!("no alias set for: {name}");
+            false
         }
     }
 
-    /// Print all the defined aliases.
+    /// Print all the defined aliases, sorted by name.
     pub fn print_all_alias(&self) {
-        for (name, value) in &self.alias {
-            println!("alias {name}='{value}'");
+        let mut names: Vec<&String> = self.alias.keys().collect();
+        names.sort();
+        for name in names {
+            self.print_alias(name);
         }
     }
 
