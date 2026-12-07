@@ -5,7 +5,7 @@ use shell::builtins::expand_tilde;
 use sl_compiler::load_eval::apply_callable;
 use slvm::{VMError, VMResult, Value, from_i56};
 use std::path::{Path, PathBuf};
-use std::{env, fs, io, time};
+use std::{fs, io, time};
 
 use glob::glob;
 
@@ -16,30 +16,6 @@ use std::fs::{File, Metadata};
 use std::thread;
 use std::time::SystemTime;
 use walkdir::{DirEntry, WalkDir};
-
-fn cd_expand_all_dots(cd: String) -> String {
-    let mut all_dots = false;
-    if cd.len() > 2 {
-        all_dots = true;
-        for ch in cd.chars() {
-            if ch != '.' {
-                all_dots = false;
-                break;
-            }
-        }
-    }
-    if all_dots {
-        let mut new_cd = String::new();
-        let paths_up = cd.len() - 2;
-        new_cd.push_str("../");
-        for _i in 0..paths_up {
-            new_cd.push_str("../");
-        }
-        new_cd
-    } else {
-        cd
-    }
-}
 
 /// Usage: (sleep milliseconds) -> nil
 ///
@@ -63,7 +39,10 @@ fn sleep(millis: i64) -> VMResult<()> {
 
 /// Usage: (cd dir-to-change-to)
 ///
-/// Change directory.
+/// Change directory.  This is the shell's cd: with no directory go to $HOME, "-" goes back to
+/// the previous directory ($OLDPWD), "..." is "../.." (each extra dot goes up one more), and
+/// $PWD keeps symbolic links (the logical path).  Returns true on success; on failure it prints
+/// the error and returns nil.
 ///
 /// Section: file
 ///
@@ -76,35 +55,14 @@ fn sleep(millis: i64) -> VMResult<()> {
 ///     (cd)))
 #[sl_sh_fn(fn_name = "cd")]
 fn cd(arg: Option<String>) -> VMResult<Value> {
-    let fn_name = "cd";
-    let home = match env::var("HOME") {
-        Ok(val) => val,
-        Err(_) => "/".to_string(),
+    let args = match arg {
+        Some(arg) => vec![expand_tilde(arg.into()).into_os_string()],
+        None => vec![],
     };
-    let old_dir = match env::var("OLDPWD") {
-        Ok(val) => val,
-        Err(_) => home.to_string(),
-    };
-    let new_dir = match arg {
-        Some(arg) => expand_tilde(arg.into()).to_string_lossy().to_string(),
-        None => home,
-    };
-    let new_dir = if new_dir == "-" { &old_dir } else { &new_dir };
-    let new_dir = cd_expand_all_dots(new_dir.to_string());
-    let root = Path::new(&new_dir);
-    if let Ok(oldpwd) = env::current_dir() {
-        unsafe {
-            env::set_var("OLDPWD", oldpwd);
-        }
-    }
-    if let Err(e) = env::set_current_dir(root) {
-        eprintln!("{} Error changing to {}, {}", fn_name, root.display(), e);
-        Ok(Value::Nil)
-    } else {
-        unsafe {
-            env::set_var("PWD", env::current_dir()?);
-        }
+    if shell::builtins::cd(args) == 0 {
         Ok(Value::True)
+    } else {
+        Ok(Value::Nil)
     }
 }
 
