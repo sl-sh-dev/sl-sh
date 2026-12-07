@@ -1,5 +1,5 @@
-use rand::distributions::{Alphanumeric, Distribution};
-use rand::{Rng, SeedableRng};
+use rand::distr::{Alphanumeric, Distribution};
+use rand::{Rng, RngExt, SeedableRng};
 use std::iter;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -12,21 +12,21 @@ use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hasher};
 
 fn builtin_random(_vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut args = registers.iter();
     if let (Some(next_arg), None) = (args.next(), args.next()) {
         match next_arg {
             Value::Int(i) => {
                 let i: i64 = from_i56(i);
                 match i {
-                    positive if positive > 0 => Ok(rng.gen_range(0..i).into()),
+                    positive if positive > 0 => Ok(rng.random_range(0..i).into()),
                     _ => Err(VMError::new("rand", "Expected positive number")),
                 }
             }
             Value::Float(f) => {
                 let f: f64 = (*f).into();
                 match f {
-                    positive if positive > 0.0 => Ok(rng.gen_range(0.0..f).into()),
+                    positive if positive > 0.0 => Ok(rng.random_range(0.0..f).into()),
                     _ => Err(VMError::new("rand", "Expected positive number")),
                 }
             }
@@ -68,7 +68,7 @@ pub fn rand_alphanumeric_str(len: u64, rng: &mut ThreadRng) -> Cow<'static, str>
 }
 
 fn get_random_str(vm: &mut SloshVm, arg: Value, len: u64) -> VMResult<Value> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     match arg {
         Value::Keyword(i) => {
             let sym = vm.get_interned(i);
@@ -181,7 +181,7 @@ impl UserProvidedGraphemes {
 impl Distribution<String> for UserProvidedGraphemes {
     fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> String {
         self.sample_space
-            .get(rng.gen_range(0..self.len))
+            .get(rng.random_range(0..self.len))
             .unwrap()
             .to_owned()
     }
@@ -206,7 +206,7 @@ fn builtin_probool(_vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         Some((_, 0)) => Err(VMError::new("rand", "Denominator can not be zero")),
         Some((i, j)) => match i / j {
             improper if improper > 1 => Ok(Value::True),
-            _ => match rand::thread_rng().gen_ratio(i, j) {
+            _ => match rand::rng().random_ratio(i, j) {
                 true => Ok(Value::True),
                 false => Ok(Value::False),
             },
@@ -241,7 +241,7 @@ fn string_to_seed(str_seed: &str) -> [u8; 32] {
 /// Section: random
 ///
 /// Example:
-/// (test::assert-equal (vec 0 4) (random-seq 4 2 "42"))
+/// (test::assert-equal (vec 1 9 91) (random-seq 100 3 "42"))
 #[sl_sh_fn(fn_name = "random-seq")]
 fn generate_random_sequence(
     limit: usize,
@@ -251,10 +251,10 @@ fn generate_random_sequence(
     if let Some(seed_string) = seed_string {
         let seed = string_to_seed(&seed_string);
         let mut rng = StdRng::from_seed(seed);
-        Ok((0..count).map(|_| rng.gen_range(0..=limit)).collect())
+        Ok((0..count).map(|_| rng.random_range(0..=limit)).collect())
     } else {
-        let mut rng = rand::thread_rng();
-        Ok((0..count).map(|_| rng.gen_range(0..=limit)).collect())
+        let mut rng = rand::rng();
+        Ok((0..count).map(|_| rng.random_range(0..=limit)).collect())
     }
 }
 

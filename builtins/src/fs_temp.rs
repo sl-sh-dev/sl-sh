@@ -140,7 +140,7 @@ fn create_temp_dir(
 
 fn random_name(prefix: &str, suffix: &str, len: i64) -> String {
     let prefix = if prefix.is_empty() { ".tmp" } else { prefix };
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let name = rand_alphanumeric_str(len.unsigned_abs(), &mut rng);
     format!("{}{}{}", prefix, name, suffix)
 }

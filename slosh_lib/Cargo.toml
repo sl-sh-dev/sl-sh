@@ -22,9 +22,4 @@ static_assertions = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 temp-env = { workspace = true }
-criterion = { workspace = true }
-iai-callgrind = { workspace = true }
 compiler_test_utils = { workspace = true }
-
-[build-dependencies]
-chrono = { workspace = true }

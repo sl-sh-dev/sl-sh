@@ -10,6 +10,7 @@ proc-macro = true
 [dependencies]
 syn = { workspace = true, features = ["full"] }
 quote = { workspace = true }
+proc-macro2 = { workspace = true }
 static_assertions = { workspace = true }
 bridge_types = { workspace = true }
 slvm = { workspace = true }

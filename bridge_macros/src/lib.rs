@@ -26,17 +26,20 @@
 use bridge_types::Param;
 use bridge_types::PassingStyle;
 use bridge_types::TypeHandle;
-use quote::__private::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::ToTokens;
 use quote::quote;
 use std::fmt::{Display, Formatter};
-use syn::__private::{Span, TokenStream2};
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    AttributeArgs, Error, FnArg, GenericArgument, Generics, Ident, Item, ItemFn, Lit, Meta,
-    NestedMeta, PathArguments, ReturnType, Type, TypeBareFn, TypePath, TypeReference, TypeTuple,
+    Error, Expr, ExprLit, FnArg, GenericArgument, Generics, Ident, Item, ItemFn, Lit, Meta,
+    PathArguments, ReturnType, Token, Type, TypeFnPtr, TypePath, TypeReference, TypeTuple,
     parse_macro_input,
 };
+
+/// The comma separated `name = value` arguments of the `sl_sh_fn` attribute.
+type AttributeArgs = Punctuated<Meta, Token![,]>;
 extern crate static_assertions;
 
 type MacroResult<T> = Result<T, Error>;
@@ -52,9 +55,9 @@ enum SupportedGenericReturnTypes {
 }
 
 enum RustType {
-    // TypeBareFn is a syn type that is useful to leave attached for debugging purposes.
+    // TypeFnPtr is a syn type that is useful to leave attached for debugging purposes.
     #[allow(dead_code)]
-    BareFn(TypeBareFn, Span),
+    FnPtr(TypeFnPtr, Span),
     Path(TypePath, Span),
     Tuple(TypeTuple, Span),
     Reference(TypeReference, Span),
@@ -64,7 +67,7 @@ enum RustType {
 impl RustType {
     pub fn span(&self) -> Span {
         match self {
-            RustType::BareFn(_, x) => *x,
+            RustType::FnPtr(_, x) => *x,
             RustType::Path(_, x) => *x,
             RustType::Tuple(_, x) => *x,
             RustType::Reference(_, x) => *x,
@@ -76,9 +79,9 @@ impl RustType {
 impl From<Type> for RustType {
     fn from(ty: Type) -> Self {
         match ty {
-            Type::BareFn(x) => {
+            Type::FnPtr(x) => {
                 let span = x.span();
-                RustType::BareFn(x, span)
+                RustType::FnPtr(x, span)
             }
             Type::Path(x) => {
                 let span = x.span();
@@ -206,7 +209,7 @@ fn get_generic_argument_from_type(ty: &Type) -> Option<(&GenericArgument, &TypeP
     }
 }
 
-fn generate_assertions_code_for_return_type_conversions(return_type: &Type) -> TokenStream2 {
+fn generate_assertions_code_for_return_type_conversions(return_type: &Type) -> TokenStream {
     quote! {
       static_assertions::assert_impl_all!(#return_type: bridge_adapters::lisp_adapters::SlInto<slvm::Value>);
     }
@@ -252,28 +255,25 @@ fn get_bool_attribute_value_with_key(
     }
 }
 
-fn get_attribute_name_value(nested_meta: &NestedMeta) -> MacroResult<(String, String)> {
-    match nested_meta {
-        NestedMeta::Meta(meta) => match meta {
-            Meta::NameValue(pair) => {
-                let path = &pair.path;
-                let lit = &pair.lit;
-                match (path.get_ident(), lit) {
-                    (Some(ident), Lit::Str(partial_name)) => {
-                        Ok((ident.to_string(), partial_name.value()))
-                    }
-                    (Some(ident), Lit::Bool(b)) => Ok((ident.to_string(), b.value.to_string())),
-                    (_, _) => Err(Error::new(
-                        meta.span(),
-                        "sl_sh_fn requires one name-value pair, 'fn_name'. Supports optional name-value pair 'eval_values = true')",
-                    )),
+fn get_attribute_name_value(meta: &Meta) -> MacroResult<(String, String)> {
+    match meta {
+        Meta::NameValue(pair) => {
+            let path = &pair.path;
+            let lit = match &pair.value {
+                Expr::Lit(ExprLit { lit, .. }) => Some(lit),
+                _ => None,
+            };
+            match (path.get_ident(), lit) {
+                (Some(ident), Some(Lit::Str(partial_name))) => {
+                    Ok((ident.to_string(), partial_name.value()))
                 }
+                (Some(ident), Some(Lit::Bool(b))) => Ok((ident.to_string(), b.value.to_string())),
+                (_, _) => Err(Error::new(
+                    meta.span(),
+                    "sl_sh_fn requires one name-value pair, 'fn_name'. Supports optional name-value pair 'eval_values = true')",
+                )),
             }
-            other => Err(Error::new(
-                other.span(),
-                "sl_sh_fn only supports one name-value pair attribute argument, 'fn_name'.",
-            )),
-        },
+        }
         other => Err(Error::new(
             other.span(),
             "sl_sh_fn only supports one name-value pair attribute argument, 'fn_name'.",
@@ -825,7 +825,7 @@ fn parse_direct_type(
                 param,
                 no_parse_param,
             ),
-            RustType::BareFn(_, _) | RustType::Reference(_, _) | RustType::Unsupported(_) => {
+            RustType::FnPtr(_, _) | RustType::Reference(_, _) | RustType::Unsupported(_) => {
                 let arg_pos = get_arg_pos(arg_name)?;
                 let err_str = format!(
                     "Error with argument at position {}, sl_sh_fn only supports Vec<T>, Option<T>, and T where T is a Type::Path or Type::Tuple and can be moved, passed by reference, or passed by mutable reference (|&|&mut )(Type Path | (Type Path,*))",
@@ -1221,7 +1221,7 @@ fn parse_fn_arg_type(
                     parse_layer_1,
                 )
             }
-            RustType::BareFn(_, _) | RustType::Unsupported(_) | RustType::Reference(_, _) => {
+            RustType::FnPtr(_, _) | RustType::Unsupported(_) | RustType::Reference(_, _) => {
                 let arg_pos = get_arg_pos(arg_name)?;
                 let err_str = format!(
                     "Error with argument at position {}, sl_sh_fn only supports Vec<T>, Option<T>, and T where T is a Type::Path or Type::Tuple and can be moved, passed by reference, or passed by mutable reference (|&|&mut )(Type Path | (Type Path,*))",
@@ -1230,7 +1230,7 @@ fn parse_fn_arg_type(
                 Err(Error::new(ty.span(), err_str))
             }
         },
-        RustType::BareFn(_, _) | RustType::Unsupported(_) => {
+        RustType::FnPtr(_, _) | RustType::Unsupported(_) => {
             let arg_pos = get_arg_pos(arg_name)?;
             let err_str = format!(
                 "Error with argument at position {}, sl_sh_fn only supports Vec<T>, Option<T>, and T where T is a Type::Path or Type::Tuple and can be moved, passed by reference, or passed by mutable reference (|&|&mut )(Type Path | (Type Path,*))",
@@ -1470,10 +1470,13 @@ fn get_parse_fn_name(original_fn_name: &str) -> Ident {
 fn get_documentation_for_fn(original_item_fn: &ItemFn) -> MacroResult<String> {
     let mut docs = "".to_string();
     for attr in &original_item_fn.attrs {
-        for path_segment in attr.path.segments.iter() {
+        for path_segment in attr.path().segments.iter() {
             if &path_segment.ident.to_string() == "doc"
-                && let Ok(Meta::NameValue(pair)) = attr.parse_meta()
-                && let Lit::Str(partial_name) = &pair.lit
+                && let Meta::NameValue(pair) = &attr.meta
+                && let Expr::Lit(ExprLit {
+                    lit: Lit::Str(partial_name),
+                    ..
+                }) = &pair.value
             {
                 docs += (*partial_name.value()).trim();
                 docs += "\n";
@@ -1602,7 +1605,7 @@ pub fn sl_sh_fn(
     attr: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    let attr_args = parse_macro_input!(attr as AttributeArgs);
+    let attr_args = parse_macro_input!(attr with AttributeArgs::parse_terminated);
 
     let tokens = match syn::parse::<Item>(input) {
         Ok(item) => match &item {

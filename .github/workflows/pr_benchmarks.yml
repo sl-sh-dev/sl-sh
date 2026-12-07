@@ -39,7 +39,7 @@ jobs:
     env:
       BENCHER_PROJECT: sl-sh
       BENCHER_TESTBED: ubuntu-latest
-      BENCHER_ADAPTER: rust_iai_callgrind
+      BENCHER_ADAPTER: rust_gungraun
       BENCHER_API_TOKEN: ${{ secrets.BENCHER_API_TOKEN }}
       GITHUB_EVENT_NAME: ${{ github.event_name }}
       GITHUB_EVENT_PATH: ${{ github.event_path }}
@@ -62,7 +62,7 @@ jobs:
           cache-on-failure: true
           cache-all-crates: true
           shared-key: "${{ steps.get-hash.outputs.hash }}"
-      - run: cargo install iai-callgrind-runner --version 0.14.0
+      - run: cargo install gungraun-runner --version 0.20.1
       - name: cargo test --no-run benches (debug mode) to check compile
         run: cargo test --benches --no-run
       - name: Track Benchmarks with Bencher
@@ -117,7 +117,7 @@ jobs:
           cache-on-failure: true
           cache-all-crates: true
           shared-key: "${{ steps.get-hash.outputs.hash }}"
-      - run: cargo install iai-callgrind-runner --version 0.14.0
+      - run: cargo install gungraun-runner --version 0.20.1
       - name: cargo test --no-run benches (debug mode) to check compile
         run: cargo test --benches --no-run
 
