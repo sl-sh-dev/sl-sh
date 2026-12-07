@@ -5,8 +5,9 @@
 //! - A `(` line that does not read and compile as Lisp, but is a complete shell command, runs
 //!   as a shell command, so a pasted subshell like `(cd dir && make)` works.
 //! - A line that starts with bash's arithmetic command, `(( expression ))`, is a shell
-//!   command (`((n > 3)) && echo big`), as bash reads it: the text up to the matching `))`
-//!   must be an expression, so Lisp like `((fn (x) x) 1)` stays Lisp.
+//!   command (`((n > 3)) && echo big`): the text up to the matching `))` must be a valid
+//!   expression, so Lisp like `((fn (x) x) 1)` or `((fn () 1))` stays Lisp.  When the
+//!   expression is only a name, `((f))`, it is Lisp if it compiles as Lisp (f is defined).
 //!
 //! `(do ...)` always forces Lisp; to force a shell subshell use `{ (...); }` or start the line
 //! with something other than `(`.
@@ -112,8 +113,12 @@ pub fn classify(text: &str, env: &mut SloshVm) -> Mode {
     if forced_lisp(text) {
         return Mode::Lisp;
     }
-    if posix::starts_with_arith_command(text.trim()) {
-        return Mode::Posix { lisp_error: None };
+    // ((expr)) is shell; ((name)) only if it isn't Lisp (a call of what (name) returns).
+    match posix::arith_command_start(text.trim()) {
+        Some(false) => return Mode::Posix { lisp_error: None },
+        Some(true) if check_lisp(text, env).is_err() => return Mode::Posix { lisp_error: None },
+        Some(true) => return Mode::Lisp,
+        None => {}
     }
     match check_lisp(text, env) {
         Ok(()) => Mode::Lisp,
@@ -217,9 +222,11 @@ pub fn input_complete(text: &str) -> bool {
         return true;
     }
     if starts_as_lisp(trimmed) {
+        // A ; in a subshell or $(...) reads as a Lisp comment, so check the shell too.
         lisp_balanced(trimmed)
             || (posix::completeness(trimmed) == Completeness::Complete
                 && shell::builtins::is_command(first_word(trimmed)))
+            || posix::arith_command_start(trimmed).is_some()
     } else {
         // Trailing blanks matter for a line ending in a backslash and a space ("ls \ " is a
         // complete command), so check the text as typed.
@@ -281,6 +288,8 @@ mod tests {
         assert!(input_complete("for f in *.jpg; do\n  echo $f\ndone"));
         assert!(!input_complete("case $x in\n  a) echo a;;"));
         assert!(input_complete("{ echo a; }"));
+        assert!(input_complete("(($(sleep 1; echo 1))) && echo yes"));
+        assert!(!input_complete("((1 +"));
         assert!(!input_complete("echo 'abc"));
         assert!(!input_complete("ls \\"));
         // Lisp-balanced, though not a complete shell command.

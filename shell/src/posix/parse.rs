@@ -309,7 +309,7 @@ impl<'a> Parser<'a> {
             // (( expression )) (bash), unless it is a subshell in a subshell: ((a) | b).
             Some('(')
                 if self.peek_at(1) == Some('(')
-                    && let Some(expr) = self.try_arith_command()? =>
+                    && let Some(expr) = self.try_arith()? =>
             {
                 CommandKind::Arith(expr)
             }
@@ -454,21 +454,6 @@ impl<'a> Parser<'a> {
             "case" => self.case()?,
             _ => return Err(syntax_near(word)),
         })
-    }
-
-    /// `(( expression ))` at a `((`, if it is one: None (nothing consumed) if the text is a
-    /// subshell, as bash decides (an unmatched `)` before the `))`).
-    fn try_arith_command(&mut self) -> Result<Option<Word>> {
-        let start = self.pos;
-        self.pos += 2;
-        match self.arith_expr(false) {
-            Ok((expr, _)) => Ok(Some(expr)),
-            Err(ParseError::Syntax(_)) => {
-                self.pos = start;
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// `for (( init; cond; step ))` after the `((`, then `do list; done`.
@@ -934,18 +919,11 @@ impl<'a> Parser<'a> {
             })
         };
         Ok(match self.peek() {
-            Some('(') if self.peek_at(1) == Some('(') => {
-                let start = self.pos;
-                self.pos += 2;
-                match self.arithmetic() {
-                    // $((cmd) ...) is a command substitution of a subshell, as in bash.
-                    Err(ParseError::Syntax(_)) => {
-                        self.pos = start;
-                        self.command_subst()?
-                    }
-                    result => result?,
-                }
-            }
+            // $((cmd) ...) is a command substitution of a subshell, as in bash.
+            Some('(') if self.peek_at(1) == Some('(') => match self.try_arith()? {
+                Some(expr) => WordPart::Arith(expr),
+                None => self.command_subst()?,
+            },
             Some('(') => self.command_subst()?,
             Some('{') => {
                 self.pos += 1;
@@ -984,9 +962,29 @@ impl<'a> Parser<'a> {
         Ok(WordPart::CmdSubst(program?))
     }
 
-    /// $(( expression )) after the $((.
-    fn arithmetic(&mut self) -> Result<WordPart> {
-        Ok(WordPart::Arith(self.arith_expr(false)?.0))
+    /// `(( expression ))` at a `((` (of `$((` or the `((` command), if it is one: None, with
+    /// nothing consumed, if bash would read it as a subshell (an unmatched `)` before the
+    /// `))`).
+    fn try_arith(&mut self) -> Result<Option<Word>> {
+        let (start, pending, bodies, continued) = (
+            self.pos,
+            self.pending.len(),
+            self.bodies.len(),
+            self.continued_at_end,
+        );
+        self.pos += 2;
+        match self.arith_expr(false) {
+            Ok((expr, _)) => Ok(Some(expr)),
+            Err(ParseError::Syntax(_)) => {
+                // Forget here-documents met on the way: they are read again.
+                self.pos = start;
+                self.pending.truncate(pending);
+                self.bodies.truncate(bodies);
+                self.continued_at_end = continued;
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// An arithmetic expression up to the matching `))` (consumed), or (semicolon set, in
@@ -1025,9 +1023,11 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     break true;
                 }
+                // Quotes are removed, but what they quote stays quoted (a `)` or `;` in them
+                // ends nothing).
                 '"' => {
                     self.pos += 1;
-                    continue;
+                    WordPart::DQuoted(self.dquoted(false)?)
                 }
                 '\\' => {
                     match self.peek_at(1) {
@@ -1036,7 +1036,13 @@ impl<'a> Parser<'a> {
                             text.push(next);
                             self.pos += 2;
                         }
-                        _ => {
+                        // Kept, with the character after it (an escaped paren doesn't nest).
+                        Some(next) => {
+                            text.push('\\');
+                            text.push(next);
+                            self.pos += 2;
+                        }
+                        None => {
                             text.push('\\');
                             self.pos += 1;
                         }
@@ -1620,7 +1626,11 @@ mod tests {
             "echo $(( $x * ${y} + $(z) ))",
             "echo $(( $x * ${y} + $(z) ))",
         );
-        check("echo $((\"3\" + 4))", "echo $((3 + 4))");
+        check("echo $((\"3\" + 4))", "echo $((\"3\" + 4))");
+        check(
+            "for ((a; \"1;2\"; )); do b; done",
+            "for ((a; \"1;2\";)); do b; done",
+        );
         check("echo \"$((a))\"", "echo \"$((a))\"");
         check("echo $(( (1) + (2) ))", "echo $(( (1) + (2) ))");
         // $((a) b) is a command substitution of a subshell.

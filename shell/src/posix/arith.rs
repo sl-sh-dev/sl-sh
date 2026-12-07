@@ -4,7 +4,7 @@
 //! done; this evaluates what is left.  Integers are signed 64-bit and wrap on overflow, as in
 //! bash.  The operators are C's, as POSIX lists them, plus bash's `**`, `++`, `--` and `,`.
 //! A variable's value that is not a number is evaluated as an expression, as bash does
-//! (x='y + 1'), and an unset or empty variable is 0.
+//! (x='y + 1'), and an unset or empty variable is 0.  Errors are worded as bash's.
 
 /// Where variables are read and set.
 pub trait Vars {
@@ -17,32 +17,36 @@ pub fn eval(text: &str, vars: &mut dyn Vars) -> Result<i64, String> {
     eval_depth(text, vars, 0)
 }
 
-/// How deeply variables can refer to expressions (x=y, y=x would never end).
-const MAX_DEPTH: usize = 64;
+/// If text is a valid expression (checked without evaluating it): whether it is only a
+/// variable name.
+pub fn check(text: &str) -> Option<bool> {
+    struct NoVars;
+    impl Vars for NoVars {
+        fn get(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn set(&mut self, _: &str, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let tokens = tokenize(text).ok()?;
+    let name_only = matches!(tokens.as_slice(), [(Token::Name(_), _)]);
+    let mut vars = NoVars;
+    let mut parser = Parser::new(text, tokens, &mut vars, 0);
+    parser.whole(false).ok()?;
+    Some(name_only)
+}
+
+/// How deep expressions can nest (parentheses, unary operators, and variables whose values are
+/// expressions, together), so x=y, y=x or a very deep expression is an error and not a stack
+/// overflow.  bash allows 1024; each level here takes many stack frames (128 fits a 2 MB
+/// thread in a debug build).
+const MAX_DEPTH: usize = 128;
 
 fn eval_depth(text: &str, vars: &mut dyn Vars, depth: usize) -> Result<i64, String> {
-    if depth > MAX_DEPTH {
-        return Err(format!(
-            "{}: expression recursion level exceeded",
-            text.trim()
-        ));
-    }
     let tokens = tokenize(text)?;
-    let mut parser = Parser {
-        text,
-        tokens,
-        pos: 0,
-        vars,
-        depth,
-    };
-    if parser.tokens.is_empty() {
-        return Ok(0);
-    }
-    let value = parser.comma(true)?;
-    match parser.tokens.get(parser.pos) {
-        None => Ok(value.value),
-        Some(_) => Err(parser.error("arithmetic syntax error in expression")),
-    }
+    let mut parser = Parser::new(text, tokens, vars, depth);
+    parser.whole(true)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,70 +63,96 @@ const OPS: &[&str] = &[
     "?", ":", "=", "(", ")", ",",
 ];
 
-fn tokenize(text: &str) -> Result<Vec<Token>, String> {
+/// An error about the expression text, with the text from offset on as bash's error token.
+fn error_at(text: &str, what: &str, offset: usize) -> String {
+    let token: String = text.chars().skip(offset).collect();
+    format!(
+        "{}: {what} (error token is \"{}\")",
+        text.trim(),
+        token.trim_end()
+    )
+}
+
+/// The tokens of text, each with the char offset it starts at.
+fn tokenize(text: &str) -> Result<Vec<(Token, usize)>, String> {
     let chars: Vec<char> = text.chars().collect();
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<(Token, usize)> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
+        let start = i;
         if ch.is_whitespace() {
             i += 1;
-        } else if ch.is_ascii_digit() {
-            let start = i;
+            continue;
+        }
+        if ch.is_ascii_digit() {
             while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric()
-                    || chars[i] == '#'
-                    || chars[i] == '_'
-                    || chars[i] == '@')
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '#' | '_' | '@'))
             {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            tokens.push(Token::Num(number(&word)?));
+            let value = number(&word).map_err(|what| error_at(text, what, start))?;
+            tokens.push((Token::Num(value), start));
         } else if ch.is_ascii_alphabetic() || ch == '_' {
-            let start = i;
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
-            tokens.push(Token::Name(chars[start..i].iter().collect()));
+            tokens.push((Token::Name(chars[start..i].iter().collect()), start));
         } else {
             let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
-            let Some(op) = OPS.iter().find(|op| rest.starts_with(**op)) else {
-                let rest: String = chars[i..].iter().collect();
-                return Err(format!(
-                    "{}: arithmetic syntax error: invalid arithmetic operator (error token is \"{}\")",
-                    text.trim(),
-                    rest.trim_end()
+            let Some(&op) = OPS.iter().find(|op| rest.starts_with(**op)) else {
+                return Err(error_at(
+                    text,
+                    "arithmetic syntax error: invalid arithmetic operator",
+                    start,
                 ));
             };
             i += op.chars().count();
-            tokens.push(Token::Op(op));
+            // bash's rule for ++ and --: after a name they are postfix; before something that
+            // starts a name, prefix; otherwise two signs (1--1 is 1 - -1).
+            if matches!(op, "++" | "--") {
+                let after_name = matches!(tokens.last(), Some((Token::Name(_), _)));
+                let before_name = chars[i..]
+                    .iter()
+                    .find(|ch| !ch.is_whitespace())
+                    .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_');
+                if !after_name && !before_name {
+                    let sign = if op == "++" { "+" } else { "-" };
+                    tokens.push((Token::Op(sign), start));
+                    tokens.push((Token::Op(sign), start + 1));
+                    continue;
+                }
+            }
+            tokens.push((Token::Op(op), start));
         }
     }
     Ok(tokens)
 }
 
-/// An integer constant: decimal, octal (leading 0), hex (0x), or bash's base#digits.
-fn number(word: &str) -> Result<i64, String> {
-    let bad = || format!("{word}: value too great for base (error token is \"{word}\")");
+/// An integer constant: decimal, octal (leading 0), hex (0x), or bash's base#digits.  The
+/// error is the message without the expression.
+fn number(word: &str) -> Result<i64, &'static str> {
     let (base, digits) = if let Some((base, digits)) = word.split_once('#') {
-        let base: u32 = base.parse().map_err(|_| bad())?;
+        if base.len() > 1 && base.starts_with('0') {
+            return Err("invalid number");
+        }
+        let base: u32 = base.parse().map_err(|_| "invalid number")?;
         if !(2..=64).contains(&base) {
-            return Err(format!(
-                "{word}: invalid arithmetic base (error token is \"{word}\")"
-            ));
+            return Err("invalid arithmetic base");
+        }
+        if digits.is_empty() {
+            return Err("invalid integer constant");
         }
         (base, digits)
     } else if let Some(hex) = word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")) {
+        // bash reads 0x alone as 0.
         (16, hex)
     } else if word.len() > 1 && word.starts_with('0') {
         (8, &word[1..])
     } else {
         (10, word)
     };
-    if digits.is_empty() {
-        return Err(bad());
-    }
     let mut value: i64 = 0;
     for ch in digits.chars() {
         // bash's digits for bases over 10: 0-9, a-z, A-Z, @, _ (and a-z = A-Z up to base 36).
@@ -133,14 +163,27 @@ fn number(word: &str) -> Result<i64, String> {
             'A'..='Z' => ch as u32 - 'A' as u32 + 36,
             '@' => 62,
             '_' => 63,
-            _ => return Err(bad()),
+            _ => return Err("value too great for base"),
         };
         if digit >= base {
-            return Err(bad());
+            return Err("value too great for base");
         }
         value = value.wrapping_mul(base as i64).wrapping_add(digit as i64);
     }
     Ok(value)
+}
+
+/// a ** b for b >= 0, wrapping, by squaring.
+fn power(mut base: i64, mut exponent: u64) -> i64 {
+    let mut result: i64 = 1;
+    while exponent > 0 {
+        if exponent & 1 == 1 {
+            result = result.wrapping_mul(base);
+        }
+        base = base.wrapping_mul(base);
+        exponent >>= 1;
+    }
+    result
 }
 
 /// A value, and the variable it came from (for assignment and ++/--).
@@ -157,9 +200,10 @@ impl Value {
 
 struct Parser<'a> {
     text: &'a str,
-    tokens: Vec<Token>,
+    tokens: Vec<(Token, usize)>,
     pos: usize,
     vars: &'a mut dyn Vars,
+    /// Nesting so far (see MAX_DEPTH).
     depth: usize,
 }
 
@@ -177,31 +221,60 @@ const LEVELS: [&[&str]; 10] = [
     &["*", "/", "%"],
 ];
 
-impl Parser<'_> {
-    /// An error at the current token, worded as bash's: the text from the token that failed
-    /// (the last one at the end of the expression).
-    fn error(&self, what: &str) -> String {
-        let from = self.pos.min(self.tokens.len().saturating_sub(1));
-        let shown = self.token_text_from(from);
-        format!("{}: {what} (error token is \"{shown}\")", self.text.trim())
+fn is_assignment(op: &str) -> bool {
+    op.ends_with('=') && !matches!(op, "==" | "!=" | "<=" | ">=")
+}
+
+impl<'a> Parser<'a> {
+    fn new(
+        text: &'a str,
+        tokens: Vec<(Token, usize)>,
+        vars: &'a mut dyn Vars,
+        depth: usize,
+    ) -> Self {
+        Self {
+            text,
+            tokens,
+            pos: 0,
+            vars,
+            depth,
+        }
     }
 
-    /// The tokens from i on, written back as text.
-    fn token_text_from(&self, i: usize) -> String {
-        self.tokens[i..]
-            .iter()
-            .map(|token| match token {
-                Token::Num(n) => n.to_string(),
-                Token::Name(name) => name.clone(),
-                Token::Op(op) => op.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+    /// The whole expression.  run: evaluate it (else only check it).
+    fn whole(&mut self, run: bool) -> Result<i64, String> {
+        if self.depth > MAX_DEPTH {
+            return Err(self.error("expression recursion level exceeded"));
+        }
+        if self.tokens.is_empty() {
+            return Ok(0);
+        }
+        let value = self.comma(run)?;
+        match self.peek_op() {
+            None if self.pos == self.tokens.len() => Ok(value.value),
+            Some(op) if is_assignment(op) => {
+                Err(self.error("attempted assignment to non-variable"))
+            }
+            _ => Err(self.error("arithmetic syntax error in expression")),
+        }
+    }
+
+    /// The char offset of token i (the end of the text past the last one).
+    fn offset(&self, i: usize) -> usize {
+        self.tokens
+            .get(i)
+            .map_or(self.text.chars().count(), |(_, offset)| *offset)
+    }
+
+    /// An error at the current token (the last one at the end of the expression).
+    fn error(&self, what: &str) -> String {
+        let i = self.pos.min(self.tokens.len().saturating_sub(1));
+        error_at(self.text, what, self.offset(i))
     }
 
     fn peek_op(&self) -> Option<&'static str> {
         match self.tokens.get(self.pos) {
-            Some(Token::Op(op)) => Some(op),
+            Some((Token::Op(op), _)) => Some(op),
             _ => None,
         }
     }
@@ -215,6 +288,15 @@ impl Parser<'_> {
         }
     }
 
+    /// Go one level deeper (see MAX_DEPTH); the caller goes back up with depth -= 1.
+    fn deeper(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.error("expression recursion level exceeded"));
+        }
+        Ok(())
+    }
+
     /// The value of a variable (0 if unset or empty).  run: evaluate it (an expression in a
     /// variable is only evaluated where it is used).
     fn var(&mut self, name: &str, run: bool) -> Result<i64, String> {
@@ -223,17 +305,20 @@ impl Parser<'_> {
         }
         let value = self.vars.get(name).unwrap_or_default();
         let value = value.trim();
-        if value.is_empty() {
-            return Ok(0);
-        }
-        let negative = value.starts_with('-');
-        let digits = value.trim_start_matches(['-', '+']);
+        // A constant, with at most one sign; anything else is an expression (--3 is 3).
+        let (negative, digits) = match value.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, value.strip_prefix('+').unwrap_or(value)),
+        };
         if digits.starts_with(|ch: char| ch.is_ascii_digit())
             && digits
                 .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '#' || ch == '@' || ch == '_')
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '#' | '@' | '_'))
         {
-            let n = number(digits)?;
+            let n = number(digits).map_err(|what| {
+                let at = value.chars().count() - digits.chars().count();
+                error_at(value, what, at)
+            })?;
             return Ok(if negative { n.wrapping_neg() } else { n });
         }
         eval_depth(value, self.vars, self.depth + 1)
@@ -256,27 +341,24 @@ impl Parser<'_> {
     }
 
     fn assignment(&mut self, run: bool) -> Result<Value, String> {
-        let start = self.pos;
-        if let Some(Token::Name(name)) = self.tokens.get(self.pos).cloned()
-            && let Some(op) = self.tokens.get(self.pos + 1).and_then(|token| match token {
-                Token::Op(op) if op.ends_with('=') && !matches!(*op, "==" | "!=" | "<=" | ">=") => {
-                    Some(*op)
-                }
-                _ => None,
-            })
+        if let Some((Token::Name(name), _)) = self.tokens.get(self.pos).cloned()
+            && let Some((Token::Op(op), _)) = self.tokens.get(self.pos + 1)
+            && is_assignment(op)
         {
+            let op = *op;
             self.pos += 2;
+            // The variable is read before the right side runs (a += (a = 5)).
+            let current = if op == "=" { 0 } else { self.var(&name, run)? };
+            let rhs_at = self.pos;
             let rhs = self.assignment(run)?.value;
             let value = if op == "=" {
                 rhs
             } else {
-                let current = self.var(&name, run)?;
-                self.binary(&op[..op.len() - 1], current, rhs, run)?
+                self.binary(&op[..op.len() - 1], current, rhs, rhs_at, run)?
             };
             self.assign(&name, value, run)?;
             return Ok(Value::num(value));
         }
-        self.pos = start;
         self.conditional(run)
     }
 
@@ -286,13 +368,15 @@ impl Parser<'_> {
         if !self.eat("?") {
             return Ok(cond);
         }
+        if self.peek_op() == Some(":") {
+            return Err(self.error("expression expected"));
+        }
         let yes = cond.value != 0;
         let a = self.comma(run && yes)?;
         if !self.eat(":") {
             return Err(self.error("`:' expected for conditional expression"));
         }
-        // bash allows an assignment after the `:`.
-        let b = self.assignment(run && !yes)?;
+        let b = self.conditional(run && !yes)?;
         Ok(Value::num(if yes { a.value } else { b.value }))
     }
 
@@ -309,13 +393,23 @@ impl Parser<'_> {
                 "||" => run && left.value == 0,
                 _ => run,
             };
+            let right_at = self.pos;
             let right = self.binary_level(level + 1, right_run)?;
-            left = Value::num(self.binary(op, left.value, right.value, run)?);
+            left = Value::num(self.binary(op, left.value, right.value, right_at, right_run)?);
         }
         Ok(left)
     }
 
-    fn binary(&self, op: &str, a: i64, b: i64, run: bool) -> Result<i64, String> {
+    /// a op b.  right_at: the token b starts at (for errors).  run: false if this isn't
+    /// evaluated (no errors then).
+    fn binary(&self, op: &str, a: i64, b: i64, right_at: usize, run: bool) -> Result<i64, String> {
+        let fail = |what: &str| {
+            if run {
+                Err(error_at(self.text, what, self.offset(right_at)))
+            } else {
+                Ok(0)
+            }
+        };
         Ok(match op {
             "||" => (a != 0 || b != 0) as i64,
             "&&" => (a != 0 && b != 0) as i64,
@@ -333,27 +427,11 @@ impl Parser<'_> {
             "+" => a.wrapping_add(b),
             "-" => a.wrapping_sub(b),
             "*" => a.wrapping_mul(b),
-            "/" | "%" if b == 0 => {
-                if !run {
-                    return Ok(0);
-                }
-                return Err(format!(
-                    "{}: division by 0 (error token is \"{}\")",
-                    self.text.trim(),
-                    b
-                ));
-            }
+            "/" | "%" if b == 0 => return fail("division by 0"),
             "/" => a.wrapping_div(b),
             "%" => a.wrapping_rem(b),
-            "**" => {
-                if b < 0 {
-                    if !run {
-                        return Ok(0);
-                    }
-                    return Err(format!("{}: exponent less than 0", self.text.trim()));
-                }
-                a.wrapping_pow(b.min(u32::MAX as i64) as u32)
-            }
+            "**" if b < 0 => return fail("exponent less than 0"),
+            "**" => power(a, b as u64),
             _ => unreachable!("not a binary operator: {op}"),
         })
     }
@@ -362,48 +440,42 @@ impl Parser<'_> {
     fn power(&mut self, run: bool) -> Result<Value, String> {
         let base = self.unary(run)?;
         if self.eat("**") {
+            let right_at = self.pos;
             let exponent = self.power(run)?;
-            return Ok(Value::num(self.binary(
-                "**",
-                base.value,
-                exponent.value,
-                run,
-            )?));
+            let value = self.binary("**", base.value, exponent.value, right_at, run)?;
+            return Ok(Value::num(value));
         }
         Ok(base)
     }
 
     fn unary(&mut self, run: bool) -> Result<Value, String> {
-        let Some(op) = self.peek_op() else {
+        let Some(op @ ("+" | "-" | "!" | "~" | "++" | "--")) = self.peek_op() else {
             return self.postfix(run);
         };
-        match op {
-            "+" | "-" | "!" | "~" => {
-                self.pos += 1;
-                let value = self.unary(run)?.value;
-                Ok(Value::num(match op {
-                    "+" => value,
-                    "-" => value.wrapping_neg(),
-                    "!" => (value == 0) as i64,
-                    _ => !value,
-                }))
-            }
-            "++" | "--" => {
-                self.pos += 1;
-                let operand = self.unary(run)?;
+        self.pos += 1;
+        self.deeper()?;
+        let operand = self.unary(run)?;
+        self.depth -= 1;
+        let value = operand.value;
+        Ok(Value::num(match op {
+            "+" => value,
+            "-" => value.wrapping_neg(),
+            "!" => (value == 0) as i64,
+            "~" => !value,
+            _ => {
+                // The tokenizer only makes ++ or -- a prefix before a name.
                 let Some(name) = operand.name else {
                     return Err(self.error("arithmetic syntax error: operand expected"));
                 };
-                let value = if op == "++" {
-                    operand.value.wrapping_add(1)
+                let new = if op == "++" {
+                    value.wrapping_add(1)
                 } else {
-                    operand.value.wrapping_sub(1)
+                    value.wrapping_sub(1)
                 };
-                self.assign(&name, value, run)?;
-                Ok(Value::num(value))
+                self.assign(&name, new, run)?;
+                new
             }
-            _ => self.postfix(run),
-        }
+        }))
     }
 
     fn postfix(&mut self, run: bool) -> Result<Value, String> {
@@ -425,7 +497,7 @@ impl Parser<'_> {
     }
 
     fn primary(&mut self, run: bool) -> Result<Value, String> {
-        match self.tokens.get(self.pos).cloned() {
+        match self.tokens.get(self.pos).map(|(token, _)| token.clone()) {
             Some(Token::Num(n)) => {
                 self.pos += 1;
                 Ok(Value::num(n))
@@ -440,7 +512,9 @@ impl Parser<'_> {
             }
             Some(Token::Op("(")) => {
                 self.pos += 1;
+                self.deeper()?;
                 let value = self.comma(run)?;
+                self.depth -= 1;
                 if !self.eat(")") {
                     return Err(self.error("missing `)'"));
                 }
@@ -500,10 +574,22 @@ mod tests {
             ("2 ** 10", 1024),
             ("2 ** 3 ** 2", 512),
             ("-2 ** 2", 4),
+            ("3 ** 9223372036854775807", -6148914691236517205),
             ("010 + 0x10 + 2#101", 29),
             ("16#ff", 255),
+            ("64#@ + 64#_", 125),
+            ("0x", 0),
             ("1, 2, 3", 3),
             ("9223372036854775807 + 1", i64::MIN),
+            ("-9223372036854775807 - 1", i64::MIN),
+            ("(-9223372036854775807 - 1) / -1", i64::MIN),
+            ("(-9223372036854775807 - 1) % -1", 0),
+            // ++ and -- are signs unless next to a name.
+            ("1--1", 2),
+            ("--5", 5),
+            ("++5", 5),
+            ("1---1", 0),
+            ("++-1", -1),
         ] {
             assert_eq!(calc(text), value, "{text}");
         }
@@ -515,11 +601,15 @@ mod tests {
         vars.insert("x".into(), "4".into());
         vars.insert("e".into(), "x + 1".into());
         vars.insert("neg".into(), "-3".into());
+        vars.insert("negneg".into(), "--3".into());
+        vars.insert("plusneg".into(), "+-3".into());
         vars.insert("empty".into(), "".into());
         let mut run = |text: &str| eval(text, &mut vars);
         assert_eq!(run("x * 5"), Ok(20));
         assert_eq!(run("e * 2"), Ok(10));
         assert_eq!(run("neg + unset + empty"), Ok(-3));
+        assert_eq!(run("negneg"), Ok(3));
+        assert_eq!(run("plusneg"), Ok(-3));
         assert_eq!(run("y = x + 1"), Ok(5));
         assert_eq!(run("y += 2, y"), Ok(7));
         assert_eq!(run("y++"), Ok(7));
@@ -527,6 +617,8 @@ mod tests {
         assert_eq!(run("--y"), Ok(7));
         assert_eq!(run("a = b = 3"), Ok(3));
         assert_eq!(run("a <<= 2"), Ok(12));
+        // The variable is read before the right side changes it.
+        assert_eq!(run("c = 1, c += (c = 5)"), Ok(6));
         // Only the branch taken runs.
         assert_eq!(run("0 && (z = 1)"), Ok(0));
         assert_eq!(run("1 || (z = 1)"), Ok(1));
@@ -542,15 +634,71 @@ mod tests {
     fn errors() {
         let mut vars: HashMap<String, String> = HashMap::new();
         vars.insert("loop".into(), "loop".into());
+        vars.insert("bad".into(), "08".into());
         for text in [
-            "1 +", "1 / 0", "5 % 0", "(1", "1 2", "08", "2 ** -1", "3 = 4", "++5", "1 ? 2", "$",
-            "loop", "2#3", "1 @ 2",
+            "1 +",
+            "1 / 0",
+            "5 % 0",
+            "(1",
+            "1 2",
+            "08",
+            "2 ** -1",
+            "3 = 4",
+            "(a) = 4",
+            "0 ? 1 : a = 5",
+            "1 ? 2",
+            "1 ? : 2",
+            "$",
+            "loop",
+            "bad",
+            "2#3",
+            "10#",
+            "010#1",
+            "1 @ 2",
+            "\\( 1",
         ] {
             assert!(eval(text, &mut vars).is_err(), "{text}");
         }
+        let mut message = |text: &str| eval(text, &mut vars).unwrap_err();
         assert_eq!(
-            eval("1 / 0", &mut vars),
-            Err("1 / 0: division by 0 (error token is \"0\")".to_string())
+            message("1/0 + 5"),
+            "1/0 + 5: division by 0 (error token is \"0 + 5\")"
         );
+        assert_eq!(
+            message("1 +"),
+            "1 +: arithmetic syntax error: operand expected (error token is \"+\")"
+        );
+        assert_eq!(
+            message("0x10 0x20"),
+            "0x10 0x20: arithmetic syntax error in expression (error token is \"0x20\")"
+        );
+        assert_eq!(
+            message("3 = 4"),
+            "3 = 4: attempted assignment to non-variable (error token is \"= 4\")"
+        );
+        assert_eq!(
+            message("y=08"),
+            "y=08: value too great for base (error token is \"08\")"
+        );
+        assert_eq!(
+            message("1 ? : 4"),
+            "1 ? : 4: expression expected (error token is \": 4\")"
+        );
+        // Too deep: an error, not a stack overflow.
+        let deep = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
+        assert!(message(&deep).contains("recursion level exceeded"));
+        let deep = format!("{}1", "! ".repeat(20000));
+        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(message("loop").contains("recursion level exceeded"));
+    }
+
+    #[test]
+    fn checks() {
+        assert_eq!(check("5 > 3"), Some(false));
+        assert_eq!(check("f"), Some(true));
+        assert_eq!(check(" n "), Some(true));
+        assert_eq!(check("i++"), Some(false));
+        assert_eq!(check("fn () (prn \"hi\")"), None);
+        assert_eq!(check("1 / 0"), Some(false));
     }
 }

@@ -381,13 +381,17 @@ fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
         CommandKind::For { name, words, body } => run_for(name, words.as_deref(), body, jobs),
         CommandKind::Case { word, arms } => run_case(word, arms, jobs),
         // ((expr)): 0 if the value is not 0, else 1.
-        CommandKind::Arith(expr) => eval_arith(expr, jobs).map(|value| i32::from(value == 0)),
+        CommandKind::Arith(expr) => match eval_arith(expr, jobs) {
+            _ if interrupted(jobs) => Ok(128 + libc::SIGINT),
+            Ok(value) => Ok(i32::from(value == 0)),
+            Err(err) => Err(format!("((: {err}")),
+        },
         CommandKind::ArithFor {
             init,
             cond,
             step,
             body,
-        } => run_arith_for(init, cond, step, body, jobs),
+        } => run_arith_for(init, cond, step, body, jobs).map_err(|err| format!("((: {err}")),
     };
     result.unwrap_or_else(report)
 }
@@ -471,8 +475,11 @@ fn run_arith_for(
     jobs: &mut Jobs,
 ) -> Result<i32, String> {
     eval_arith(init, jobs)?;
+    if interrupted(jobs) {
+        return Ok(128 + libc::SIGINT);
+    }
     let mut first = true;
-    let mut error = None;
+    let mut stop = None;
     let status = run_loop(jobs, |jobs| {
         let mut test = || {
             if !std::mem::take(&mut first) {
@@ -483,19 +490,22 @@ fn run_arith_for(
             }
             eval_arith(cond, jobs).map(|value| value != 0)
         };
-        match test() {
+        let result = test();
+        // Ctrl-C in a $(...) of the step or condition.
+        if interrupted(jobs) {
+            stop = Some(Ok(128 + libc::SIGINT));
+            return None;
+        }
+        match result {
             Ok(true) => Some(run_list(body, jobs)),
             Ok(false) => None,
             Err(err) => {
-                error = Some(err);
+                stop = Some(Err(err));
                 None
             }
         }
     });
-    match error {
-        Some(err) => Err(err),
-        None => Ok(status),
-    }
+    stop.unwrap_or(Ok(status))
 }
 
 /// case: run the body of the first arm with a pattern matching the word.  The status is the

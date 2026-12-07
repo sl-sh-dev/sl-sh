@@ -180,3 +180,17 @@ one
 #### Lisp that starts with (( stays Lisp
 ((fn (x) (prn x)) 1)
 ## stdout: 1
+
+#### (( )) around Lisp that isn't an expression stays Lisp
+((fn () (prn "hi")))
+## stdout: hi
+
+#### ((name)) is Lisp if name is a Lisp function, else shell
+(def f (fn () (fn () (prn "inner"))))
+((f))
+verbose=1
+((verbose)) && echo on
+## stdout:
+#<Lambda>
+inner
+on

@@ -19,18 +19,28 @@ pub enum Completeness {
     Error(String),
 }
 
-/// True if text is a complete shell command that starts with bash's `(( expression ))`
-/// (bash reads `((` that way when the text up to the matching `))` is an expression, and as
-/// a subshell in a subshell otherwise).  Aliases are not substituted.
-pub fn starts_with_arith_command(text: &str) -> bool {
-    parse(text, &|_| None).is_ok_and(|program| {
-        program.0.first().is_some_and(|item| {
-            matches!(
-                item.and_or.first.commands[0].kind,
-                ast::CommandKind::Arith(_)
-            )
-        })
-    })
+/// If text is a complete shell command that starts with bash's `(( expression ))` and the
+/// expression is valid (bash reads `((` that way when the text up to the matching `))` is an
+/// expression, and as a subshell in a subshell otherwise): whether the expression is only a
+/// name.  Aliases are not substituted, and nothing is run.
+pub fn arith_command_start(text: &str) -> Option<bool> {
+    let program = parse(text, &|_| None).ok()?;
+    let ast::CommandKind::Arith(expr) = &program.0.first()?.and_or.first.commands[0].kind else {
+        return None;
+    };
+    // Expansions stand for a number: only the shape of the expression is checked.
+    fn shape(parts: &[ast::WordPart], out: &mut String) {
+        for part in parts {
+            match part {
+                ast::WordPart::Lit(text) | ast::WordPart::Quoted(text) => out.push_str(text),
+                ast::WordPart::DQuoted(parts) => shape(parts, out),
+                _ => out.push_str(" 0 "),
+            }
+        }
+    }
+    let mut text = String::new();
+    shape(&expr.0, &mut text);
+    arith::check(&text)
 }
 
 /// Whether text is a complete shell command.  Aliases are not substituted.
