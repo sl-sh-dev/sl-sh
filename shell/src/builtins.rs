@@ -6,7 +6,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -1050,7 +1050,6 @@ fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         names
     };
     for (name, value) in names.into_iter().zip(values) {
-        use std::os::unix::ffi::OsStringExt;
         if set_var(jobs, name.into(), OsString::from_vec(value)) != 0 {
             status = 1;
         }
@@ -1495,8 +1494,32 @@ fn find_command(name: &str, jobs: &Jobs, all: bool) -> Vec<Found> {
     found
 }
 
+/// The standard PATH, where every standard utility is (confstr's _CS_PATH), for command -p.
+fn standard_path() -> OsString {
+    let mut buf = vec![0u8; 1024];
+    // Safety: buf has buf.len() bytes.
+    let len = unsafe { libc::confstr(libc::_CS_PATH, buf.as_mut_ptr().cast(), buf.len()) };
+    if len == 0 || len > buf.len() {
+        return crate::startup::DEFAULT_PATH.into();
+    }
+    buf.truncate(len - 1);
+    OsString::from_vec(buf)
+}
+
+/// The program name runs, found on the standard PATH (command -p).
+pub(crate) fn find_standard(name: &str) -> Option<PathBuf> {
+    find_files_in(name, false, Some(standard_path()))
+        .into_iter()
+        .next()
+}
+
 /// The executable files name runs (with a `/`, itself; else the first, or all, on $PATH).
 fn find_files(name: &str, all: bool) -> Vec<PathBuf> {
+    find_files_in(name, all, env::var_os("PATH"))
+}
+
+/// find_files on path (a $PATH value).
+fn find_files_in(name: &str, all: bool, path: Option<OsString>) -> Vec<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &Path| {
         path.metadata()
@@ -1513,7 +1536,6 @@ fn find_files(name: &str, all: bool) -> Vec<PathBuf> {
             Vec::new()
         };
     }
-    let path = env::var_os("PATH");
     let mut files = path
         .iter()
         .flat_map(env::split_paths)
@@ -1561,6 +1583,7 @@ fn describe(name: &str, found: &Found, verbose: bool) -> bool {
 /// functions): print what each name runs.  Status 1 if one isn't found.
 fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut verbose = None;
+    let mut standard = false;
     let mut names = args.iter().map(|arg| arg.to_string_lossy()).peekable();
     while let Some(opt) = names
         .peek()
@@ -1572,7 +1595,7 @@ fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
         for ch in opt.chars().skip(1) {
             match ch {
-                'p' => {}
+                'p' => standard = true,
                 'v' => verbose = Some(false),
                 'V' => verbose = Some(true),
                 _ => {
@@ -1590,7 +1613,22 @@ fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     };
     let mut status = 0;
     for name in names {
-        match find_command(&name, jobs, false).first() {
+        let mut found = find_command(&name, jobs, false);
+        if standard && matches!(found.first(), None | Some(Found::File(_))) && !name.contains('/') {
+            // -p: a program is looked for on the standard PATH.
+            found = find_standard(&name).map(Found::File).into_iter().collect();
+        }
+        // A program is written as an absolute path (./foo, or found by a relative $PATH entry).
+        if let Some(Found::File(path)) = found.first_mut()
+            && path.is_relative()
+            && let Ok(dir) = env::current_dir()
+        {
+            let rest = path
+                .components()
+                .filter(|part| *part != std::path::Component::CurDir);
+            *path = dir.join(rest.collect::<PathBuf>());
+        }
+        match found.first() {
             Some(found) => {
                 if !describe(&name, found, verbose) {
                     status = 1;

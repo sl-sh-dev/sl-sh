@@ -31,10 +31,17 @@ pub fn init_env() {
 /// $IFS when the shell starts: space, tab and newline.
 pub const DEFAULT_IFS: &str = " \t\n";
 
-/// Set the shell variables a shell starts with (after init_env): $IFS (POSIX 2.5.3).
+/// Set the shell variables a shell starts with (after init_env): $IFS and $OPTIND (POSIX 2.5.3).
 pub fn init_vars(jobs: &mut Jobs) {
     if env::var_os("IFS").is_none() {
         jobs.set_local_var("IFS".into(), DEFAULT_IFS.into());
+    }
+    // OPTIND starts at 1 (POSIX), even if the environment had another value.
+    if env::var_os("OPTIND").is_some() {
+        // Safety: startup, before the shell runs anything (one thread).
+        unsafe { env::set_var("OPTIND", "1") };
+    } else {
+        jobs.set_local_var("OPTIND".into(), "1".into());
     }
 }
 

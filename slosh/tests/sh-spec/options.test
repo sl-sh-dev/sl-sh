@@ -241,3 +241,12 @@ printf 'set -eo pipefail\nfalse | true\necho after\n' > e.sh
 $SH e.sh; echo "[$?]"
 ## skip: dash
 ## stdout: [1]
+
+#### set -v writes a dot file's lines to stderr
+printf 'echo in-file\n' > vf
+printf 'set -v\n. ./vf\n' > v.sh
+$SH v.sh 2>&1
+## stdout:
+. ./vf
+echo in-file
+in-file

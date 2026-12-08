@@ -74,3 +74,9 @@ case a in [[=a=]]) echo 3;; esac
 1
 2
 3
+
+#### a directory that can be read but not searched is globbed by name
+mkdir -p d/ns; : > d/ns/file; chmod a-x d/ns
+echo d/n*/f*e
+chmod a+x d/ns
+## stdout: d/ns/file

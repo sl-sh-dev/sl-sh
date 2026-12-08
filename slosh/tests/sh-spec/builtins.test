@@ -967,3 +967,21 @@ printf x >&- 2>/dev/null; echo "st=$?"
 ## stdout:
 st=1
 st=1
+
+#### command -p uses the standard PATH
+PATH=
+command -p cat </dev/null && echo ran
+command -pv cat | command -p grep -c '^/.*/cat$'
+## stdout:
+ran
+1
+
+#### command -v writes a program with a slash as an absolute path
+printf 'true\n' > prog; chmod +x prog
+command -v ./prog | grep -c "^/.*[^.]/prog$"
+## skip: dash bash
+## stdout: 1
+
+#### OPTIND starts as 1
+echo "$OPTIND"
+## stdout: 1
