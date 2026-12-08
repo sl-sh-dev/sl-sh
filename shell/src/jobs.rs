@@ -1,4 +1,5 @@
 use crate::builtins::sh_quote;
+use crate::options::{Opt, Options};
 use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
 use crate::posix::ast::Command;
 use std::collections::{HashMap, HashSet};
@@ -324,6 +325,10 @@ pub struct Jobs {
     getopts: (usize, usize),
     /// The last program run (run_program) was stopped by Jump::Abort (see take_aborted).
     aborted: bool,
+    /// The options set (`set -e`, ...).
+    options: Options,
+    /// How many command substitutions this process is in (for set -x's prefix).
+    substitutions: usize,
 }
 
 /// A variable's value before a function's `local` (or an assignment in front of a function
@@ -396,6 +401,8 @@ impl Jobs {
             nesting: 0,
             getopts: (1, 0),
             aborted: false,
+            options: Options::default(),
+            substitutions: 0,
         }
     }
 
@@ -613,6 +620,31 @@ impl Jobs {
     /// Start a jump (or clear it with None).
     pub fn set_jump(&mut self, jump: Option<Jump>) {
         self.jump = jump;
+    }
+
+    /// Now in a command substitution (in its child).
+    pub fn enter_substitution(&mut self) {
+        self.substitutions += 1;
+    }
+
+    /// How many command substitutions this process is in.
+    pub fn substitutions(&self) -> usize {
+        self.substitutions
+    }
+
+    /// Is the option on (`set -o`)?
+    pub fn option(&self, opt: Opt) -> bool {
+        self.options.get(opt)
+    }
+
+    /// The options (for `$-` and `set -o`).
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
+    /// Turn an option on or off (`set -e`, `set +e`).
+    pub fn set_option(&mut self, opt: Opt, on: bool) {
+        self.options.set(opt, on);
     }
 
     /// Was the last program run stopped by an error that ends a script (Jump::Abort: an

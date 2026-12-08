@@ -92,6 +92,16 @@ pub fn parse_first(
     result
 }
 
+/// Text to be expanded as a here-document body is (parameters, `$(...)`, `$((...))` and
+/// backslashes before `$`, `` ` `` and `\\`), such as `$PS4`.
+pub fn parse_expandable(text: &str) -> Result<Word> {
+    let mut parser = Parser::new(text, &|_| None, crate::lineno());
+    let parts = parser.dquoted(true)?;
+    let mut word = Word(vec![WordPart::DQuoted(parts)]);
+    parser.fill_heredocs_word(&mut word)?;
+    Ok(word)
+}
+
 /// parse_at, without making the line of an error the current one (it is returned) or printing
 /// warnings (they are added to warnings).
 fn parse_lines(

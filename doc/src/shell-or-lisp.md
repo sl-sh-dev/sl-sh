@@ -172,8 +172,13 @@ Shell commands follow POSIX sh, with a few bash extensions:
   not found` (for `-c`, its `$0`: `slosh: line 3: ...` without one). A `.` file's errors,
   and those of a function defined in one, name the file and its line. At the prompt messages
   start with `slosh:`, and `$LINENO` counts the lines typed.
-- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...: `set -e` says so but doesn't end
-  a script) and `trap`.
+- **Options** (`set -u`, `set +u`, `set -o nounset`, `set -o` to list them, `set +o` as
+  commands, `$-` for the letters on): `-a` (export what is set), `-C` (`>` doesn't overwrite
+  a file, `>|` does), `-f` (no pathname expansion), `-n` (read, don't run; not at the
+  prompt), `-u` (an unset parameter is an error, as `${x?}`), `-v` (write input as it is
+  read), `-x` (write each command after `$PS4`, as bash shows it). `-b`, `-h`, `-m`, `-o
+  ignoreeof`, `-o nolog` and `-o vi` are accepted and shown, and change nothing.
+- **Not yet:** `set -e`, `-o pipefail` and `trap`.
 
 ## Scripts, `-c` and piped input
 
@@ -199,7 +204,10 @@ Shell commands follow POSIX sh, with a few bash extensions:
   (a line starting with `(` is a subshell) or all Lisp.
 - **Options** work as in sh, so other programs can start slosh as they start sh or bash:
   `-c`, `-i`, `-l`/`--login`, `-s`, combined (`-lc`, `-ilc`) or after `-c` (`slosh -c -l
-  'cmd'`), and a login shell from a program name starting with `-`.
+  'cmd'`), and a login shell from a program name starting with `-`. `set`'s options can be
+  given too (`slosh -eu script`, `-o pipefail`, `+x`); `-v` and `-h` alone are still the
+  version and help, so verbose and hashall are `-o verbose`, `-o hashall` or in a group
+  (`-ev`).
 - **Lisp results are printed.** In both cases, a Lisp form that returns a value other than
   `nil` prints it, as at the prompt.
 - **The exit status** is that of the last shell command. A Lisp form that works leaves the

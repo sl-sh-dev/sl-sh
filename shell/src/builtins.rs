@@ -1064,10 +1064,10 @@ pub(crate) fn restore_var(jobs: &mut Jobs, saved: SavedVar) {
 }
 
 /// set: with no arguments, print the shell variables (and environment variables) so they can
-/// be read back.  `set [--] args` replaces the positional parameters.  Options (`-e`, `-o
-/// pipefail` ...) are not supported yet.
+/// be read back.  `set [--] args` replaces the positional parameters.  `set -e`, `set +e`,
+/// `set -o pipefail` ... turn options on and off (see crate::options).
 fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
-    let Some(first) = args.first() else {
+    if args.is_empty() {
         let mut vars: Vec<(String, String)> = env::vars_os()
             .chain(jobs.local_vars().map(|(k, v)| (k.clone(), v.clone())))
             .map(|(name, val)| {
@@ -1081,34 +1081,82 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             outln!("{name}={}", sh_quote(&val));
         }
         return 0;
-    };
-    let first = first.to_string_lossy();
-    let skip = match &*first {
-        // set - and set + alone change nothing.
-        "-" | "+" if args.len() == 1 => return 0,
-        // set + -- args: options go on after +, so -- ends them (after -, it is an argument).
-        "+" if args.get(1).is_some_and(|arg| arg == "--") => 2,
-        "--" | "-" | "+" => 1,
-        opt if opt.len() > 1 && (opt.starts_with('-') || opt.starts_with('+')) => {
-            // sh's options aren't done yet: say so, without ending a script that sets them.
-            if opt[1..].chars().all(|ch| "abCefhmnuvxo".contains(ch)) {
-                errln!(
-                    "{}: set: {opt}: options are not supported yet",
-                    crate::msg_prefix()
-                );
-            } else {
-                builtin_error("set", format!("{opt}: invalid option"));
+    }
+    // Options (-e, +e, -o name, +o name, combined: -eu, -eo pipefail), then the positional
+    // parameters if any follow (after --, -, or the first word that isn't an option).
+    let mut i = 0;
+    let mut params = None;
+    while let Some(arg) = args.get(i) {
+        let arg = arg.to_string_lossy().into_owned();
+        i += 1;
+        let on = match arg.chars().next() {
+            Some('-') => true,
+            Some('+') => false,
+            _ => {
+                params = Some(i - 1);
+                break;
             }
-            return 2;
+        };
+        match &*arg {
+            "--" => {
+                params = Some(i);
+                break;
+            }
+            // set - ends the options too (set - alone changes nothing).
+            "-" => {
+                if i < args.len() {
+                    params = Some(i);
+                }
+                break;
+            }
+            "+" => continue,
+            _ => {}
         }
-        _ => 0,
-    };
-    let positional = args[skip..]
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    jobs.replace_positional(positional);
+        for letter in arg[1..].chars() {
+            if letter == 'o' {
+                // -o name; -o alone lists the options (+o as commands that set them again).
+                let Some(name) = args.get(i) else {
+                    print_options(jobs, on);
+                    continue;
+                };
+                i += 1;
+                let name = name.to_string_lossy();
+                match crate::options::Opt::from_name(&name) {
+                    Some(opt) => jobs.set_option(opt, on),
+                    None => {
+                        builtin_error("set", format!("{name}: invalid option name"));
+                        return 2;
+                    }
+                }
+            } else if let Some(opt) = crate::options::Opt::from_letter(letter) {
+                jobs.set_option(opt, on);
+            } else {
+                let sign = if on { '-' } else { '+' };
+                builtin_error("set", format!("{sign}{letter}: invalid option"));
+                return 2;
+            }
+        }
+    }
+    if let Some(start) = params {
+        let positional = args[start..]
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        jobs.replace_positional(positional);
+    }
     0
+}
+
+/// set -o (on): each option and whether it is on, as bash shows them; set +o (not on): the
+/// commands that set them as they are.
+fn print_options(jobs: &Jobs, on: bool) {
+    for (name, set) in jobs.options().list() {
+        if on {
+            outln!("{name:<15}\t{}", if set { "on" } else { "off" });
+        } else {
+            outln!("set {}o {name}", if set { '-' } else { '+' });
+        }
+    }
 }
 
 /// shift [n]: drop the first n positional parameters (1 without n).
@@ -1468,7 +1516,7 @@ pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
         );
         return 1;
     }
-    let export = jobs.export_when_set(&key);
+    let export = jobs.export_when_set(&key) || jobs.option(crate::options::Opt::Allexport);
     var_changed(jobs, &key);
     if export || env::var_os(&key).is_some() {
         // Not also a shell variable (Lisp's set-env can leave one behind).

@@ -19,6 +19,7 @@ pub mod builtins;
 pub mod config;
 pub mod glob;
 pub mod jobs;
+pub mod options;
 pub mod platform;
 pub mod posix;
 pub mod run;

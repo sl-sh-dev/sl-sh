@@ -642,6 +642,13 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             set_shell_builtins(&mut env);
             env.unpause_gc();
         });
+        // Shell options from the command line (slosh -e script, -o pipefail).
+        SHELL_ENV.with(|jobs| {
+            let mut jobs = jobs.borrow_mut();
+            for (opt, on) in &config.options {
+                jobs.set_option(*opt, *on);
+            }
+        });
         let posix = config
             .script
             .as_deref()
@@ -758,6 +765,8 @@ fn run_shell_tty() -> i32 {
     SHELL_ENV.with(|jobs| {
         let mut jobs = jobs.borrow_mut();
         jobs.set_interactive(true);
+        // Job control (set -m) is on at the prompt.
+        jobs.set_option(shell::options::Opt::Monitor, true);
         jobs.cap_term();
     });
     let mut status = 0;
@@ -1072,6 +1081,9 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         if !unit.trim().is_empty() {
             let syntax_error;
             shell::set_lineno(unit_line);
+            if SHELL_ENV.with(|jobs| jobs.borrow().option(shell::options::Opt::Verbose)) {
+                shell::posix::exec::verbose(&unit);
+            }
             (status, syntax_error) = run_unit(unit.trim_end_matches(['\n', '\r']), status, mode);
             // As in sh, a syntax error or an error such as ${x?} ends a script.
             if syntax_error {

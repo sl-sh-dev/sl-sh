@@ -10,6 +10,10 @@
 pub trait Vars {
     fn get(&self, name: &str) -> Option<String>;
     fn set(&mut self, name: &str, value: i64) -> Result<(), String>;
+    /// set -u: reading an unset variable is an error.
+    fn nounset(&self) -> bool {
+        false
+    }
 }
 
 /// Evaluate an expression.  An empty expression is 0.
@@ -315,7 +319,11 @@ impl<'a> Parser<'a> {
         if !run {
             return Ok(0);
         }
-        let text = self.vars.get(name).unwrap_or_default();
+        let text = match self.vars.get(name) {
+            Some(text) => text,
+            None if self.vars.nounset() => return Err(format!("{name}: unbound variable")),
+            None => String::new(),
+        };
         let value = text.trim();
         // A constant, with at most one sign; anything else is an expression (--3 is 3).
         let (negative, digits) = match value.strip_prefix('-') {
