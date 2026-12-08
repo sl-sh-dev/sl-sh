@@ -767,10 +767,30 @@ impl Jobs {
             (Opt::Emacs, true) => self.options.set(Opt::Vi, false),
             _ => {}
         }
-        // set -m turns job control on or off, in a shell on a terminal (cap_term): elsewhere
-        // jobs taking the terminal would stop the shell (SIGTTOU).
-        if opt == Opt::Monitor && self.term_settings.is_some() {
-            self.job_control = on;
+        // set -m turns job control on or off, in a shell on a terminal (cap_term).  A script
+        // (or -c text) takes the terminal it is in the foreground of, as bash; without one
+        // job control stays off, as dash.  An interactive shell sets up its own (see
+        // crate::startup::interactive_tty).
+        if opt == Opt::Monitor {
+            if on && self.term_settings.is_none() && !self.interactive {
+                match Sys::foreground_terminal() {
+                    Some(terminal) => {
+                        Sys::keep_terminal(terminal);
+                        self.cap_term();
+                    }
+                    None => {
+                        errln!(
+                            "{}: can't access tty; job control turned off",
+                            crate::msg_prefix()
+                        );
+                        self.options.set(opt, false);
+                        return;
+                    }
+                }
+            }
+            if self.term_settings.is_some() {
+                self.job_control = on;
+            }
         }
     }
 
@@ -1108,7 +1128,7 @@ impl Jobs {
         // Move the shell back into the foreground.
         if let Some(term_settings) = &self.term_settings {
             // Restore terminal settings.
-            if let Err(err) = Sys::restore_terminal(term_settings, self.shell_pid) {
+            if let Err(err) = Sys::restore_terminal(term_settings) {
                 errln!("Error resetting shell terminal settings: {}", err);
             }
         }

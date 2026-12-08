@@ -79,6 +79,7 @@ extern "C" fn give_back_terminal() {
 /// 0, as in sh; its last pid is recorded (see Jobs::last_background_pid).
 pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32 {
     job.mark_running();
+    let mut interrupted = false;
     let status = if background {
         let last_pid = job.pids().last().map(|pid| pid.pid());
         let stealth = job.stealth();
@@ -96,6 +97,7 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
         let status = Sys::wait_job(&mut job).unwrap_or(0);
         if job.killed_by(nix::libc::SIGINT) {
             crate::signals::note_interrupt();
+            interrupted = true;
         }
         if job.status() == JobStatus::Stopped {
             let id = jobs.push_job(job);
@@ -108,6 +110,13 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
         status
     };
     jobs.restore_terminal();
+    // A script with job control (set -m) is not in its foreground job's process group, so
+    // Ctrl-C reached only the job: the shell acts as if it had reached it too (its INT trap
+    // runs, or it ends), as bash and dash.
+    if interrupted && jobs.job_control() && !jobs.interactive() {
+        // Safety: sending a signal to this process.
+        unsafe { nix::libc::kill(nix::libc::getpid(), nix::libc::SIGINT) };
+    }
     status
 }
 

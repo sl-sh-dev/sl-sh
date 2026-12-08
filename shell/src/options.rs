@@ -15,7 +15,8 @@ pub enum Opt {
     Noglob,
     /// -h: remember where commands are (accepted, no effect).
     Hashall,
-    /// -m: job control (on in an interactive shell).
+    /// -m: job control (on in an interactive shell; a script can turn it on if it has a
+    /// terminal, see Jobs::set_option).
     Monitor,
     /// -n: read commands without running them (a non-interactive shell).
     Noexec,

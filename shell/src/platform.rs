@@ -14,7 +14,7 @@ pub trait Platform {
     /// If terminal is a terminal then get it's term settings.
     fn get_term_settings(terminal: FileDesc) -> Result<TermSettings, io::Error>;
     /// Restore terminal settings and put the shell back into the foreground.
-    fn restore_terminal(term_settings: &TermSettings, shell_pid: Pid) -> Result<(), io::Error>;
+    fn restore_terminal(term_settings: &TermSettings) -> Result<(), io::Error>;
     /// Wait (stopped) until the shell is in terminal's foreground, at shell startup.  False if
     /// it can't be (not the controlling terminal): no job control then.
     fn terminal_foreground(terminal: FileDesc) -> bool;
@@ -29,6 +29,9 @@ pub trait Platform {
     fn keep_terminal(terminal: FileDesc);
     /// The shell's terminal (see keep_terminal; stdin before that).
     fn terminal() -> FileDesc;
+    /// stdin, or else stderr, if it is a terminal whose foreground process group is the
+    /// shell's: the terminal `set -m` in a script can use.
+    fn foreground_terminal() -> Option<FileDesc>;
     /// Return the input and output file descriptors for an anonymous pipe.
     fn anon_pipe() -> Result<(FileDesc, FileDesc), io::Error>;
     /// Close a raw file descriptor.

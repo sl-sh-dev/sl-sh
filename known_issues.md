@@ -44,9 +44,6 @@ design, a limitation, or open.
   a time. Changing the REPL touches its Lisp path. **Open.**
 - **`!` in `$PS1`** counts commands from 1, not from the history number.
   **Open**, cosmetic.
-- **`set -m` in a script does nothing**: only an interactive shell has job
-  control. A script's shell isn't a process group leader, and taking the
-  terminal back after a job would need SIGTTOU handled. **Open.**
 - **A trap doesn't run while the interactive shell waits at its prompt**: it
   runs when the next line has been read (a trapped signal while a command
   runs, or while a script waits for input, runs it at once). **Open.**

@@ -72,3 +72,11 @@ i=0
 while [ $i -lt 300 ]; do x=$(echo $i); (:) & wait; : | :; i=$((i+1)); done
 echo $x
 ## stdout: 299
+
+#### set -m without a terminal turns job control off and says so
+$SH -c 'set -m; case $- in *m*) echo on;; *) echo off;; esac' </dev/null 2>err | cat
+grep -c "job control turned off" err
+## stdout:
+off
+1
+## skip: bash

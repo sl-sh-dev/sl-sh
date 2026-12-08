@@ -42,16 +42,16 @@ impl Platform for Sys {
         Ok(UnixTermSettings(termios::tcgetattr(terminal)?))
     }
 
-    /// Restore terminal settings and put the shell back into the foreground.
-    fn restore_terminal(
-        term_settings: &UnixTermSettings,
-        shell_pid: UnixPid,
-    ) -> Result<(), io::Error> {
+    /// Restore terminal settings and put the shell's process group back into the foreground
+    /// (an interactive shell leads its own; a script with set -m stays in the one it started
+    /// in, as bash).
+    fn restore_terminal(term_settings: &UnixTermSettings) -> Result<(), io::Error> {
         let terminal = Self::terminal();
-        termios::tcsetattr(terminal, termios::SetArg::TCSANOW, &term_settings.0)?;
-        // XXX TODO- be more specific if the next line fails (ie only turn off tty if that is the error)?
-        unistd::tcsetpgrp(terminal, unistd::Pid::from_raw(shell_pid.0))?;
-        Ok(())
+        ttou_blocked(|| {
+            termios::tcsetattr(terminal, termios::SetArg::TCSANOW, &term_settings.0)?;
+            unistd::tcsetpgrp(terminal, unistd::getpgrp())?;
+            Ok(())
+        })
     }
 
     /// Wait until the shell's process group is the terminal's foreground one (shell startup):
@@ -138,6 +138,13 @@ impl Platform for Sys {
 
     fn terminal() -> UnixFileDesc {
         UnixFileDesc(TERMINAL.load(Ordering::Relaxed))
+    }
+
+    fn foreground_terminal() -> Option<UnixFileDesc> {
+        [libc::STDIN_FILENO, libc::STDERR_FILENO]
+            .into_iter()
+            .map(UnixFileDesc)
+            .find(|&fd| unistd::tcgetpgrp(fd) == Ok(unistd::getpgrp()))
     }
 
     /// Return the input and output file descriptors for an anonymous pipe.
@@ -317,14 +324,14 @@ impl Platform for Sys {
     ) -> Result<i32, io::Error> {
         let pgid = job.pgid();
         job.set_background(false);
-        unistd::tcsetpgrp(Self::terminal(), unistd::Pid::from_raw(pgid.0))?;
+        ttou_blocked(|| unistd::tcsetpgrp(Self::terminal(), unistd::Pid::from_raw(pgid.0)))?;
         if let JobStatus::Stopped = job.status() {
             signal::kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGCONT)?;
         }
         job.mark_running();
         let status = Self::wait_job(job).unwrap_or(0);
         if let Some(term_settings) = term_settings {
-            Self::restore_terminal(term_settings, job.shell_pid())?;
+            Self::restore_terminal(term_settings)?;
         }
         Ok(status)
     }
@@ -853,15 +860,28 @@ fn setup_group_term(pid: UnixPid, job: &Job) {
         if let Err(_err) = unistd::setpgid(pid, pgid) {
             // Ignore, do in parent and child.
         }
-        // Only a foreground job gets the terminal.
-        if !job.background()
-            && let Err(_err) = unistd::tcsetpgrp(Sys::terminal(), pgid)
-        {
-            // Ignore, do in parent and child.
+        // Only a foreground job gets the terminal.  (Ignore an error: this is done in both
+        // parent and child.)
+        if !job.background() {
+            let _ = ttou_blocked(|| unistd::tcsetpgrp(Sys::terminal(), pgid));
         }
     }
     // Without job control a child stays in the process group it was born in (the shell's, or a
     // subshell's), as in sh.
+}
+
+/// Run f with SIGTTOU blocked, so that a process outside the terminal's foreground process
+/// group may set the terminal's foreground group and settings instead of being stopped: a new
+/// job's child taking the terminal before the shell has given it, and a non-interactive shell
+/// with set -m (which doesn't ignore SIGTTOU) taking it back after a job.
+fn ttou_blocked<T>(f: impl FnOnce() -> T) -> T {
+    let mut ttou = signal::SigSet::empty();
+    ttou.add(Signal::SIGTTOU);
+    let mut old = signal::SigSet::empty();
+    let _ = signal::pthread_sigmask(signal::SigmaskHow::SIG_BLOCK, Some(&ttou), Some(&mut old));
+    let result = f();
+    let _ = signal::pthread_sigmask(signal::SigmaskHow::SIG_SETMASK, Some(&old), None);
+    result
 }
 
 fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {

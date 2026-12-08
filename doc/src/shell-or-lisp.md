@@ -179,8 +179,9 @@ Shell commands follow POSIX sh, with a few bash extensions:
   and subshells have it too, as bash), `-o pipefail` (a pipeline's status is that of its last
   command that failed). `-e` applies to Lisp's `(sh ...)` too: a command failing there exits
   slosh, as `exit` there does. `-o ignoreeof` makes Ctrl-D at the prompt
-  say to use `exit` (ten in a row still exit), and `-m` turns job control on and off at the
-  prompt (not in a script). `-b`, `-h`, `-o nolog` and `-o vi` are accepted and shown, and
+  say to use `exit` (ten in a row still exit), and `-m` turns job control on and off (in a
+  script too, as bash: each job then gets its own process group and a foreground one the
+  terminal; without a terminal it stays off, as dash). `-b`, `-h`, `-o nolog` and `-o vi` are accepted and shown, and
   change nothing.
 - **`trap 'command' INT TERM ...`** runs command when the shell gets one of the signals (a
   name, with or without `SIG`, in any case, or a number), and `trap 'command' EXIT` (or `0`)
