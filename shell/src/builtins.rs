@@ -1,4 +1,4 @@
-use crate::jobs::{JobStatus, Jobs};
+use crate::jobs::{JobStatus, Jobs, SavedVar};
 use crate::platform::{Platform, RLIM_INFINITY, RLimit, RLimitVals, Sys};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -487,17 +487,22 @@ fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 _ => options_done = true,
             }
         }
-        if !arg.to_str().is_some_and(is_var_name) {
+        if functions {
+            jobs.remove_function(&arg.to_string_lossy());
+        } else if !arg.to_str().is_some_and(is_var_name) {
             builtin_error(
                 "unset",
                 format!("`{}': not a valid identifier", arg.to_string_lossy()),
             );
             status = 1;
-        } else if !functions {
+        } else if jobs.get_env_or_local_var(&arg).is_some() {
             jobs.remove_local_var(&arg);
             unsafe {
                 env::remove_var(&arg);
             }
+        } else {
+            // As bash: with no variable of that name, a function goes.
+            jobs.remove_function(&arg.to_string_lossy());
         }
     }
     status
@@ -535,6 +540,98 @@ fn umask(mask_str: Option<OsString>) -> i32 {
             }
         }
     }
+}
+
+/// A variable's value now (shell and environment), to restore later (see restore_var).
+pub(crate) fn save_var(jobs: &Jobs, name: &str) -> SavedVar {
+    SavedVar {
+        name: name.into(),
+        local: jobs
+            .get_local_var(OsStr::new(name))
+            .map(OsStr::to_os_string),
+        env: env::var_os(name),
+    }
+}
+
+/// Put a variable back as save_var found it.
+pub(crate) fn restore_var(jobs: &mut Jobs, saved: SavedVar) {
+    match saved.local {
+        Some(value) => jobs.set_local_var(saved.name.clone(), value),
+        None => {
+            jobs.remove_local_var(&saved.name);
+        }
+    }
+    match saved.env {
+        Some(value) => unsafe { env::set_var(&saved.name, value) },
+        None => unsafe { env::remove_var(&saved.name) },
+    }
+}
+
+/// return [n]: leave the function (or `.` file) running, with status n (the last command's
+/// status without n).
+fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    if jobs.function_depth() == 0 && jobs.sourcing() == 0 {
+        builtin_error(
+            "return",
+            "can only `return' from a function or sourced script",
+        );
+        return 1;
+    }
+    let status = match args.as_slice() {
+        [] => jobs.last_status(),
+        [arg] => match arg.to_string_lossy().parse::<i64>() {
+            // As bash: the low 8 bits (return -1 is 255).
+            Ok(n) => (n & 0xff) as i32,
+            Err(_) => {
+                builtin_error(
+                    "return",
+                    format!("{}: numeric argument required", arg.to_string_lossy()),
+                );
+                2
+            }
+        },
+        _ => {
+            builtin_error("return", "too many arguments");
+            return 1;
+        }
+    };
+    jobs.set_jump(Some(crate::jobs::Jump::Return(status)));
+    status
+}
+
+/// local name[=value]...: make variables local to the function running (bash's and dash's
+/// `local`): their old values come back when it returns.  Without a value the variable is
+/// unset in the function, as in bash.
+fn local(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    if jobs.function_depth() == 0 {
+        builtin_error("local", "can only be used in a function");
+        return 1;
+    }
+    let mut status = 0;
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (&*arg, None),
+        };
+        if !is_var_name(name) {
+            builtin_error("local", format!("`{arg}': not a valid identifier"));
+            status = 1;
+            continue;
+        }
+        let saved = save_var(jobs, name);
+        jobs.save_local(saved);
+        match value {
+            Some(value) => {
+                set_var(jobs, name.into(), value.into());
+            }
+            None => {
+                jobs.remove_local_var(OsStr::new(name));
+                unsafe { env::remove_var(name) };
+            }
+        }
+    }
+    status
 }
 
 /// Set a shell variable (NAME=value).  If NAME is already exported, the exported value changes.
@@ -958,6 +1055,8 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         "false" => 1,
         "exit" => exit(args.collect(), jobs),
         "break" | "continue" => loop_jump(&name.to_string_lossy(), args.collect(), jobs),
+        "return" => return_builtin(args.collect(), jobs),
+        "local" => local(args.collect(), jobs),
         "cd" => cd(args.collect()),
         "fg" => fg(args.collect(), jobs),
         "bg" => bg(args.collect(), jobs),
@@ -1046,7 +1145,13 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// The names of the shell's built-in commands (the ones run_builtin runs).
 pub const BUILTIN_NAMES: &[&str] = &[
     ":", "alias", "bg", "break", "cd", "continue", "exit", "export", "false", "fg", "jobs", "kill",
-    "true", "ulimit", "umask", "unalias", "unset", "wait",
+    "local", "return", "true", "ulimit", "umask", "unalias", "unset", "wait",
+];
+
+/// POSIX's special built-ins (2.14), which a function can't replace.
+pub const POSIX_SPECIAL_BUILTINS: &[&str] = &[
+    "break", ":", "continue", ".", "eval", "exec", "exit", "export", "readonly", "return", "set",
+    "shift", "times", "trap", "unset",
 ];
 
 /// True if name would run something as a command: a built-in, a path to an executable file,

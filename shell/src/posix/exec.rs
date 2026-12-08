@@ -16,9 +16,12 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::rc::Rc;
 
 /// Special built-ins (2.14): assignments before them stay set.
-const SPECIAL_BUILTINS: &[&str] = &[":", "break", "continue", "exit", "export", "unset"];
+const SPECIAL_BUILTINS: &[&str] = &[
+    ":", "break", "continue", "exit", "export", "local", "return", "unset",
+];
 
 /// Parse text (substituting aliases) and run it.  Returns the exit status, or the syntax error
 /// (nothing is run then).
@@ -312,7 +315,9 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         return assign_only(assigns, &command.redirects, jobs);
     };
     let name = name.to_string_lossy();
-    if builtins::BUILTIN_NAMES.contains(&&*name) {
+    if let Some(function) = jobs.function(&name) {
+        call_function(&function, &argv, assigns, &command.redirects, jobs)
+    } else if builtins::BUILTIN_NAMES.contains(&&*name) {
         run_builtin_here(&argv, assigns, &command.redirects, jobs)
     } else {
         fork_and_wait(command, jobs, |jobs| {
@@ -382,6 +387,7 @@ fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
         })),
         CommandKind::For { name, words, body } => run_for(name, words.as_deref(), body, jobs),
         CommandKind::Case { word, arms } => run_case(word, arms, jobs),
+        CommandKind::FuncDef { name, body } => define_function(name, body, jobs),
         // ((expr)): 0 if the value is not 0, else 1.
         CommandKind::Arith(expr) => {
             arith_command(expr, jobs).map(|value| value.map_or(130, |value| i32::from(value == 0)))
@@ -430,7 +436,7 @@ fn run_loop(jobs: &mut Jobs, mut pass: impl FnMut(&mut Jobs) -> Option<i32>) -> 
                 break;
             }
             Some(Jump::Continue(_)) => jobs.set_jump(None),
-            Some(Jump::Interrupt) => break,
+            Some(Jump::Interrupt | Jump::Return(_)) => break,
         }
     }
     jobs.set_in_loop(false);
@@ -463,6 +469,68 @@ fn run_for(
         }
         Some(run_list(body, jobs))
     }))
+}
+
+/// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
+/// redefined.
+fn define_function(name: &str, body: &Command, jobs: &mut Jobs) -> Result<i32, String> {
+    if builtins::POSIX_SPECIAL_BUILTINS.contains(&name) {
+        return Err(format!("`{name}': is a special builtin"));
+    }
+    jobs.set_function(name.to_string(), Rc::new(body.clone()));
+    Ok(0)
+}
+
+/// Call a function: argv[0] is its name, the rest its arguments ($1 ...).  The assignments
+/// before it last while it runs, as do the call's redirections; the positional parameters,
+/// the loops running (break in the function doesn't leave them) and the variables it makes
+/// `local` are restored when it returns.  The status is that of `return n`, or of the body.
+fn call_function(
+    body: &Command,
+    argv: &[OsString],
+    assigns: &[Assign],
+    redirects: &[Redirect],
+    jobs: &mut Jobs,
+) -> i32 {
+    let mut old_vars = Vec::new();
+    let mut saved_fds = Vec::new();
+    let mut set_up = |jobs: &mut Jobs| {
+        for assign in assigns {
+            let value = expand_text(&assign.value, jobs)?;
+            old_vars.push(builtins::save_var(jobs, &assign.name));
+            builtins::set_var(jobs, assign.name.clone().into(), value.into());
+        }
+        apply_redirects(redirects, jobs, Some(&mut saved_fds))
+    };
+    let status = match set_up(jobs) {
+        Ok(()) => {
+            let args = argv[1..]
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let old_args = jobs.replace_positional(args);
+            let old_loops = jobs.replace_loop_depth(0);
+            jobs.push_frame();
+            // A ( ) body runs in a subshell, the others in this shell.
+            let mut status = run_command(body, jobs);
+            if let Some(Jump::Return(n)) = jobs.jump() {
+                jobs.set_jump(None);
+                status = n;
+            }
+            for var in jobs.pop_frame().into_iter().rev() {
+                builtins::restore_var(jobs, var);
+            }
+            jobs.replace_loop_depth(old_loops);
+            jobs.replace_positional(old_args);
+            status
+        }
+        Err(err) => expansion_failed(err, jobs),
+    };
+    restore_fds(saved_fds);
+    for var in old_vars.into_iter().rev() {
+        builtins::restore_var(jobs, var);
+    }
+    status
 }
 
 /// The value of the expression of a (( )) command or a for (( )), or None if Ctrl-C
@@ -556,6 +624,9 @@ fn exec_simple(
     }
     if argv.is_empty() {
         return jobs.take_subst_status().unwrap_or(0);
+    }
+    if let Some(function) = jobs.function(&argv[0].to_string_lossy()) {
+        return call_function(&function, argv, &[], &[], jobs);
     }
     if let Some(status) = run_builtin(argv, jobs) {
         return status;

@@ -1,7 +1,9 @@
 use crate::builtins::sh_quote;
 use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
+use crate::posix::ast::Command;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::rc::Rc;
 use std::{env, fmt};
 
 /// Status of a Job.
@@ -301,6 +303,22 @@ pub struct Jobs {
     loop_depth: usize,
     /// A jump out of the commands being run, waiting for the loop (or the top) to take it.
     jump: Option<Jump>,
+    /// Shell functions by name: the compound command (with its redirections) each runs.
+    functions: HashMap<String, Rc<Command>>,
+    /// One frame per function call running: the variables its `local` saved, to restore when
+    /// it returns.
+    frames: Vec<Vec<SavedVar>>,
+    /// How many `.` (source) files are running (`return` leaves one).
+    sourcing: usize,
+}
+
+/// A variable's value before a function's `local` (or an assignment in front of a function
+/// call) changed it: its shell value and its environment value.
+#[derive(Clone, Debug)]
+pub struct SavedVar {
+    pub name: OsString,
+    pub local: Option<OsString>,
+    pub env: Option<OsString>,
 }
 
 /// A jump out of the commands being run: the rest of each list is skipped until a loop (for
@@ -313,6 +331,8 @@ pub enum Jump {
     Continue(usize),
     /// Ctrl-C killed a foreground command: stop everything (an interactive shell).
     Interrupt,
+    /// `return n`: leave the function (or `.` file) running, with status n.
+    Return(i32),
 }
 
 impl Jobs {
@@ -341,12 +361,89 @@ impl Jobs {
             subst_status: None,
             loop_depth: 0,
             jump: None,
+            functions: HashMap::new(),
+            frames: Vec::new(),
+            sourcing: 0,
         }
     }
 
     /// How many loops are running.
     pub fn loop_depth(&self) -> usize {
         self.loop_depth
+    }
+
+    /// Set how many loops are running (a function call starts with none: break in a function
+    /// doesn't leave the caller's loop), returning the old count.
+    pub fn replace_loop_depth(&mut self, depth: usize) -> usize {
+        std::mem::replace(&mut self.loop_depth, depth)
+    }
+
+    /// The shell function called name, if there is one.
+    pub fn function(&self, name: &str) -> Option<Rc<Command>> {
+        self.functions.get(name).cloned()
+    }
+
+    /// Define (or redefine) a shell function.
+    pub fn set_function(&mut self, name: String, body: Rc<Command>) {
+        self.functions.insert(name, body);
+    }
+
+    /// Remove a shell function; true if there was one.
+    pub fn remove_function(&mut self, name: &str) -> bool {
+        self.functions.remove(name).is_some()
+    }
+
+    /// The shell functions, sorted by name.
+    pub fn functions(&self) -> Vec<(&String, &Rc<Command>)> {
+        let mut functions: Vec<_> = self.functions.iter().collect();
+        functions.sort_by(|a, b| a.0.cmp(b.0));
+        functions
+    }
+
+    /// How many function calls are running.
+    pub fn function_depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Start a function call's frame for its `local` variables.
+    pub fn push_frame(&mut self) {
+        self.frames.push(Vec::new());
+    }
+
+    /// End the innermost function call: the variables its `local` saved, to restore.
+    pub fn pop_frame(&mut self) -> Vec<SavedVar> {
+        self.frames.pop().unwrap_or_default()
+    }
+
+    /// Record a variable's old value in the innermost function call (once per call), so it is
+    /// restored when the call returns.  False if no function is running.
+    pub fn save_local(&mut self, saved: SavedVar) -> bool {
+        let Some(frame) = self.frames.last_mut() else {
+            return false;
+        };
+        if !frame.iter().any(|var| var.name == saved.name) {
+            frame.push(saved);
+        }
+        true
+    }
+
+    /// How many `.` files are running.
+    pub fn sourcing(&self) -> usize {
+        self.sourcing
+    }
+
+    /// Enter (true) or leave (false) a `.` file.
+    pub fn set_sourcing(&mut self, entering: bool) {
+        if entering {
+            self.sourcing += 1;
+        } else {
+            self.sourcing = self.sourcing.saturating_sub(1);
+        }
+    }
+
+    /// Replace the positional parameters (`$1` ...), returning the old ones.
+    pub fn replace_positional(&mut self, positional: Vec<String>) -> Vec<String> {
+        std::mem::replace(&mut self.positional, positional)
     }
 
     /// Enter (true) or leave (false) a loop.

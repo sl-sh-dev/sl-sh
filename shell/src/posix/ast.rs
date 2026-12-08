@@ -76,6 +76,9 @@ pub enum CommandKind {
     Case { word: Word, arms: Vec<CaseArm> },
     /// `(( expression ))` (bash): status 0 if the expression is not 0.
     Arith(Word),
+    /// `name() compound-command`: define a function (its body has the redirections written
+    /// after it).
+    FuncDef { name: String, body: Box<Command> },
     /// `for (( init; cond; step )); do body; done` (bash).
     ArithFor {
         init: Word,
@@ -108,7 +111,8 @@ impl CommandKind {
                 .collect(),
             CommandKind::Loop { cond, body, .. } => vec![cond, body],
             CommandKind::For { body, .. } | CommandKind::ArithFor { body, .. } => vec![body],
-            CommandKind::Arith(_) => Vec::new(),
+            // A function body is its own command (see parse's fill_heredocs_command).
+            CommandKind::Arith(_) | CommandKind::FuncDef { .. } => Vec::new(),
             CommandKind::Case { arms, .. } => arms.iter_mut().map(|arm| &mut arm.body).collect(),
         }
     }
@@ -359,6 +363,7 @@ fn write_compound(f: &mut Formatter<'_>, kind: &CommandKind) -> fmt::Result {
             }
             write!(f, "; do {} done", List(body))
         }
+        CommandKind::FuncDef { name, body } => write!(f, "{name}() {body}"),
         CommandKind::Arith(expr) => {
             f.write_str("((")?;
             write_arith(f, expr)?;

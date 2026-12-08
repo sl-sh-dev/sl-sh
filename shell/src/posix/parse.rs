@@ -95,9 +95,9 @@ fn is_name_char(ch: char) -> bool {
 
 /// The reserved words (2.4), recognized only where a command starts (and `in` and `do` where
 /// for and case expect them).
-const RESERVED: [&str; 15] = [
+const RESERVED: [&str; 16] = [
     "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "while", "until",
-    "for", "in",
+    "for", "in", "function",
 ];
 
 fn syntax_near(token: &str) -> ParseError {
@@ -306,6 +306,19 @@ impl<'a> Parser<'a> {
                 self.pos += word.chars().count();
                 self.compound(word)?
             }
+            // name() compound-command
+            _ if let Some((name, after)) = self.function_head() => {
+                self.pos = after;
+                let body = self.function_body()?;
+                return Ok(Command {
+                    kind: CommandKind::FuncDef {
+                        name,
+                        body: Box::new(body),
+                    },
+                    redirects: Vec::new(),
+                    text: self.text(start, self.pos),
+                });
+            }
             // (( expression )) (bash), unless it is a subshell in a subshell: ((a) | b).
             Some('(')
                 if self.peek_at(1) == Some('(')
@@ -411,6 +424,7 @@ impl<'a> Parser<'a> {
     /// The rest of a compound command after its first reserved word (2.9.4).
     fn compound(&mut self, word: &str) -> Result<CommandKind> {
         Ok(match word {
+            "function" => self.function_keyword()?,
             "{" => {
                 let body = self.body(&["}"])?;
                 self.expect("}")?;
@@ -453,6 +467,67 @@ impl<'a> Parser<'a> {
             "for" => self.for_loop()?,
             "case" => self.case()?,
             _ => return Err(syntax_near(word)),
+        })
+    }
+
+    /// `name ( )` here (a function definition): the name and where the `)` ends.  As bash,
+    /// any plain word without `=` is a name (`git-clean() { ...; }`).
+    fn function_head(&self) -> Option<(String, usize)> {
+        let end = self.plain_word_end()?;
+        let name = self.text(self.pos, end);
+        if name.contains('=') {
+            return None;
+        }
+        let mut at = end;
+        let skip_blanks = |at: &mut usize| {
+            while self.chars.get(*at).is_some_and(|ch| is_blank(*ch)) {
+                *at += 1;
+            }
+        };
+        skip_blanks(&mut at);
+        (self.chars.get(at) == Some(&'(')).then_some(())?;
+        at += 1;
+        skip_blanks(&mut at);
+        (self.chars.get(at) == Some(&')')).then_some(())?;
+        Some((name, at + 1))
+    }
+
+    /// A function's body (after any newlines): a compound command, with its redirections.
+    fn function_body(&mut self) -> Result<Command> {
+        self.skip_linebreaks()?;
+        match self.peek() {
+            None => return Err(ParseError::Incomplete),
+            Some('(') => {}
+            _ if matches!(
+                self.reserved_word(),
+                Some("{" | "if" | "while" | "until" | "for" | "case")
+            ) => {}
+            _ => return Err(syntax_near(&self.token())),
+        }
+        self.command()
+    }
+
+    /// `function name [()] compound-command` (bash) after the `function`.
+    fn function_keyword(&mut self) -> Result<CommandKind> {
+        self.skip_blanks();
+        let Some(end) = self.plain_word_end() else {
+            return match self.peek() {
+                None => Err(ParseError::Incomplete),
+                _ => Err(syntax_near(&self.token())),
+            };
+        };
+        let name = self.text(self.pos, end);
+        if name.contains('=') || RESERVED.contains(&name.as_str()) {
+            return Err(syntax_near(&name));
+        }
+        match self.function_head() {
+            Some((_, after)) => self.pos = after,
+            None => self.pos = end,
+        }
+        let body = self.function_body()?;
+        Ok(CommandKind::FuncDef {
+            name,
+            body: Box::new(body),
         })
     }
 
@@ -1353,26 +1428,34 @@ impl<'a> Parser<'a> {
                 .chain(item.and_or.rest.iter_mut().map(|(_, p)| p));
             for pipeline in pipelines {
                 for command in &mut pipeline.commands {
-                    for redirect in &mut command.redirects {
-                        if matches!(redirect.op, RedirOp::HereDoc | RedirOp::HereDocTabs)
-                            && let Some(id) = redirect.target.as_literal()
-                            && let Ok(id) = id.parse::<usize>()
-                        {
-                            redirect.target = self
-                                .bodies
-                                .get_mut(id)
-                                .and_then(Option::take)
-                                .ok_or(ParseError::Incomplete)?;
-                        }
-                    }
-                    for program in command.kind.programs_mut() {
-                        self.fill_heredocs_program(program)?;
-                    }
-                    for word in command_words(command) {
-                        self.fill_heredocs_word(word)?;
-                    }
+                    self.fill_heredocs_command(command)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn fill_heredocs_command(&mut self, command: &mut Command) -> Result<()> {
+        for redirect in &mut command.redirects {
+            if matches!(redirect.op, RedirOp::HereDoc | RedirOp::HereDocTabs)
+                && let Some(id) = redirect.target.as_literal()
+                && let Ok(id) = id.parse::<usize>()
+            {
+                redirect.target = self
+                    .bodies
+                    .get_mut(id)
+                    .and_then(Option::take)
+                    .ok_or(ParseError::Incomplete)?;
+            }
+        }
+        for program in command.kind.programs_mut() {
+            self.fill_heredocs_program(program)?;
+        }
+        for word in command_words(command) {
+            self.fill_heredocs_word(word)?;
+        }
+        if let CommandKind::FuncDef { body, .. } = &mut command.kind {
+            self.fill_heredocs_command(body)?;
         }
         Ok(())
     }
@@ -1666,6 +1749,46 @@ mod tests {
             error("for ((a; b; c; d)); do b; done"),
             ParseError::Syntax(_)
         ));
+    }
+
+    #[test]
+    fn functions() {
+        check("f() { echo a; }", "f() { echo a; }");
+        check("f ( ) {\n echo a\n}", "f() { echo a; }");
+        check("f()\n{ a; } >out 2>&1", "f() { a; } >out 2>&1");
+        check("f() (a)", "f() (a)");
+        check("f() if a; then b; fi", "f() if a; then b; fi");
+        check("function g { a; }", "g() { a; }");
+        check("function g() { a; }", "g() { a; }");
+        check(
+            "git-clean() { a; }; git-clean",
+            "git-clean() { a; }; git-clean",
+        );
+        check("echo function", "echo function");
+        check("a=b", "a=b");
+        // A here-document in a function body.
+        let program = parse("f() { cat <<E; }\nbody\nE\n", &no_aliases).unwrap();
+        let CommandKind::FuncDef { body, .. } = &program.0[0].and_or.first.commands[0].kind else {
+            panic!("not a function");
+        };
+        let CommandKind::Group(group) = &body.kind else {
+            panic!("not a group");
+        };
+        let target = &group.0[0].and_or.first.commands[0].redirects[0].target;
+        assert_eq!(target.to_string(), "\"body\n\"");
+        for input in [
+            "f()",
+            "f() {",
+            "f()\n",
+            "function",
+            "function g",
+            "f() { a; } |",
+        ] {
+            assert_eq!(error(input), ParseError::Incomplete, "{input:?}");
+        }
+        for input in ["f() echo a", "f() }", "function {", "function if { a; }"] {
+            assert!(matches!(error(input), ParseError::Syntax(_)), "{input:?}");
+        }
     }
 
     #[test]
