@@ -43,6 +43,20 @@ impl NewlineRule for NewlineForBackSlashAndSlShSyntaxRule {
     }
 }
 
+/// POSIX first (see make_posix_editor_rules): Enter runs the buffer when it is a complete shell
+/// command, `(` included (a subshell, not Lisp).
+pub struct PosixNewlineRule {}
+
+impl NewlineRule for PosixNewlineRule {
+    fn evaluate_on_newline(&self, buf: &Buffer) -> bool {
+        let text = buf.range_graphemes_all().slice();
+        // Trailing blanks matter ("ls \ " is complete).
+        text.trim().is_empty()
+            || shell::posix::completeness(text.trim_start())
+                != shell::posix::Completeness::Incomplete
+    }
+}
+
 pub struct LinerWordDividerRule {}
 
 impl WordDivideRule for LinerWordDividerRule {
@@ -57,6 +71,14 @@ pub fn make_editor_rules() -> Box<dyn EditorRules> {
         NewlineForBackSlashAndSlShSyntaxRule {},
     );
     Box::new(editor_rules)
+}
+
+/// The editor rules of POSIX-first mode: Enter goes by shell syntax only.
+pub fn make_posix_editor_rules() -> Box<dyn EditorRules> {
+    Box::new(DefaultEditorRules::custom(
+        LinerWordDividerRule {},
+        PosixNewlineRule {},
+    ))
 }
 
 #[cfg(test)]

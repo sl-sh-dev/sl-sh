@@ -1162,7 +1162,7 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// set -o (on): each option and whether it is on, as bash shows them; set +o (not on): the
 /// commands that set them as they are.
-fn print_options(jobs: &Jobs, on: bool) {
+pub fn print_options(jobs: &Jobs, on: bool) {
     for (name, set) in jobs.options().list() {
         if on {
             outln!("{name:<15}\t{}", if set { "on" } else { "off" });
@@ -1606,7 +1606,7 @@ fn lossy_args(args: Vec<OsString>) -> Vec<String> {
 /// fg [job], as in bash: continue the job (the current one by default) in the foreground and
 /// wait for it.  Returns its exit status.
 fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
-    if !jobs.interactive() {
+    if !jobs.job_control() {
         builtin_error("fg", "no job control");
         return 1;
     }
@@ -1662,7 +1662,7 @@ fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// bg [job...], as in bash: continue stopped jobs (the current one by default) in the
 /// background.
 fn bg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
-    if !jobs.interactive() {
+    if !jobs.job_control() {
         builtin_error("bg", "no job control");
         return 1;
     }

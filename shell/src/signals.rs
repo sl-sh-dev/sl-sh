@@ -17,8 +17,34 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static KEEP_IGNORED: AtomicU64 = AtomicU64::new(0);
 
 /// Signals (a bit per number) that were ignored when the shell started: a non-interactive
-/// shell can't trap them (POSIX trap).
+/// shell can't trap them (POSIX trap).  Cleared when the shell is interactive (see
+/// forget_entry_ignored), which can.
 static ENTRY_IGNORED: AtomicU64 = AtomicU64::new(0);
+
+/// Signals (a bit per number) that were ignored when the shell started, kept as it was (see
+/// ignored_at_startup).
+static STARTUP_IGNORED: AtomicU64 = AtomicU64::new(0);
+
+/// Was SIGPIPE ignored when the program started (see record_sigpipe)?
+static SIGPIPE_IGNORED: AtomicBool = AtomicBool::new(false);
+
+/// Record how SIGPIPE was handled when the program started, before the Rust runtime ignores
+/// it (it does so in main, after a program's initializers run).  Run as an initializer: a
+/// function in the platform's list of them.
+extern "C" fn record_sigpipe() {
+    let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    let ignored = unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut old) } == 0
+        && old.sa_sigaction == libc::SIG_IGN;
+    SIGPIPE_IGNORED.store(ignored, Ordering::Relaxed);
+}
+
+#[used]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android", target_os = "freebsd"),
+    unsafe(link_section = ".init_array")
+)]
+#[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+static RECORD_SIGPIPE: extern "C" fn() = record_sigpipe;
 
 /// Signals with a trap command: the shell's handler (trap_handle) is installed, and is reset in
 /// a child.
@@ -49,27 +75,53 @@ pub const CHILD_SIGNALS: [Signal; 9] = [
 ];
 
 /// Record which signals were ignored when the shell started, so its commands keep them ignored
-/// (as sh does).  Call first thing, before the shell sets up its own signals.  SIGPIPE is left
-/// out: the Rust runtime ignores it before main.
+/// (as sh does).  Call first thing, before the shell sets up its own signals.  SIGPIPE, which
+/// the Rust runtime ignores before main, is as record_sigpipe found it.
 pub fn save_startup_signals() {
+    // (Using the initializer keeps it in the program on every platform's linker.)
+    let pipe_ignored = std::hint::black_box(RECORD_SIGPIPE) as usize != 0
+        && SIGPIPE_IGNORED.load(Ordering::Relaxed);
     for sig in Signal::iterator() {
-        if matches!(sig, Signal::SIGPIPE | Signal::SIGKILL | Signal::SIGSTOP) {
+        if matches!(sig, Signal::SIGKILL | Signal::SIGSTOP) {
             continue;
         }
-        let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
-        let ignored = unsafe { libc::sigaction(sig as libc::c_int, std::ptr::null(), &mut old) }
-            == 0
-            && old.sa_sigaction == libc::SIG_IGN;
+        let ignored = if sig == Signal::SIGPIPE {
+            pipe_ignored
+        } else {
+            let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            let found = unsafe { libc::sigaction(sig as libc::c_int, std::ptr::null(), &mut old) };
+            found == 0 && old.sa_sigaction == libc::SIG_IGN
+        };
         if ignored {
             keep_ignored(sig);
             ENTRY_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
+            STARTUP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
         }
     }
 }
 
-/// Was sig ignored when the shell started?
+/// Was sig ignored when the shell started, as a non-interactive shell must leave it?
 pub fn ignored_on_entry(sig: i32) -> bool {
     ENTRY_IGNORED.load(Ordering::Relaxed) & bit(sig) != 0
+}
+
+/// Was sig ignored when the shell started (even if the shell is interactive)?
+pub fn ignored_at_startup(sig: i32) -> bool {
+    STARTUP_IGNORED.load(Ordering::Relaxed) & bit(sig) != 0
+}
+
+/// The shell is interactive: it can trap signals that were ignored when it started, and so
+/// can its subshells (POSIX trap).  What it runs still gets them ignored until a trap
+/// changes them.
+pub fn forget_entry_ignored() {
+    ENTRY_IGNORED.store(0, Ordering::Relaxed);
+}
+
+/// The default action of a signal, as signal_action gives an action.
+pub fn default_action() -> libc::sigaction {
+    let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    action.sa_sigaction = libc::SIG_DFL;
+    action
 }
 
 /// Keep sig ignored in children (on), or not.  Only the record: see keep_ignored.
@@ -208,6 +260,21 @@ pub fn keep_ignored(sig: Signal) {
     KEEP_IGNORED.fetch_or(1 << sig as u32, Ordering::Relaxed);
 }
 
+/// Signals (a bit per number) the shell ignores because it is an asynchronous list without job
+/// control (SIGINT and SIGQUIT): trap - there gives the default action (POSIX 2.11).
+static ASYNC_IGNORED: AtomicU64 = AtomicU64::new(0);
+
+/// Ignore sig, and keep it ignored in children, for an asynchronous list (see ASYNC_IGNORED).
+pub fn async_ignore(sig: Signal) {
+    keep_ignored(sig);
+    ASYNC_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
+}
+
+/// Is sig ignored because this is an asynchronous list (see async_ignore)?
+pub fn async_ignored(sig: i32) -> bool {
+    ASYNC_IGNORED.load(Ordering::Relaxed) & bit(sig) != 0
+}
+
 /// Should sig stay ignored in a child (see keep_ignored)?
 pub fn kept_ignored(sig: Signal) -> bool {
     KEEP_IGNORED.load(Ordering::Relaxed) & (1 << sig as u32) != 0
@@ -242,6 +309,8 @@ pub fn mask_signals() {
         // Do not ignore SIGINT because we want the thread below to handle it (block it instead).
         //signal::signal(Signal::SIGINT, SigHandler::SigIgn).unwrap();
         signal::signal(Signal::SIGQUIT, SigHandler::SigIgn).unwrap();
+        // An interactive shell is not killed by SIGTERM (POSIX), as bash and dash.
+        signal::signal(Signal::SIGTERM, SigHandler::SigIgn).unwrap();
         signal::signal(Signal::SIGTSTP, SigHandler::SigIgn).unwrap();
         signal::signal(Signal::SIGTTIN, SigHandler::SigIgn).unwrap();
         signal::signal(Signal::SIGTTOU, SigHandler::SigIgn).unwrap();

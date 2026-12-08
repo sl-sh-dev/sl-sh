@@ -223,11 +223,21 @@ Shell commands follow POSIX sh, with a few bash extensions:
 - **`--posix` and `--lisp`** make `-c`'s text, piped input or a script all shell commands
   (a line starting with `(` is a subshell) or all Lisp.
 - **Options** work as in sh, so other programs can start slosh as they start sh or bash:
-  `-c`, `-i`, `-l`/`--login`, `-s`, combined (`-lc`, `-ilc`) or after `-c` (`slosh -c -l
-  'cmd'`), and a login shell from a program name starting with `-`. `set`'s options can be
-  given too (`slosh -eu script`, `-o pipefail`, `+x`); `-v` and `-h` alone are still the
-  version and help, so verbose and hashall are `-o verbose`, `-o hashall` or in a group
-  (`-ev`).
+  `-c` (or `+c`), `-i` (`+i`), `-l`/`--login`, `-s`, combined (`-lc`, `-ilc`) or after `-c`
+  (`slosh -c -l 'cmd'`), `-` or `--` to end them, and a login shell from a program name
+  starting with `-`. `set`'s options can be given too (`slosh -eu script`, `-o pipefail`,
+  `+x`, `-v`, `-h`); `-o` or `+o` alone lists them. The version and help are `--version`
+  and `--help`.
+- **`-i` without a terminal** (`cmd | slosh -i`) is an interactive shell that reads its
+  commands from stdin: an error doesn't end it, SIGINT, SIGTERM and SIGQUIT don't kill it,
+  and in POSIX-first mode it writes `$PS1` and `$PS2` to stderr before each line, as `sh -i`.
+- **The last command of `-c`'s text, of a `$(...)` or of a subshell replaces the shell**
+  instead of being forked, as in bash and dash (`slosh -c 'cmd'` is one process). Not when a
+  trap is set: it still has to run.
+- **SIGPIPE** ends a shell that writes to a pipe nobody reads, as it does sh (`slosh -c 'while
+  :; do umask; done' | head -1` stops), unless it was ignored when slosh started. Not the
+  Lisp REPL or Lisp scripts, where a closed pipe is an error to handle.
+- **`$PATH`**, if slosh starts without one, is set to the usual places.
 - **Lisp results are printed.** In both cases, a Lisp form that returns a value other than
   `nil` prints it, as at the prompt.
 - **The exit status** is that of the last shell command. A Lisp form that works leaves the
@@ -241,7 +251,18 @@ Shell commands follow POSIX sh, with a few bash extensions:
   there for the next), without `init.slosh`, with `$0` its name and its operands `$1` ...; a
   missing script is status 127, a directory 126. As in sh, the end of the script ends an
   unfinished here-document (with a warning), and a `\` at the very end is itself. Lisp
-  scripts load `init.slosh` first, as before.
+  scripts load `init.slosh` first, as before. A login shell (`-l`) reads `/etc/profile` and
+  `~/.profile` before a POSIX script, and `-i` the file `$ENV` names, as sh.
+- **POSIX-first mode.** Started as `sh` (a link named `sh`, or `-sh` for a login shell), or
+  with `--posix` and no script, slosh is a POSIX shell first:
+  - No `init.slosh`. A login shell reads `/etc/profile` then `~/.profile`, and an
+    interactive one the file `$ENV` names (after parameter expansion), as sh.
+  - The prompt is `$PS1` (expanded; default `$ `, `# ` for root; a `!` in it is the history
+    number, `!!` a `!`). Every line typed is a shell command, so `(` starts a subshell. The
+    editor has no continuation prompt (`$PS2`) yet: liner indents the lines that follow.
+  - `-c`'s text and piped input are shell commands.
+  - Lisp scripts still run as Lisp (a `#!` line naming slosh, or a name ending in `.slosh`);
+    any other script is POSIX.
 - **`(sh-source "file" arg ...)`** runs a POSIX shell file from Lisp in this shell, as `.`
   does: its variables, functions, aliases and `cd` stay, and the args are `$1` ... while it
   runs. It returns the status of its last command (a `return` in it ends it). An error that

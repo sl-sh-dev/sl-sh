@@ -165,7 +165,7 @@ impl Platform for Sys {
         // A child of an interactive shell without job control (a command substitution) is in
         // the shell's process group, which has the terminal: Ctrl-Z must not stop it (the
         // shell, waiting for it, could never continue it), so it ignores the stop signals.
-        let ignore_stops = jobs.interactive() && !job.interactive();
+        let ignore_stops = jobs.job_control() && !job.interactive();
         crate::signals::block_trapped(true);
         let pid = unsafe { cvt(libc::fork()) };
         if !matches!(pid, Ok(0)) {
@@ -188,6 +188,7 @@ impl Platform for Sys {
             // The shell's copy of the terminal was closed; a child has no job control.
             TERMINAL.store(libc::STDIN_FILENO, Ordering::Relaxed);
             jobs.set_interactive(false);
+            jobs.set_job_control(false);
             jobs.set_no_tty();
             let status = child(jobs);
             // A subshell that ends runs its EXIT trap.
