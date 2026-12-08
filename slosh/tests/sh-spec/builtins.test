@@ -1012,3 +1012,33 @@ printf -- '-%s\n' a
 ## stdout:
 st=2
 -a
+
+#### cd doesn't trust a $PWD that was assigned
+mkdir -p base/a; cd base
+PWD=/usr; cd a; echo "st=$? ${PWD##*/}"
+## stdout: st=0 a
+
+#### CDPATH is searched for a name starting with a dot
+mkdir -p cp/.hid
+CDPATH=$PWD/cp; cd .hid >/dev/null; echo "${PWD##*/}"
+## stdout: .hid
+
+#### a function named command runs in pipelines and background jobs too
+command() { echo "fn:$*"; }
+command true | cat
+command true & wait
+## stdout:
+fn:true
+fn:true
+
+#### export NAME=$x isn't split in a pipeline either
+x='1 b=2 -3'; export a=$x | cat; echo "st=$?"
+## stdout: st=0
+
+#### printf: a negative * precision is none; * out of range is an error
+printf '%.*f|%.*d|%.*s|\n' -1 3.5 -3 5 -1 abc
+printf '%*s|\n' 99999999999999999999 x 2>/dev/null; echo "st=$?"
+## stdout:
+3.500000|5|abc|
+x|
+st=1

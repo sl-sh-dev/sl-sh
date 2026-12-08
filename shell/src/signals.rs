@@ -116,6 +116,18 @@ pub fn save_startup_signals() {
             STARTUP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
         }
     }
+    // Signals nix has no name for (Linux's real-time ones), by number.  Ignored ones stay so
+    // in children (an ignored signal stays ignored across fork and exec).
+    for sig in (1..=64).filter(|&sig| Signal::try_from(sig).is_err()) {
+        let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        // Safety: old is a valid sigaction to fill in; an invalid number just fails.
+        let found = unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) };
+        if found == 0 && old.sa_sigaction == libc::SIG_IGN {
+            set_kept_ignored(sig, true);
+            ENTRY_IGNORED.fetch_or(bit(sig), Ordering::Relaxed);
+            STARTUP_IGNORED.fetch_or(bit(sig), Ordering::Relaxed);
+        }
+    }
     forward_sent_faults();
 }
 

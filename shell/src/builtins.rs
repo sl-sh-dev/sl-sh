@@ -397,9 +397,19 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>) -> i32 {
         }
     };
     // Where the shell is: $PWD (even if that directory was removed), else the physical one.
+    // $PWD if it names the current directory (a script can assign it), or if that can't be
+    // looked at (it was removed: cd .. still works from there).
     let old_pwd = cd_var(jobs, "PWD")
         .map(PathBuf::from)
         .filter(|pwd| pwd.is_absolute())
+        .filter(|pwd| {
+            use std::os::unix::fs::MetadataExt;
+            match (std::fs::metadata("."), std::fs::metadata(pwd)) {
+                (Ok(dot), Ok(named)) => dot.dev() == named.dev() && dot.ino() == named.ino(),
+                (Err(_), _) => true,
+                (Ok(_), Err(_)) => false,
+            }
+        })
         .or_else(|| env::current_dir().ok());
     let (result, new_pwd) = if physical {
         (env::set_current_dir(&target), None)
@@ -449,7 +459,6 @@ fn cdpath_dir(dir: &Path, jobs: Option<&Jobs>) -> Option<(PathBuf, bool)> {
             dir.components().next(),
             Some(Component::CurDir | Component::ParentDir)
         )
-        || dir.as_os_str().as_bytes().starts_with(b".")
     {
         return None;
     }

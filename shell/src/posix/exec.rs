@@ -920,7 +920,7 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
     match &command.kind {
         CommandKind::Simple { assigns, words } => {
             jobs.take_subst_status();
-            match expand_words(words, jobs) {
+            match expand_command_words(words, jobs) {
                 Ok(argv) => {
                     let redirects = (&command.redirects[..], None);
                     exec_simple(&argv, assigns, redirects, jobs, false, false)
@@ -1349,7 +1349,13 @@ fn exec_simple(
     if let Err(err) = apply_redirects_with(redirects, targets, jobs, None) {
         return report(err);
     }
-    let (skip, prefixed, standard) = command_prefix(argv);
+    // (A function named command replaces the built-in.)
+    let (skip, prefixed, standard) = match argv.first() {
+        Some(name) if name == "command" && !no_functions && jobs.function("command").is_some() => {
+            (0, false, false)
+        }
+        _ => command_prefix(argv),
+    };
     no_functions |= prefixed;
     let mut argv = &argv[skip..];
     // command -p: a program is looked for on the standard PATH, not $PATH.

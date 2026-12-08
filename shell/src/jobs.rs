@@ -726,7 +726,6 @@ impl Jobs {
         self.options
     }
 
-    /// Turn an option on or off (`set -e`, `set +e`).
     /// The programs `hash` remembered, by name.
     pub fn hashed(&self) -> &BTreeMap<String, std::path::PathBuf> {
         &self.hashed
@@ -736,6 +735,7 @@ impl Jobs {
         &mut self.hashed
     }
 
+    /// Turn an option on or off (`set -e`, `set +e`).
     pub fn set_option(&mut self, opt: Opt, on: bool) {
         self.options.set(opt, on);
         // One line editing mode at a time.

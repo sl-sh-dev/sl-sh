@@ -180,10 +180,11 @@ impl Operands<'_> {
     /// as an i64's bits.  An argument that isn't all a number is an error (status 1) but what
     /// it starts with is used; one out of range is the nearest value, also an error.
     fn integer(&mut self, unsigned: bool) -> i64 {
-        let text = String::from_utf8_lossy(self.text()).into_owned();
-        if let Some(rest) = text.strip_prefix(['\'', '"']) {
-            return rest.chars().next().map_or(0, |ch| ch as i64);
+        let raw = self.text();
+        if let Some(code) = quoted_char(raw) {
+            return code;
         }
+        let text = String::from_utf8_lossy(raw).into_owned();
         if text.is_empty() {
             return 0;
         }
@@ -241,17 +242,23 @@ impl Operands<'_> {
 
     /// A floating point argument (or 'c).
     fn float(&mut self) -> f64 {
-        let text = String::from_utf8_lossy(self.text()).into_owned();
-        if let Some(rest) = text.strip_prefix(['\'', '"']) {
-            return rest.chars().next().map_or(0.0, |ch| ch as u32 as f64);
+        let raw = self.text();
+        if let Some(code) = quoted_char(raw) {
+            return code as f64;
         }
+        let text = String::from_utf8_lossy(raw).into_owned();
         if text.is_empty() {
             return 0.0;
         }
         let c_text = CString::new(text.clone()).unwrap_or_default();
         let mut end: *mut libc::c_char = std::ptr::null_mut();
+        nix::errno::Errno::clear();
         // Safety: c_text is a valid C string; end points into it.
         let value = unsafe { libc::strtod(c_text.as_ptr(), &mut end) };
+        if nix::errno::Errno::last() == nix::errno::Errno::ERANGE {
+            crate::builtins::builtin_error("printf", format!("{text}: Result too large"));
+            self.status = 1;
+        }
         let used = end as usize - c_text.as_ptr() as usize;
         if used < text.len() {
             let what = if used == 0 {
@@ -263,6 +270,14 @@ impl Operands<'_> {
             self.status = 1;
         }
         value
+    }
+}
+
+/// A number argument written 'c (or "c): the code of its first byte, as dash.
+fn quoted_char(arg: &[u8]) -> Option<i64> {
+    match arg {
+        [b'\'' | b'"', rest @ ..] => Some(rest.first().map_or(0, |&b| i64::from(b))),
+        _ => None,
     }
 }
 
@@ -302,22 +317,42 @@ fn format_once(format: &[u8], operands: &mut Operands, out: &mut Vec<u8>) -> Res
             spec.push(flag as char);
             i += 1;
         }
-        let number = |i: &mut usize, spec: &mut String, operands: &mut Operands| {
+        // A width or precision: digits, or * for the next argument (an int: a value out of its
+        // range is an error, as bash, and no width).
+        let number = |i: &mut usize, operands: &mut Operands| -> Result<Option<i32>, String> {
             if format.get(*i) == Some(&b'*') {
                 *i += 1;
-                spec.push_str(&operands.integer(false).to_string());
-            } else {
-                while let Some(&digit @ b'0'..=b'9') = format.get(*i) {
-                    spec.push(digit as char);
-                    *i += 1;
-                }
+                let value = operands.integer(false);
+                return Ok(i32::try_from(value).ok().or_else(|| {
+                    crate::builtins::builtin_error("printf", format!("{value}: Result too large"));
+                    operands.status = 1;
+                    None
+                }));
             }
+            let from = *i;
+            while format.get(*i).is_some_and(u8::is_ascii_digit) {
+                *i += 1;
+            }
+            if from == *i {
+                return Ok(None);
+            }
+            let digits = String::from_utf8_lossy(&format[from..*i]).into_owned();
+            digits
+                .parse::<i32>()
+                .map(Some)
+                .map_err(|_| format!("{digits}: Result too large"))
         };
-        number(&mut i, &mut spec, operands);
+        if let Some(width) = number(&mut i, operands)? {
+            spec.push_str(&width.to_string());
+        }
         if format.get(i) == Some(&b'.') {
-            spec.push('.');
             i += 1;
-            number(&mut i, &mut spec, operands);
+            match number(&mut i, operands)? {
+                // A negative precision is as if there were none.
+                Some(precision) if precision < 0 => {}
+                Some(precision) => spec.push_str(&format!(".{precision}")),
+                None => spec.push('.'),
+            }
         }
         // Length modifiers (as in C) mean nothing here.
         while matches!(format.get(i), Some(b'h' | b'l' | b'L' | b'j' | b'z' | b't')) {
@@ -329,21 +364,26 @@ fn format_once(format: &[u8], operands: &mut Operands, out: &mut Vec<u8>) -> Res
                 String::from_utf8_lossy(&format[start..])
             ));
         };
+        // The directive, for an error: up to the conversion if it is a letter.
+        let directive = String::from_utf8_lossy(
+            &format[start..i + usize::from(conversion.is_ascii_alphanumeric())],
+        )
+        .into_owned();
         i += 1;
         match conversion {
             b'd' | b'i' => {
                 let value = operands.integer(false);
-                out.extend(c_format(&format!("{spec}lld"), Arg::Int(value)));
+                out.extend(c_format(&format!("{spec}lld"), Arg::Int(value))?);
             }
             b'o' | b'u' | b'x' | b'X' => {
                 let value = operands.integer(true);
                 let spec = format!("{spec}ll{}", conversion as char);
-                out.extend(c_format(&spec, Arg::Int(value)));
+                out.extend(c_format(&spec, Arg::Int(value))?);
             }
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
                 let value = operands.float();
                 let spec = format!("{spec}{}", conversion as char);
-                out.extend(c_format(&spec, Arg::Float(value)));
+                out.extend(c_format(&spec, Arg::Float(value))?);
             }
             b'c' => {
                 // An empty argument is a NUL byte (as C's %c of '\0').
@@ -364,10 +404,7 @@ fn format_once(format: &[u8], operands: &mut Operands, out: &mut Vec<u8>) -> Res
                 }
             }
             _ => {
-                return Err(format!(
-                    "%{}: invalid conversion specification",
-                    conversion as char
-                ));
+                return Err(format!("{directive}: invalid conversion specification"));
             }
         }
     }
@@ -380,10 +417,11 @@ enum Arg {
 }
 
 /// One number formatted by C's snprintf with spec (`%-08.3lld`), so every flag works as in C.
-fn c_format(spec: &str, arg: Arg) -> Vec<u8> {
-    let Ok(spec) = CString::new(spec) else {
-        return Vec::new();
+fn c_format(spec: &str, arg: Arg) -> Result<Vec<u8>, String> {
+    let Ok(c_spec) = CString::new(spec) else {
+        return Ok(Vec::new());
     };
+    let spec = c_spec;
     let mut buf = vec![0u8; 512];
     loop {
         // Safety: buf has buf.len() bytes; spec has exactly one conversion, of arg's type.
@@ -404,11 +442,16 @@ fn c_format(spec: &str, arg: Arg) -> Vec<u8> {
             }
         };
         let Ok(len) = usize::try_from(len) else {
-            return Vec::new();
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "{}: {}",
+                spec.to_string_lossy(),
+                crate::error_reason(&err)
+            ));
         };
         if len < buf.len() {
             buf.truncate(len);
-            return buf;
+            return Ok(buf);
         }
         buf.resize(len + 1, 0);
     }
