@@ -1325,6 +1325,8 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
     let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
     let prompts = interactive && POSIX_FIRST.get() && input.prompts();
     let mut heredoc: Option<shell::posix::parse::HereDocWait> = None;
+    // A shell command read a line at a time (see shell::posix::parse::LineByLine).
+    let mut lines = shell::posix::parse::LineByLine::default();
     let mut commands = 1;
     // End-of-file in a row that set -o ignoreeof ignored (see shell::startup::ignore_eof).
     let mut eofs = 0;
@@ -1396,7 +1398,7 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             }
             heredoc = None;
         }
-        if !unit_complete(&unit, mode) {
+        if !unit_complete_by_line(&unit, mode, &mut lines) {
             // A shell command waiting for a here-document's delimiter.
             heredoc = shell_unit(&unit, mode)
                 .then(shell::posix::parse::heredoc_wait)
@@ -1441,6 +1443,7 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             }
         }
         unit.clear();
+        lines.reset();
     }
     // Run what is left at the end: it is incomplete (the parser reports the line where it
     // ends), or complete only with aliases the completeness check doesn't know.
@@ -1457,6 +1460,30 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         jobs.borrow_mut().reap_procs();
     });
     status
+}
+
+/// unit_complete, for a unit read a line at a time: a shell command is checked with lines
+/// (shell::posix::parse::LineByLine), so a long one isn't parsed again in full for each line.
+fn unit_complete_by_line(
+    unit: &str,
+    mode: Option<ScriptMode>,
+    lines: &mut shell::posix::parse::LineByLine,
+) -> bool {
+    if !shell_unit(unit, mode) {
+        return unit_complete(unit, mode);
+    }
+    // (The text shell_completeness checks.)
+    let text = unit.trim_start();
+    let more = SHELL_ENV.with(|jobs| match jobs.try_borrow() {
+        Ok(jobs) => lines.still_incomplete(text, &|name| jobs.get_alias(name)),
+        Err(_) => lines.still_incomplete(text, &|_| None),
+    });
+    if more {
+        return false;
+    }
+    let complete = unit_complete(unit, mode);
+    lines.parsed(text, !complete);
+    complete
 }
 
 /// Is a unit of script text complete (see run_units)?

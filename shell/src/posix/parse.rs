@@ -41,6 +41,105 @@ thread_local! {
     /// The here-document the last parse that ran out of text stopped in (see heredoc_wait).
     static HEREDOC_WAIT: std::cell::RefCell<Option<HereDocWait>> =
         const { std::cell::RefCell::new(None) };
+    /// The last parse_first or parse_lines ran out of text at a command boundary (see
+    /// Parser::at_boundary).
+    static AT_BOUNDARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Did the last parse (parse_first, parse, parse_lines) that was Incomplete run out of text at a
+/// command boundary inside a compound command (see LineByLine)?
+pub fn incomplete_at_boundary() -> bool {
+    AT_BOUNDARY.get()
+}
+
+/// Checks, a line at a time, whether a command read a line at a time is complete, in time
+/// linear in its length rather than quadratic.  The readers of a script on a pipe can't read
+/// past the end of a command (what follows may be a command's input), so they parse what they
+/// have after each line; a long compound command (a function, an `if`) was parsed again in
+/// full for each line.
+///
+/// When a parse runs out of text at a command boundary inside a compound command (after a whole
+/// line, nothing pending), the text after that point is parsed by itself: if it is complete
+/// commands, or itself needs more, the whole text still needs more, as the parse of the whole
+/// would read it the same way.  Only a line that is an error by itself (a `fi`, `done`, `}` or
+/// `)` that closes something from before, or a real error) needs the text before it: it is
+/// parsed from the boundary before that, and so on out to a parse of the whole text, which
+/// gives the answer as before.  A parse by itself of text after a boundary is never wrong: a
+/// word that ends the list it is in (`fi`, `esac`, `;;`, `}`, `)`...) is an error by itself,
+/// and nothing else a parse keeps (aliases, here-documents, line continuations) carries over a
+/// boundary.
+#[derive(Debug, Default)]
+pub struct LineByLine {
+    /// Where in the text a parse ran out at a command boundary, innermost last.
+    marks: Vec<usize>,
+}
+
+impl LineByLine {
+    /// True if text (the text checked before, with more lines after it) certainly still needs
+    /// more, found without parsing all of it.  If false, parse it all and tell parsed.
+    pub fn still_incomplete(&mut self, text: &str, aliases: Aliases) -> bool {
+        if !text.ends_with('\n') {
+            self.marks.clear();
+            return false;
+        }
+        while let Some(&mark) = self.marks.last() {
+            match parse_after_boundary(&text[mark..], aliases) {
+                Some(Ok(())) => {
+                    // Complete commands: the boundary is now at the end.
+                    self.marks.pop();
+                    self.marks.push(text.len());
+                    return true;
+                }
+                Some(Err(true)) => {
+                    self.marks.push(text.len());
+                    return true;
+                }
+                Some(Err(false)) => return true,
+                // An error by itself: it may end something from before the mark.
+                None => {
+                    self.marks.pop();
+                }
+            }
+        }
+        false
+    }
+
+    /// After a parse of all of text: incomplete if it needed more (and then
+    /// incomplete_at_boundary says where it stopped).
+    pub fn parsed(&mut self, text: &str, incomplete: bool) {
+        self.marks.clear();
+        if incomplete && incomplete_at_boundary() && text.ends_with('\n') {
+            self.marks.push(text.len());
+        }
+    }
+
+    /// The text checked starts somewhere else now.
+    pub fn reset(&mut self) {
+        self.marks.clear();
+    }
+}
+
+/// Parse text that follows a command boundary (see LineByLine) by itself: Some(Ok) if it is
+/// complete, Some(Err(at a boundary)) if it needs more, None if it is an error.
+fn parse_after_boundary(text: &str, aliases: Aliases) -> Option<std::result::Result<(), bool>> {
+    set_heredoc_wait(None);
+    let mut parser = Parser::new(text, aliases, 1);
+    let result = parser.program(None, &[]);
+    let result = parser
+        .incomplete(result)
+        .and_then(|mut program| parser.finish(&mut program));
+    match result {
+        Ok(()) => {
+            set_heredoc_wait(None);
+            Some(Ok(()))
+        }
+        // (A here-document it ran out in is waited for as after any parse.)
+        Err(ParseError::Incomplete) => Some(Err(parser.at_boundary)),
+        Err(ParseError::Syntax(_)) => {
+            set_heredoc_wait(None);
+            None
+        }
+    }
 }
 
 /// A here-document body that needs more lines: its delimiter, and how a line is compared.
@@ -147,6 +246,7 @@ pub fn parse_first(
     if !matches!(result, Err(ParseError::Incomplete)) {
         set_heredoc_wait(None);
     }
+    AT_BOUNDARY.set(matches!(result, Err(ParseError::Incomplete)) && parser.at_boundary);
     if result.is_err() {
         crate::set_lineno(parser.error_line(&result));
     } else {
@@ -187,6 +287,7 @@ fn parse_lines(
     if !matches!(result, Err(ParseError::Incomplete)) {
         set_heredoc_wait(None);
     }
+    AT_BOUNDARY.set(matches!(result, Err(ParseError::Incomplete)) && parser.at_boundary);
     let line = parser.error_line(&result);
     warnings.append(&mut parser.warnings);
     (result, line)
@@ -248,6 +349,10 @@ struct Parser<'a> {
     /// (nested `$((echo $((echo ...`, each level read twice, would take 2^levels).  Forgotten
     /// when chars move (an alias, a join).
     not_arith: std::collections::HashSet<usize>,
+    /// The text ran out where a command could start, in the list of a compound command (after
+    /// a whole line, nothing pending): see LineByLine.  Only for the Incomplete that is the
+    /// parse's result (try_arith, which reads text again after one, clears it).
+    at_boundary: bool,
     /// How many $(...) the parser is inside.
     depth: usize,
     /// Parsing the value of an assignment (x=...): in ${x-word} there, a ~ after a : is expanded
@@ -309,6 +414,7 @@ impl<'a> Parser<'a> {
             too_deep: false,
             arith_squotes: 0,
             not_arith: std::collections::HashSet::new(),
+            at_boundary: false,
             depth: 0,
             assign_value: false,
         }
@@ -573,6 +679,14 @@ impl<'a> Parser<'a> {
             self.skip_linebreaks()?;
             match self.peek() {
                 None if close.is_some() || !ends.is_empty() => {
+                    self.at_boundary = !self.whole
+                        && self.pending.is_empty()
+                        && !self.continued_at_end
+                        && !self.moved_to_end
+                        && self.pos == self.chars.len()
+                        && self.pos > 0
+                        && self.chars[self.pos - 1] == '\n'
+                        && self.own_char(self.pos - 1);
                     return Err(ParseError::Incomplete);
                 }
                 // More text could go on with the line (a comment or word cut short).
@@ -1584,6 +1698,7 @@ impl<'a> Parser<'a> {
                 // text ran out in is waited for only if that reading runs out in it too).
                 set_heredoc_wait(None);
                 self.arith_squotes = squotes;
+                self.at_boundary = false;
                 self.pos = start;
                 self.pending.truncate(pending);
                 self.bodies.truncate(bodies);
@@ -2669,5 +2784,180 @@ mod tests {
         );
         assert_eq!(parse("case a in a) b;; esac"), "case a in a) b;; esac");
         assert_eq!(parse("for i in a; do b; done"), "for i in a; do b; done");
+    }
+
+    /// Feed a script a line at a time as the readers do: whenever LineByLine says the text
+    /// still needs more, a parse of all of it must say so too.  Returns how many times it
+    /// answered without a full parse.
+    fn line_by_line(script: &str) -> usize {
+        line_by_line_with(script, &|_| None)
+    }
+
+    fn line_by_line_with(script: &str, aliases: Aliases) -> usize {
+        let mut lines = LineByLine::default();
+        let mut text = String::new();
+        let mut quick = 0;
+        for line in script.split_inclusive('\n') {
+            text.push_str(line);
+            while !text.is_empty() {
+                let more = lines.still_incomplete(&text, aliases);
+                let full = parse_first(&text, aliases, 1, false);
+                if more {
+                    assert!(
+                        matches!(full, Err(ParseError::Incomplete)),
+                        "{script:?}: LineByLine said {text:?} needs more, the parse: {full:?}"
+                    );
+                    quick += 1;
+                    break;
+                }
+                lines.parsed(&text, matches!(full, Err(ParseError::Incomplete)));
+                match full {
+                    Ok((_, used)) if used > 0 => {
+                        text.drain(..used);
+                        lines.reset();
+                    }
+                    Err(ParseError::Syntax(_)) => {
+                        text.clear();
+                        lines.reset();
+                    }
+                    _ => break,
+                }
+            }
+        }
+        quick
+    }
+
+    /// Scripts with compound commands nested and split over lines in many ways.
+    fn generated_scripts() -> Vec<String> {
+        let mut seed = 12345u64;
+        let mut rand = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut scripts = Vec::new();
+        for _ in 0..150 {
+            let mut out = String::new();
+            let mut open: Vec<&str> = Vec::new();
+            for _ in 0..40 {
+                let pick = rand(30);
+                let line = match pick {
+                    0 => {
+                        open.push("fi");
+                        "if true; then".to_string()
+                    }
+                    1 => {
+                        open.push("done");
+                        "while false; do".to_string()
+                    }
+                    2 => {
+                        open.push("done");
+                        "for i in a b\ndo".to_string()
+                    }
+                    3 => {
+                        open.push("}");
+                        "{".to_string()
+                    }
+                    4 => {
+                        open.push(")");
+                        "(".to_string()
+                    }
+                    5 => {
+                        open.push(";; esac");
+                        "case x in x)".to_string()
+                    }
+                    6 => {
+                        open.push(")\"");
+                        "y=\"$(".to_string()
+                    }
+                    7 => {
+                        open.push("}");
+                        "f() {".to_string()
+                    }
+                    8 => {
+                        open.push("fi");
+                        "if true\nthen".to_string()
+                    }
+                    9..=11 => match open.pop() {
+                        Some(close) => close.to_string(),
+                        None => "echo top".to_string(),
+                    },
+                    12 => "cat <<E\nbody fi )\n}\nE".to_string(),
+                    13 => "echo 'a\nfi done )\n}'".to_string(),
+                    14 => "echo a |\n  cat".to_string(),
+                    15 => "echo a \\\n  b".to_string(),
+                    16 => "# a comment with fi and ) in it".to_string(),
+                    17 => "echo $(( 1 +\n 2 ))".to_string(),
+                    18 => "echo `echo a`; echo \"b\"".to_string(),
+                    19 => "else".to_string(),
+                    20 => "echo a; fi".to_string(),
+                    21 => "x=1 y=2; echo \"$x\" > /dev/null &".to_string(),
+                    22 => "".to_string(),
+                    23 => "echo \"${x:-a b}\" ${y#*/}".to_string(),
+                    24 => "(echo a; echo b) | { read x; }".to_string(),
+                    25 => "case y in (a|b) echo;; *) ;; esac".to_string(),
+                    26 => "echo $(echo a\necho b)".to_string(),
+                    27 => "true &&".to_string(),
+                    28 => "done".to_string(),
+                    _ => "echo plain line".to_string(),
+                };
+                out.push_str(&line);
+                out.push('\n');
+            }
+            while let Some(close) = open.pop() {
+                out.push_str(close);
+                out.push('\n');
+            }
+            scripts.push(out);
+        }
+        scripts
+    }
+
+    #[test]
+    fn line_by_line_agrees_with_full_parses() {
+        let mut quick = 0;
+        for script in generated_scripts() {
+            quick += line_by_line(&script);
+        }
+        // The sh-spec cases' scripts.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../slosh/tests/sh-spec");
+        for entry in std::fs::read_dir(&dir).expect("sh-spec cases") {
+            let path = entry.expect("sh-spec case").path();
+            if path.extension().is_none_or(|ext| ext != "test") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("sh-spec case");
+            for case in text.split("\n#### ").skip(1) {
+                let body = case.split_once('\n').map_or("", |(_, body)| body);
+                let script = body.split("\n## ").next().unwrap_or_default();
+                quick += line_by_line(&format!("{script}\n"));
+            }
+        }
+        // (It is used, not only never wrong.)
+        assert!(quick > 1000, "only {quick} quick answers");
+    }
+
+    #[test]
+    fn line_by_line_aliases() {
+        let aliases = |name: &str| match name {
+            "end" => Some("fi".to_string()),
+            "begin" => Some("if true; then".to_string()),
+            "nothing" => Some(String::new()),
+            "two" => Some("echo a\necho b".to_string()),
+            _ => None,
+        };
+        let script = "if true; then\n  echo a\n  nothing\n  two\n  begin\n    echo b\n  end\n  echo c\nend\necho after\nbegin\necho x; end\n";
+        assert!(line_by_line_with(script, &aliases) > 3);
+    }
+
+    #[test]
+    fn line_by_line_long_command() {
+        let mut script = String::from("if true; then\n");
+        for i in 0..300 {
+            script.push_str(&format!("  echo \"line {i}\" > /dev/null\n"));
+        }
+        script.push_str("fi\n");
+        assert_eq!(line_by_line(&script), 300);
     }
 }

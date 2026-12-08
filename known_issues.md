@@ -135,13 +135,12 @@ design, a limitation, or open.
   command runs, so a script using fds 10 and up inside a redirected group
   (`{ exec 10>f; ...; } 3>/dev/null`) can collide with them. POSIX only
   promises fds 0 to 9; bash is also odd here.
-- **Long multi-line commands read from stdin** (other than here-documents)
-  are parsed again for each line, so a very long function piped into the
-  shell is slow (quadratic): a 1000-line `if` (46 KB) through `cat f | sh`
-  takes 17 s in a debug build. Many separate functions and commands, as
-  most installers are, are fine; one wrapped whole in `{ ... }` is not.
-  Script files, here-documents and `-c` text are linear, though parsing is
-  slower than bash's (about half a second per MB in a release build).
+- **A quote or `$(...)` that goes on for many lines, read from stdin** (a
+  pipe), is parsed again from where it starts for each line, so a very
+  long one is slow (quadratic). Long compound commands (a function, an
+  `if`) and here-documents are linear, as are script files and `-c` text,
+  though parsing is slower than bash's (about half a second per MB in a
+  release build).
 - **A trap that runs a built-in while another built-in waits** (`fg`,
   `wait`) clears a write error the outer one had recorded, so it doesn't
   report it. **Open**, edge case.

@@ -75,6 +75,8 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
     // the lines not looked at yet start.
     let mut waiting: Option<crate::posix::parse::HereDocWait> = None;
     let mut scanned = 0;
+    // A command read a line at a time (StdinInput): see LineByLine.
+    let mut lines = crate::posix::parse::LineByLine::default();
     loop {
         // More of a here-document body that can't end it: no need to parse it all again.
         if let Some(wait) = &mut waiting
@@ -95,7 +97,17 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
         let rest = &text[at..];
         if !rest.is_empty() && (waiting.is_none() || eof) {
             waiting = None;
-            match parse_window_to(rest, line, eof, jobs) {
+            let result = if !eof && lines.still_incomplete(rest, &|name| jobs.get_alias(name)) {
+                Ok(None)
+            } else {
+                let result = parse_window_to(rest, line, eof, jobs);
+                lines.parsed(rest, matches!(result, Ok(None)));
+                result
+            };
+            if !matches!(result, Ok(None)) {
+                lines.reset();
+            }
+            match result {
                 // (A line always takes some text; if not, stop rather than run it forever.)
                 Ok(Some((_, 0))) => break,
                 Ok(Some((program, used))) => {
