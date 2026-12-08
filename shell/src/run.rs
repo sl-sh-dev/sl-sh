@@ -2,6 +2,7 @@ use crate::jobs::{Job, JobStatus, Jobs};
 use crate::platform::{FileDesc, Platform, Sys};
 use crate::signals::{install_sigint_handler, mask_signals};
 use std::io;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 pub fn setup_shell_tty(shell_terminal: FileDesc) {
     Sys::terminal_foreground(shell_terminal);
@@ -10,6 +11,16 @@ pub fn setup_shell_tty(shell_terminal: FileDesc) {
 
     mask_signals();
 
+    // The terminal goes back to the process group the shell started in when it exits (as dash
+    // and bash), or whoever ran it can't use it again.
+    let started_in = nix::unistd::getpgrp().as_raw();
+    if started_in != nix::unistd::getpid().as_raw()
+        && STARTED_PGRP.swap(started_in, Ordering::Relaxed) == 0
+    {
+        SHELL_PID.store(nix::unistd::getpid().as_raw(), Ordering::Relaxed);
+        // Safety: give_back_terminal only makes libc calls.
+        unsafe { nix::libc::atexit(give_back_terminal) };
+    }
     if let Err(err) = Sys::set_self_pgroup() {
         errln!("Couldn't put the shell in its own process group: {}\n", err)
     }
@@ -22,6 +33,27 @@ pub fn setup_shell_tty(shell_terminal: FileDesc) {
 
     if !install_sigint_handler() {
         std::process::exit(1)
+    }
+}
+
+/// The process group the interactive shell started in (0: none to give the terminal back to),
+/// and the shell's pid (a forked child that exits must leave the terminal alone).
+static STARTED_PGRP: AtomicI32 = AtomicI32::new(0);
+static SHELL_PID: AtomicI32 = AtomicI32::new(0);
+
+/// At exit: the terminal and the shell back to the process group the shell started in.
+extern "C" fn give_back_terminal() {
+    let pgrp = STARTED_PGRP.load(Ordering::Relaxed);
+    // Safety: plain libc calls on the kept terminal fd.
+    unsafe {
+        if pgrp == 0 || nix::libc::getpid() != SHELL_PID.load(Ordering::Relaxed) {
+            return;
+        }
+        let terminal = std::os::fd::RawFd::from(Sys::terminal());
+        if nix::libc::tcgetpgrp(terminal) == nix::libc::getpgrp() {
+            nix::libc::tcsetpgrp(terminal, pgrp);
+        }
+        nix::libc::setpgid(0, pgrp);
     }
 }
 

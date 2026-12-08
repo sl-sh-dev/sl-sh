@@ -139,6 +139,17 @@ fn history_bangs(text: &str, number: usize) -> String {
     out
 }
 
+/// Make the shell interactive on its terminal (stdin) with job control: its own process
+/// group in the foreground, the interactive signals, `$-` with i and m.  Before the startup
+/// files are read, so they run in the shell sh -i is (Ctrl-C doesn't kill it, `$-` has i).
+pub fn interactive_tty(jobs: &mut Jobs) {
+    crate::run::setup_shell_tty(crate::platform::STDIN_FILENO);
+    jobs.set_interactive(true);
+    jobs.set_job_control(true);
+    jobs.set_option(crate::options::Opt::Monitor, true);
+    jobs.cap_term();
+}
+
 /// Set up the signals of an interactive shell, as sh does: SIGINT is caught (Ctrl-C stops the
 /// command, not the shell), SIGTERM and SIGQUIT are ignored; with job control also the stop
 /// signals (TSTP, TTIN, TTOU).  What the shell runs gets the default actions (see

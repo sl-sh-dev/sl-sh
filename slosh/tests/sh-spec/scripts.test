@@ -414,7 +414,7 @@ $SH w.sh 2>&1 | grep -c warning
 $SH -c '(def f (fopen "x.txt" :create :truncate)) (fpr f "data")
 /usr/bin/true' >/dev/null
 cat x.txt; echo
-## skip: bash dash
+## skip: bash dash shell
 ## stdout: data
 
 #### Lisp's cd takes no options and doesn't use CDPATH

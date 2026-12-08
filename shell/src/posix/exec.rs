@@ -72,7 +72,7 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
     loop {
         let rest = &text[at..];
         if !rest.is_empty() {
-            match parse_window(rest, line, eof, jobs) {
+            match parse_window_to(rest, line, eof, jobs) {
                 // (A line always takes some text; if not, stop rather than run it forever.)
                 Ok(Some((_, 0))) => break,
                 Ok(Some((program, used))) => {
@@ -93,15 +93,16 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
                 }
                 // The line goes on in text not read yet.
                 Ok(None) => {}
-                Err(err) => {
+                Err((err, end)) => {
                     report(err);
                     status = 2;
                     if !jobs.interactive() {
                         break;
                     }
-                    // Go on after the line the error is on.
-                    let skip = rest.find('\n').map_or(rest.len(), |end| end + 1);
-                    line += 1;
+                    // Go on after all the text the error was found in (the whole command,
+                    // and at the end of input, all the rest), as bash.
+                    let skip = if end == 0 { rest.len() } else { end };
+                    line += rest[..skip].matches('\n').count();
                     at += skip;
                     continue;
                 }
@@ -137,6 +138,40 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
             }
         }
         decode(&mut bytes, &mut text, eof);
+    }
+    status
+}
+
+/// Run text typed at an interactive shell's prompt (all of one command, or several lines
+/// pasted at once) a command line at a time, as sh reads it: the lines before a syntax error
+/// run, an alias defined on one is there for the next, and an error in one doesn't stop the
+/// rest.  Its first line is line first_line.  Returns the status of the last command.
+pub fn run_typed(text: &str, first_line: usize, jobs: &mut Jobs) -> i32 {
+    let mut rest = text;
+    let mut line = first_line;
+    let mut status = jobs.last_status();
+    while !rest.is_empty() {
+        match parse_window(rest, line, true, jobs) {
+            Ok(Some((_, 0))) | Ok(None) => break,
+            Ok(Some((program, used))) => {
+                if jobs.option(Opt::Verbose) {
+                    verbose(&rest[..used]);
+                }
+                line += rest[..used].matches('\n').count();
+                rest = &rest[used..];
+                if !program.0.is_empty() {
+                    status = run_program(&program, jobs);
+                    jobs.reap_procs();
+                    jobs.take_aborted();
+                }
+            }
+            Err(err) => {
+                report(err);
+                status = 2;
+                jobs.set_last_status(status);
+                break;
+            }
+        }
     }
     status
 }
@@ -189,6 +224,17 @@ fn parse_window(
     eof: bool,
     jobs: &Jobs,
 ) -> Result<Option<(Program, usize)>, ParseError> {
+    parse_window_to(rest, line, eof, jobs).map_err(|(err, _)| err)
+}
+
+/// parse_window, with an error also giving how much of rest it looked at: an interactive
+/// shell goes on after that (the whole command in error, not one line of it).
+fn parse_window_to(
+    rest: &str,
+    line: usize,
+    eof: bool,
+    jobs: &Jobs,
+) -> Result<Option<(Program, usize)>, (ParseError, usize)> {
     let mut want = 1;
     loop {
         // Up to the first newline at or after want bytes (a char boundary: UTF-8 has no '\n'
@@ -202,7 +248,7 @@ fn parse_window(
         match parse_first(&rest[..end], &|name| jobs.get_alias(name), line, whole) {
             Err(ParseError::Incomplete) if end < rest.len() => want = end * 2,
             Err(ParseError::Incomplete) if !eof => return Ok(None),
-            result => return result.map(Some),
+            result => return result.map(Some).map_err(|err| (err, end)),
         }
         want = want.min(rest.len());
     }

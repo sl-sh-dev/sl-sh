@@ -17,7 +17,6 @@ use shell::startup::PromptKind;
 use sl_liner::{
     Buffer, Context, DefaultEditorRules, FilenameCompleter, NewlineRule, Prompt, keymap,
 };
-use std::env;
 use std::io::{ErrorKind, Write};
 
 fn main() {
@@ -72,6 +71,7 @@ fn main() {
         // parameters.
         jobs.set_args(shell::shell_arg0(), config.args.clone());
         if Sys::is_tty(STDIN_FILENO) {
+            shell::startup::interactive_tty(&mut jobs);
             shell::startup::read_startup_files(config.login, true, &mut jobs);
             interactive(&mut jobs)
         } else {
@@ -124,15 +124,12 @@ fn set_keys(con: &mut Context, keys: Keys) {
     };
 }
 
-/// The history file: $HISTFILE, else ~/.sh_history.
-fn history_file() -> Option<String> {
-    match env::var("HISTFILE") {
-        Ok(file) if !file.is_empty() => Some(file),
-        _ => env::var("HOME")
-            .ok()
-            .filter(|home| !home.is_empty())
-            .map(|home| format!("{}/.sh_history", home.trim_end_matches('/'))),
-    }
+/// The history file: $HISTFILE, else ~/.sh_history (shell variables: .profile may set
+/// HISTFILE without exporting it).
+fn history_file(jobs: &Jobs) -> Option<String> {
+    let var = |name| shell::posix::expand::param_value(jobs, name).filter(|v| !v.is_empty());
+    var("HISTFILE")
+        .or_else(|| var("HOME").map(|home| format!("{}/.sh_history", home.trim_end_matches('/'))))
 }
 
 /// Read one line with the prompt.  None at the end of input (Ctrl-D); Some(None) for Ctrl-C.
@@ -178,7 +175,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
         Keys::Emacs
     };
     set_keys(&mut con, keys);
-    if let Some(file) = history_file()
+    if let Some(file) = history_file(jobs)
         && let Err(err) = con.history.set_file_name_and_load_history(&file)
         // No file yet (or no home directory): nothing to load.
         && err.kind() != ErrorKind::NotFound
@@ -189,12 +186,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
             shell::error_reason(&err)
         );
     }
-    // Job control on the terminal.
-    shell::run::setup_shell_tty(STDIN_FILENO);
-    jobs.set_interactive(true);
-    jobs.set_job_control(true);
-    jobs.set_option(Opt::Monitor, true);
-    jobs.cap_term();
+    // (The shell is interactive on the terminal already: see interactive_tty.)
     let mut status = 0;
     // $LINENO counts the lines typed; ! in $PS1 is the number of the next command.
     let mut next_line = 1;
@@ -232,7 +224,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
                 jobs.set_last_status(status);
                 continue 'commands;
             };
-            next_line += 1;
+            next_line += 1 + read.matches('\n').count();
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -254,11 +246,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
             );
         }
         commands += 1;
-        shell::set_lineno(line);
-        status = shell::run::run_one_command(&text, jobs).unwrap_or_else(|err| {
-            eprintln!("{}: {err}", shell::msg_prefix());
-            2
-        });
+        status = shell::posix::exec::run_typed(&text, line, jobs);
     }
     status
 }
