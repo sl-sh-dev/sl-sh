@@ -1070,9 +1070,12 @@ fn run_for(
 }
 
 /// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
-/// redefined.
+/// redefined, and trying ends a script.
 fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i32, String> {
     if builtins::POSIX_SPECIAL_BUILTINS.contains(&name) {
+        if !jobs.interactive() {
+            jobs.set_jump(Some(Jump::Abort));
+        }
         return Err(format!("`{name}': is a special builtin"));
     }
     // Shared, not copied: a copy of a deep body could take more stack than is left.
