@@ -2221,7 +2221,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             match target.parse::<i32>() {
                 Ok(pid) => Sys::send_signal(pid, signal)
                     .map_err(|err| format!("({pid}) - {}", crate::error_reason(&err))),
-                Err(_) => Err(format!("{target}: arguments must be process or job IDs")),
+                Err(_) => Err(format!("`{target}': not a pid or valid job spec")),
             }
         };
         if let Err(err) = result {
