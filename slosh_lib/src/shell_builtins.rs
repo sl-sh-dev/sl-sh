@@ -141,6 +141,13 @@ fn exit(val: Option<LooseInt>) -> VMResult<Value> {
     } else {
         0
     };
+    // The shell's EXIT trap runs, as for the shell's exit (unless shell code is running, which
+    // holds the shell state: it can't call Lisp, so not expected).
+    let exit_code = SHELL_ENV.with(|jobs| match jobs.try_borrow_mut() {
+        Ok(mut jobs) => shell::traps::run_exit_trap(exit_code, &mut jobs),
+        Err(_) => exit_code,
+    });
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     process::exit(exit_code);
 }
 

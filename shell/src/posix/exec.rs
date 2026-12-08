@@ -651,13 +651,15 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         return 128 + libc::SIGINT;
     }
     let (skip, no_functions) = command_prefix(&argv);
+    let words = &argv[..];
     let argv = &argv[skip..];
     let Some(name) = argv.first() else {
         return assign_only(assigns, &command.redirects, jobs);
     };
     let name = name.to_string_lossy();
     if name == "exec" {
-        exec_builtin(&argv[1..], assigns, &command.redirects, jobs, no_functions)
+        let redirects = &command.redirects;
+        exec_builtin(&argv[1..], words, assigns, redirects, jobs, no_functions)
     } else if let Some(function) = jobs.function(&name).filter(|_| !no_functions) {
         call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::BUILTIN_NAMES.contains(&&*name) {
@@ -712,6 +714,7 @@ fn command_prefix(argv: &[OsString]) -> (usize, bool) {
 /// redirections stay for the rest of the shell (and the assignments set shell variables).
 fn exec_builtin(
     args: &[OsString],
+    words: &[OsString],
     assigns: &[Assign],
     redirects: &[Redirect],
     jobs: &mut Jobs,
@@ -754,6 +757,8 @@ fn exec_builtin(
             return 1;
         }
     }
+    // set -x: the words as given (command exec ...).
+    trace(words, jobs);
     // As a special built-in's, a redirection error ends a script (not under command).
     let redirect_failed = |err: String, jobs: &mut Jobs| {
         if !after_command && !jobs.interactive() {
@@ -1502,8 +1507,16 @@ fn open_new(path: &OsString) -> Result<RawFd, String> {
         Ok(file) => Ok(file.into_raw_fd()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             // Opened without O_CREAT, so it can't make a regular file now; one there already
-            // is checked on the fd opened (not by name, which could change in between).
-            let file = OpenOptions::new().write(true).open(path).map_err(failed)?;
+            // is checked on the fd opened (not by name, which could change in between).  A
+            // symlink to nothing exists too (as bash says).
+            let exists = || format!("{}: cannot overwrite existing file", path.to_string_lossy());
+            let file = OpenOptions::new().write(true).open(path).map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    exists()
+                } else {
+                    failed(err)
+                }
+            })?;
             if file.metadata().map_err(failed)?.is_file() {
                 return Err(format!(
                     "{}: cannot overwrite existing file",

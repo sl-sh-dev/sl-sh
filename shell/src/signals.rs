@@ -27,6 +27,10 @@ static TRAPPED: AtomicU64 = AtomicU64::new(0);
 /// Trapped signals that came and whose command has not run yet (see traps::run_pending).
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
+/// Trapped signals whose command is running: they wait until it is done (other signals' traps
+/// can run meanwhile, as bash).
+static RUNNING: AtomicU64 = AtomicU64::new(0);
+
 fn bit(sig: i32) -> u64 {
     if (1..64).contains(&sig) { 1 << sig } else { 0 }
 }
@@ -78,11 +82,43 @@ pub fn set_kept_ignored(sig: i32, on: bool) {
 }
 
 extern "C" fn trap_handle(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // Only the trap runs: a trapped SIGINT doesn't stop what the shell runs (as bash).
     PENDING.fetch_or(bit(sig), Ordering::Relaxed);
-    // Ctrl-C still stops what an interactive shell is running, as without the trap.
-    if sig == libc::SIGINT {
-        SIG_INT.store(true, Ordering::Relaxed);
+}
+
+/// sig came (Ctrl-C typed at the prompt, which the line editor reads as a key): run its trap
+/// as if the signal had come, if it has one.
+pub fn note_trapped(sig: i32) {
+    if TRAPPED.load(Ordering::Relaxed) & bit(sig) != 0 {
+        PENDING.fetch_or(bit(sig), Ordering::Relaxed);
     }
+}
+
+/// Ctrl-C typed at the prompt (see note_trapped).
+pub fn note_ctrl_c() {
+    note_trapped(libc::SIGINT);
+}
+
+/// Block (true) or unblock the trapped signals.  fork blocks them so that one that comes
+/// before the child has reset its handlers gets the default action in the child (not lost
+/// as a trap the child has forgotten), and is still the parent's when it is for the parent.
+pub fn block_trapped(block: bool) {
+    let mask = TRAPPED.load(Ordering::Relaxed);
+    if mask == 0 {
+        return;
+    }
+    let mut set = signal::SigSet::empty();
+    for sig in (1..64).filter(|sig| mask & bit(*sig) != 0) {
+        if let Ok(sig) = Signal::try_from(sig) {
+            set.add(sig);
+        }
+    }
+    let how = if block {
+        signal::SigmaskHow::SIG_BLOCK
+    } else {
+        signal::SigmaskHow::SIG_UNBLOCK
+    };
+    let _ = signal::sigprocmask(how, Some(&set), None);
 }
 
 /// How sig is handled now.
@@ -129,19 +165,41 @@ pub fn trapped() -> impl Iterator<Item = i32> {
 pub fn forget_traps() {
     TRAPPED.store(0, Ordering::Relaxed);
     PENDING.store(0, Ordering::Relaxed);
+    RUNNING.store(0, Ordering::Relaxed);
 }
 
-/// A trapped signal that came, if any (the lowest), without taking it.
+/// A trapped signal that came and whose trap can run now (its own isn't running), if any (the
+/// lowest), without taking it.
 pub fn pending_trap() -> Option<i32> {
-    let mask = PENDING.load(Ordering::Relaxed);
+    let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed);
     (mask != 0).then(|| mask.trailing_zeros() as i32)
 }
 
-/// Take a trapped signal that came, if any (the lowest).
-pub fn take_pending_trap() -> Option<i32> {
-    let sig = pending_trap()?;
+/// pending_trap, but not sig.
+pub fn pending_trap_but(sig: i32) -> Option<i32> {
+    let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed) & !bit(sig);
+    (mask != 0).then(|| mask.trailing_zeros() as i32)
+}
+
+/// Take the trapped signals that came and whose traps can run now (see pending_trap).
+pub fn take_pending_traps() -> Vec<i32> {
+    let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed);
+    PENDING.fetch_and(!mask, Ordering::Relaxed);
+    (1..64).filter(|sig| mask & bit(*sig) != 0).collect()
+}
+
+/// sig's trap is running (true) or done.
+pub fn set_trap_running(sig: i32, running: bool) {
+    if running {
+        RUNNING.fetch_or(bit(sig), Ordering::Relaxed);
+    } else {
+        RUNNING.fetch_and(!bit(sig), Ordering::Relaxed);
+    }
+}
+
+/// Forget that sig came (since it was last taken).
+pub fn clear_pending(sig: i32) {
     PENDING.fetch_and(!bit(sig), Ordering::Relaxed);
-    Some(sig)
 }
 
 /// Ignore sig in this process and keep it ignored in the commands it starts.

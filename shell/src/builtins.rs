@@ -48,6 +48,14 @@ pub fn is_var_name(name: &str) -> bool {
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
+/// set an option.  -n is ignored by an interactive shell (as bash): it would stop its
+/// subshells and $(...), which aren't interactive, from running anything.
+fn set_option(jobs: &mut Jobs, opt: crate::options::Opt, on: bool) {
+    if opt != crate::options::Opt::Noexec || !jobs.interactive() {
+        jobs.set_option(opt, on);
+    }
+}
+
 /// Quote text so sh reads it back unchanged: it's -> 'it'\''s'.
 pub fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
@@ -766,8 +774,9 @@ fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                     crate::signals::note_interrupt();
                     return 128 + libc::SIGINT;
                 }
-                // A trapped signal ends read, and its trap runs (after read).
-                if let Some(sig) = crate::signals::pending_trap() {
+                // A trapped signal ends read, and its trap runs (after read); not SIGCHLD (a
+                // background job ending), as bash.
+                if let Some(sig) = crate::signals::pending_trap_but(libc::SIGCHLD) {
                     return 128 + sig;
                 }
                 continue;
@@ -1126,14 +1135,14 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 i += 1;
                 let name = name.to_string_lossy();
                 match crate::options::Opt::from_name(&name) {
-                    Some(opt) => jobs.set_option(opt, on),
+                    Some(opt) => set_option(jobs, opt, on),
                     None => {
                         builtin_error("set", format!("{name}: invalid option name"));
                         return 2;
                     }
                 }
             } else if let Some(opt) = crate::options::Opt::from_letter(letter) {
-                jobs.set_option(opt, on);
+                set_option(jobs, opt, on);
             } else {
                 let sign = if on { '-' } else { '+' };
                 builtin_error("set", format!("{sign}{letter}: invalid option"));
@@ -1441,7 +1450,10 @@ fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         return 1;
     }
     let status = match args.as_slice() {
-        [] => jobs.last_status(),
+        [] => {
+            let (last, depth) = (jobs.last_status(), jobs.function_depth());
+            jobs.traps().exit_status(last, Some(depth))
+        }
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             // As bash: the low 8 bits (return -1 is 255).
             Ok(n) => (n & 0xff) as i32,
@@ -2056,7 +2068,10 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// exit [n]: exit the shell with status n (default the last command's status).
 fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let status = match args.as_slice() {
-        [] => jobs.last_status(),
+        [] => {
+            let last = jobs.last_status();
+            jobs.traps().exit_status(last, None)
+        }
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             Ok(n) => (n & 0xff) as i32,
             Err(_) => {

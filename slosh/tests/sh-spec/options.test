@@ -83,6 +83,15 @@ $SH -x x.sh 2>&1 >/dev/null
 + case a in
 + :
 
+#### set -x shows exec
+printf 'set -x\nexec 3>/dev/null\ncommand exec 4>/dev/null\nexec echo hi\n' > x.sh
+$SH x.sh 2>&1
+## stdout:
++ exec
++ command exec
++ exec echo hi
+hi
+
 #### set -x uses $PS4, expanded
 cat > p.sh <<'EOF'
 PS4='[$x] '

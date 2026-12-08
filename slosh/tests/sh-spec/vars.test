@@ -96,6 +96,8 @@ sh -c 'echo $PPID' > pp
 a=$PPID
 (echo "$PPID" > pp)
 [ "$(cat pp)" = "$a" ] && [ -n "$a" ] && echo same
+[ "$(env PPID=1 $SH -c 'echo $PPID')" != 1 ] && echo not-env
 ## stdout:
 child
 same
+not-env

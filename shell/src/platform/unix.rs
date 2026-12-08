@@ -166,7 +166,12 @@ impl Platform for Sys {
         // the shell's process group, which has the terminal: Ctrl-Z must not stop it (the
         // shell, waiting for it, could never continue it), so it ignores the stop signals.
         let ignore_stops = jobs.interactive() && !job.interactive();
-        let pid = unsafe { cvt(libc::fork())? };
+        crate::signals::block_trapped(true);
+        let pid = unsafe { cvt(libc::fork()) };
+        if !matches!(pid, Ok(0)) {
+            crate::signals::block_trapped(false);
+        }
+        let pid = pid?;
         if pid == 0 {
             // Join the process group and take the terminal while SIGTTOU is still ignored.
             setup_group_term(UnixPid(unistd::getpid().into()), job);
@@ -176,6 +181,8 @@ impl Platform for Sys {
                 }
             }
             reset_child_signals();
+            // A trapped signal that came since the fork now gets its default action here.
+            crate::signals::block_trapped(false);
             jobs.traps().enter_subshell();
             close_cloexec_fds(keep);
             // The shell's copy of the terminal was closed; a child has no job control.
@@ -542,9 +549,11 @@ fn reset_child_signals() {
         };
         let _ = unsafe { signal::signal(sig, handler) };
     }
-    // The trapped ones too (their handler is the shell's).
+    // The other trapped ones too (their handler is the shell's).
     for sig in crate::signals::trapped() {
-        if let Ok(sig) = Signal::try_from(sig) {
+        if let Ok(sig) = Signal::try_from(sig)
+            && !crate::signals::CHILD_SIGNALS.contains(&sig)
+        {
             let _ = unsafe { signal::signal(sig, SigHandler::SigDfl) };
         }
     }

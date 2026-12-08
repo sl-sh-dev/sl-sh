@@ -174,7 +174,7 @@ Shell commands follow POSIX sh, with a few bash extensions:
   start with `slosh:`, and `$LINENO` counts the lines typed.
 - **Options** (`set -u`, `set +u`, `set -o nounset`, `set -o` to list them, `set +o` as
   commands, `$-` for the letters on): `-a` (export what is set), `-C` (`>` doesn't overwrite
-  a file, `>|` does), `-f` (no pathname expansion), `-n` (read, don't run; not at the
+  a file, `>|` does), `-f` (no pathname expansion), `-n` (read, don't run; ignored at the
   prompt), `-u` (an unset parameter is an error, as `${x?}`), `-v` (write input as it is
   read), `-x` (write each command after `$PS4`, as bash shows it), `-e` (exit when a command
   fails; not in a condition, a `&&` or `||` list but its last command, under `!`, or anything
@@ -186,14 +186,17 @@ Shell commands follow POSIX sh, with a few bash extensions:
 - **`trap 'command' INT TERM ...`** runs command when the shell gets one of the signals (a
   name, with or without `SIG`, in any case, or a number), and `trap 'command' EXIT` (or `0`)
   when it exits: `exit`, `set -e`, the end of a script, `-c` text or piped input, a syntax
-  error that ends a script, Ctrl-D at the prompt, a Lisp script's end (not Lisp's own
-  `exit`). A subshell runs its own EXIT trap. `trap '' SIG` ignores the signal (in the
+  error that ends a script, Ctrl-D at the prompt, a Lisp script's end, Lisp's `(exit)`. A
+  subshell runs its own EXIT trap; `exit` or `return` without a status in a trap use `$?`
+  from before it, and `set -e` applies in it wherever the signal came. `trap '' SIG` ignores the signal (in the
   commands slosh starts too), `trap - SIG` (or `trap SIG`, or a number first) puts back what
   it did before. `trap` lists the traps as commands (in `$(trap)`, the shell's, as bash),
   `trap -p [SIG...]` too, and `trap -l` lists the signals. A command runs after the command
   that was running when the signal came (a foreground program, at the prompt before the line
   typed), with `$?` kept; `wait` and `read` are interrupted by it (status 128 plus the
-  signal). Subshells and the commands slosh starts get the signal's default action, as sh.
+  signal; not `read` by CHLD). With an INT trap, Ctrl-C runs it and the line goes on (as
+  bash), Ctrl-C while typing at the prompt too. A CHLD trap doesn't run again for its own
+  commands' ends (`echo` is a program in slosh). Subshells and the commands slosh starts get the signal's default action, as sh.
   KILL and STOP can't be trapped (not an error); a signal ignored when a script started stays
   ignored.
 

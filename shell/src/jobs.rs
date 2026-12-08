@@ -382,6 +382,18 @@ pub enum Jump {
     Abort,
 }
 
+/// $PPID: the shell's parent (a subshell's is the same, as sh).  A shell variable, unless the
+/// environment has one: that is set to it (the environment's value would win).
+fn parent_pid_var() -> HashMap<OsString, OsString> {
+    let ppid = std::os::unix::process::parent_id().to_string();
+    if std::env::var_os("PPID").is_some() {
+        // Safety: at startup, before the shell starts threads.
+        unsafe { std::env::set_var("PPID", &ppid) };
+        return HashMap::new();
+    }
+    HashMap::from([(OsString::from("PPID"), OsString::from(ppid))])
+}
+
 impl Jobs {
     /// Create the shell's job state.  interactive turns on job control (each job gets its own
     /// process group and the terminal); it should only be true for an interactive shell on a
@@ -400,11 +412,7 @@ impl Jobs {
             interactive,
             term_settings,
             alias: HashMap::new(),
-            // $PPID: the shell's parent (a subshell's is the same, as sh).
-            local_vars: HashMap::from([(
-                OsString::from("PPID"),
-                OsString::from(std::os::unix::process::parent_id().to_string()),
-            )]),
+            local_vars: parent_pid_var(),
             last_background_pid: None,
             last_status: 0,
             arg0: crate::shell_name(),
@@ -656,6 +664,17 @@ impl Jobs {
     /// The shell's traps (see traps).
     pub fn traps(&mut self) -> &mut crate::traps::Traps {
         &mut self.traps
+    }
+
+    /// Leave every place where set -e is ignored (to run a trap command), returning how many
+    /// there were for restore_errexit_ignored.
+    pub fn take_errexit_ignored(&mut self) -> usize {
+        std::mem::take(&mut self.errexit_ignored)
+    }
+
+    /// Back in the places take_errexit_ignored left.
+    pub fn restore_errexit_ignored(&mut self, ignored: usize) {
+        self.errexit_ignored = ignored;
     }
 
     /// Does set -e make the shell exit when a command fails here?

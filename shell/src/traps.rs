@@ -26,8 +26,9 @@ pub struct Traps {
     /// In a subshell, the traps of the shell it came from: `trap` lists them until one is
     /// changed, so `$(trap)` shows the shell's traps (as bash).
     listing: Option<BTreeMap<i32, String>>,
-    /// A trap command is running (they don't nest).
-    running: bool,
+    /// While a trap command runs: $? from before it, and the function depth then (for exit and
+    /// return without a status, see exit_status).
+    context: Option<(i32, usize)>,
 }
 
 impl Traps {
@@ -35,13 +36,29 @@ impl Traps {
     /// were reset in the child), the ignored ones stay.
     pub fn enter_subshell(&mut self) {
         signals::forget_traps();
+        self.context = None;
         if self.actions.values().all(String::is_empty) {
             return;
         }
         let all = self.actions.clone();
-        self.actions.retain(|_, action| action.is_empty());
+        for (sig, action) in &all {
+            if !action.is_empty() {
+                // Its handler is the default now: trap - puts that back, not the shell's.
+                self.saved.remove(sig);
+                self.actions.remove(sig);
+            }
+        }
         self.listing = Some(all);
-        self.running = false;
+    }
+
+    /// The status exit (return, if return) without one uses: $?, except that one that ends a
+    /// trap command uses $? from before the trap ran (POSIX exit, return).
+    pub fn exit_status(&self, last_status: i32, return_depth: Option<usize>) -> i32 {
+        match (self.context, return_depth) {
+            (Some((status, _)), None) => status,
+            (Some((status, depth)), Some(now)) if depth == now => status,
+            _ => last_status,
+        }
     }
 }
 
@@ -221,33 +238,44 @@ fn signals_kept_ignored(sig: i32) -> bool {
     nix::sys::signal::Signal::try_from(sig).is_ok_and(signals::kept_ignored)
 }
 
-/// Run the commands of the trapped signals that came, unless a trap command is running.
+/// Run the commands of the trapped signals that came (those that came before this call; a
+/// signal's trap doesn't run while it is running already).
 pub fn run_pending(jobs: &mut Jobs) {
-    if jobs.traps().running {
-        return;
-    }
-    while let Some(sig) = signals::take_pending_trap() {
+    for sig in signals::take_pending_traps() {
         let Some(action) = jobs.traps().actions.get(&sig).cloned() else {
             continue;
         };
-        if !action.is_empty() {
-            run_action(&action, jobs);
+        if action.is_empty() {
+            continue;
+        }
+        signals::set_trap_running(sig, true);
+        let jump = jobs.jump();
+        jobs.set_jump(None);
+        run_action(&action, jobs);
+        if jobs.jump().is_none() {
+            jobs.set_jump(jump);
+        }
+        signals::set_trap_running(sig, false);
+        if sig == libc::SIGCHLD {
+            // The trap's own commands ended (echo is a program): that is not news, and would
+            // run the trap again and again.
+            signals::clear_pending(sig);
         }
     }
 }
 
-/// Run a trap's command, as eval does.  $? is the same before and after it.  A break, continue
-/// or return in it (or an error that ends a script) acts where the shell was.
+/// Run a trap's command, as eval does.  $? is the same before and after it, and exit or
+/// return without a status in it use that $? (see Traps::exit_status).  set -e applies in it
+/// wherever the signal came (in an if condition, say).  A break, continue or return in it (or
+/// an error that ends a script) acts where the shell was.
 fn run_action(action: &str, jobs: &mut Jobs) {
     let status = jobs.last_status();
-    let jump = jobs.jump();
-    jobs.set_jump(None);
-    jobs.traps().running = true;
+    let depth = jobs.function_depth();
+    let context = jobs.traps().context.replace((status, depth));
+    let ignored = jobs.take_errexit_ignored();
     crate::posix::exec::eval_text(action, jobs);
-    jobs.traps().running = false;
-    if jobs.jump().is_none() {
-        jobs.set_jump(jump);
-    }
+    jobs.restore_errexit_ignored(ignored);
+    jobs.traps().context = context;
     jobs.set_last_status(status);
 }
 
@@ -260,9 +288,7 @@ pub fn run_exit_trap(status: i32, jobs: &mut Jobs) -> i32 {
     if !action.is_empty() {
         jobs.set_last_status(status);
         jobs.set_jump(None);
-        jobs.traps().running = true;
-        crate::posix::exec::eval_text(&action, jobs);
-        jobs.traps().running = false;
+        run_action(&action, jobs);
     }
     status
 }

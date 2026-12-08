@@ -781,7 +781,20 @@ fn run_shell_tty() -> i32 {
             shell::traps::run_pending(&mut jobs);
             jobs.reap_procs();
         });
+        // The prompt's own commands ($sh "git ...") aren't traced by set -x.
+        let xtrace = SHELL_ENV.with(|jobs| {
+            let mut jobs = jobs.borrow_mut();
+            let on = jobs.option(shell::options::Opt::Xtrace);
+            jobs.set_option(shell::options::Opt::Xtrace, false);
+            on
+        });
         let prompt = ENV.with(|env| get_prompt(&mut env.borrow_mut()));
+        SHELL_ENV.with(|jobs| {
+            let mut jobs = jobs.borrow_mut();
+            if xtrace && !jobs.option(shell::options::Opt::Xtrace) {
+                jobs.set_option(shell::options::Opt::Xtrace, true);
+            }
+        });
         let res = match con.read_line(Prompt::from(prompt), get_color_closure()) {
             Ok(input) => {
                 input_errors = 0;
@@ -791,6 +804,8 @@ fn run_shell_tty() -> i32 {
                 // Ctrl-D: exit with the last status, as sh does.
                 ErrorKind::UnexpectedEof => break,
                 ErrorKind::Interrupted => {
+                    // Ctrl-C (read as a key): an INT trap runs, as for the signal in bash.
+                    shell::signals::note_ctrl_c();
                     continue;
                 }
                 _ => {

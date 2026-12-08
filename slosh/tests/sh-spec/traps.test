@@ -143,3 +143,64 @@ trap 'echo a' INT TERM
 trap -p INT
 ## skip: dash
 ## stdout: trap -- 'echo a' INT
+
+#### a CHLD trap doesn't run again for its own commands
+trap 'echo c' CHLD
+/usr/bin/true
+:
+trap - CHLD
+## stdout: c
+
+#### exit and return without a status in a trap use $? from before it
+$SH -c 'trap "false; exit" EXIT; exit 4'; echo "st=$?"
+$SH -c 'trap "false; exit" EXIT; true'; echo "st=$?"
+$SH -c 'trap "echo \$?; exit" EXIT; (exit 6)'; echo "st=$?"
+$SH -c 'trap "false; exit" USR1; kill -USR1 $$'; echo "st=$?"
+f() { kill -USR1 $$; }
+trap 'false; return' USR1
+f; echo "f=$?"
+g() { false; return; }
+trap 'g; echo "g=$?"' USR1
+kill -USR1 $$
+## stdout:
+st=4
+st=0
+6
+st=6
+st=0
+f=0
+g=1
+
+#### set -e applies in a trap wherever the signal came
+$SH -c 'set -e; trap "false; echo in-trap" USR1; if kill -USR1 $$; then echo y; fi; echo end'; echo "st=$?"
+$SH -c 'set -e; trap "false; echo in-trap" EXIT; f() { exit 0; }; f || :'; echo "st=$?"
+## stdout:
+st=1
+st=1
+
+#### traps run in a subshell started by a trap, and other traps run during one
+trap 'trap - USR1; ( trap "echo sub-usr2" USR2; sh -c "kill -USR2 \$PPID"; echo after-kill )' USR1
+kill -USR1 $$
+trap 'kill -USR2 $$; sleep 0.2 & wait $!; echo "wait=$?"' USR1
+trap 'echo usr2' USR2
+kill -USR1 $$
+## stdout:
+sub-usr2
+after-kill
+usr2
+wait=0
+
+#### a background job killed right away gets the signal, though the shell traps it
+trap 'echo t' TERM
+i=0
+while [ $i -lt 50 ]; do (sleep 2; echo leaked) & kill $!; i=$((i+1)); done
+wait
+echo done
+## skip: dash
+## stdout: done
+
+#### set -C refuses a symlink to nothing
+ln -s /nonexistent/x dangling
+set -C
+(echo x > dangling) 2>/dev/null || echo refused
+## stdout: refused
