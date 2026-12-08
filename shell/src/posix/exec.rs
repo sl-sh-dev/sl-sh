@@ -710,14 +710,25 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::BUILTIN_NAMES.contains(&&*name) {
         run_builtin_here(argv, assigns, &command.redirects, jobs, no_functions)
-    } else if tail {
-        // Output still buffered would be lost.
-        let _ = io::stdout().flush();
-        exec_simple(argv, assigns, &command.redirects, jobs, no_functions, true)
+    } else if !assigns_writable(assigns, jobs) {
+        // Checked here, not in the child, so the error can end the script.
+        assign_error(jobs);
+        1
     } else {
-        fork_and_wait(command, jobs, |jobs| {
-            exec_simple(argv, assigns, &command.redirects, jobs, no_functions, false)
-        })
+        let targets = match expand_redirect_targets(&command.redirects, jobs) {
+            Ok(targets) => targets,
+            Err(err) => return expansion_failed(err, jobs),
+        };
+        let redirects = (&command.redirects[..], Some(&targets[..]));
+        if tail {
+            // Output still buffered would be lost.
+            let _ = io::stdout().flush();
+            exec_simple(argv, assigns, redirects, jobs, no_functions, true)
+        } else {
+            fork_and_wait(command, jobs, |jobs| {
+                exec_simple(argv, assigns, redirects, jobs, no_functions, false)
+            })
+        }
     }
 }
 
@@ -856,7 +867,10 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
         CommandKind::Simple { assigns, words } => {
             jobs.take_subst_status();
             match expand_words(words, jobs) {
-                Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs, false, false),
+                Ok(argv) => {
+                    let redirects = (&command.redirects[..], None);
+                    exec_simple(&argv, assigns, redirects, jobs, false, false)
+                }
                 Err(err) => report(err),
             }
         }
@@ -1083,7 +1097,10 @@ fn call_function(
         Ok(true)
     };
     let status = match set_up(jobs) {
-        Ok(false) => 1,
+        Ok(false) => {
+            assign_error(jobs);
+            1
+        }
         Ok(true) if !jobs.enter(&argv[0].to_string_lossy()) => 1,
         Ok(true) => {
             let args = argv[1..]
@@ -1201,13 +1218,28 @@ fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, Strin
 
 /// In a forked child: set the assignments in the environment, redirect, then run a built-in or
 /// exec the program.
+/// Can the variables of a command's assignments be set (none is readonly)?  Says which can't.
+fn assigns_writable(assigns: &[Assign], jobs: &Jobs) -> bool {
+    assigns
+        .iter()
+        .all(|assign| builtins::writable(jobs, OsStr::new(&assign.name)))
+}
+
+/// An assignment before a command failed (a readonly variable): a non-interactive shell exits
+/// (POSIX 2.8.1, as bash and dash), whatever the command.
+fn assign_error(jobs: &mut Jobs) {
+    if !jobs.interactive() {
+        jobs.set_jump(Some(Jump::Abort));
+    }
+}
+
 /// Run a simple command in a process of its own: a forked child, or (in_shell) the shell, as
 /// the last thing it does (see run_program_last).  A program replaces the process; a function
 /// or built-in runs in it.
 fn exec_simple(
     argv: &[OsString],
     assigns: &[Assign],
-    redirects: &[Redirect],
+    (redirects, targets): (&[Redirect], Option<&[Option<OsString>]>),
     jobs: &mut Jobs,
     mut no_functions: bool,
     in_shell: bool,
@@ -1223,7 +1255,7 @@ fn exec_simple(
         }
     }
     trace(argv, jobs);
-    if let Err(err) = apply_redirects(redirects, jobs, None) {
+    if let Err(err) = apply_redirects_with(redirects, targets, jobs, None) {
         return report(err);
     }
     let (skip, prefixed) = command_prefix(argv);
@@ -1301,6 +1333,8 @@ fn run_builtin_here(
     let failed = result.is_err() || builtins::take_error();
     if special && (assign_failed || (failed && !jobs.interactive())) {
         jobs.set_jump(Some(Jump::Abort));
+    } else if assign_failed {
+        assign_error(jobs);
     }
     let status = result.unwrap_or_else(report);
     restore_fds(saved);
@@ -1615,9 +1649,42 @@ fn open_new(path: &OsString) -> Result<RawFd, String> {
 fn apply_redirects(
     redirects: &[Redirect],
     jobs: &mut Jobs,
+    saved: Option<&mut Saved>,
+) -> Result<(), String> {
+    apply_redirects_with(redirects, None, jobs, saved)
+}
+
+/// The targets of redirections (the file or fd; None for a here-document), expanded.  For a
+/// program, this is done before the shell forks, so an expansion error in one ends a script
+/// (POSIX 2.8.1) as it does for the command's other words.
+fn expand_redirect_targets(
+    redirects: &[Redirect],
+    jobs: &mut Jobs,
+) -> Result<Vec<Option<OsString>>, String> {
+    redirects
+        .iter()
+        .map(|redirect| match redirect.op {
+            RedirOp::HereString | RedirOp::HereDoc | RedirOp::HereDocTabs => Ok(None),
+            _ => expand_target(&redirect.target, jobs).map(Some),
+        })
+        .collect()
+}
+
+/// apply_redirects, with the targets already expanded if targets is given (see
+/// expand_redirect_targets).
+fn apply_redirects_with(
+    redirects: &[Redirect],
+    targets: Option<&[Option<OsString>]>,
+    jobs: &mut Jobs,
     mut saved: Option<&mut Saved>,
 ) -> Result<(), String> {
-    for redirect in redirects {
+    for (i, redirect) in redirects.iter().enumerate() {
+        let expand_target = |word: &Word, jobs: &mut Jobs| match targets
+            .and_then(|targets| targets.get(i).cloned().flatten())
+        {
+            Some(target) => Ok(target),
+            None => expand_target(word, jobs),
+        };
         let fd = redirect.fd.unwrap_or(redirect.op.default_fd());
         // Save fd before opening anything: if it is free, the file opened could get its number.
         save_fd(fd, &mut saved)?;

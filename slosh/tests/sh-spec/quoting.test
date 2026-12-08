@@ -124,3 +124,12 @@ line two'
 ## stdout:
 line one
 line two
+
+#### $'...': a NUL ends the string, \c is a control character
+echo $'a\x00b' $'c\0d' e
+printf %s $'\cA\ca\c?' | od -An -tx1 | xargs
+# dash has no $'...'.
+## skip: dash
+## stdout:
+a c e
+01 01 7f

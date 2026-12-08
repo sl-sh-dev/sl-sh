@@ -518,10 +518,15 @@ readonly s
 #### a readonly variable can't be set for a command or a function
 readonly r=1
 f() { echo in-f; }
-r=2 f 2>/dev/null
-echo "st=$? $r"
-## skip: bash dash
-## stdout: st=1 1
+(r=2 f 2>/dev/null; echo not-reached)
+[ $? -ne 0 ] && echo "failed $r"
+(r=2 cat </dev/null 2>/dev/null; echo not-reached)
+[ $? -ne 0 ] && echo "failed $r"
+# An assignment error ends a non-interactive shell (POSIX 2.8.1, dash); bash goes on.
+## skip: bash
+## stdout:
+failed 1
+failed 1
 
 #### getopts
 set -- -a -b arg -cfile rest

@@ -26,6 +26,9 @@ struct Fields<'a> {
     mode: Mode,
     done: Vec<Field>,
     current: Option<Field>,
+    /// The last part was a ~ whose directory ends with / ($HOME=/): a / right after it is
+    /// dropped, so ~/x is /x, not //x (POSIX 2.6.1).
+    tilde_slash: bool,
 }
 
 /// What the words are expanded for.
@@ -47,6 +50,7 @@ impl<'a> Fields<'a> {
             mode,
             done: Vec::new(),
             current: None,
+            tilde_slash: false,
         }
     }
 
@@ -138,7 +142,15 @@ impl<'a> Fields<'a> {
             self.jobs.set_jump(Some(crate::jobs::Jump::Abort));
             return Err(crate::stack::TOO_DEEP.into());
         }
+        let tilde_slash = std::mem::take(&mut self.tilde_slash);
         match part {
+            WordPart::Lit(text) if tilde_slash && text.starts_with('/') => {
+                if quoted {
+                    self.quoted(&text[1..]);
+                } else {
+                    self.unquoted(&text[1..]);
+                }
+            }
             WordPart::Lit(text) if quoted => self.quoted(text),
             WordPart::Lit(text) => self.unquoted(text),
             WordPart::Quoted(text) => self.quoted(text),
@@ -151,7 +163,10 @@ impl<'a> Fields<'a> {
                 self.parts(parts, true)?;
             }
             WordPart::Tilde(user) => match tilde(user) {
-                Some(home) => self.quoted(&home),
+                Some(home) => {
+                    self.quoted(&home);
+                    self.tilde_slash = home.ends_with('/');
+                }
                 None => self.quoted(&format!("~{user}")),
             },
             WordPart::Param(param) => self.param(param, quoted)?,
@@ -172,7 +187,14 @@ impl<'a> Fields<'a> {
     fn op_word(&mut self, word: &Word, quoted: bool) -> Result<(), Error> {
         for part in &word.0 {
             match part {
-                WordPart::Lit(text) if !quoted => self.expanded(text),
+                WordPart::Lit(text) if !quoted => {
+                    let text = match text.strip_prefix('/') {
+                        Some(rest) if std::mem::take(&mut self.tilde_slash) => rest,
+                        _ => text,
+                    };
+                    self.tilde_slash = false;
+                    self.expanded(text)
+                }
                 part => self.part(part, quoted)?,
             }
         }
@@ -188,28 +210,33 @@ impl<'a> Fields<'a> {
         }
     }
 
+    /// $@ or $* (name), each parameter a field or joined.
+    fn all_args(&mut self, name: &str, quoted: bool) {
+        let args = self.jobs.positional().to_vec();
+        if quoted && name == "*" || self.mode != Mode::Fields {
+            // "$*" (and $@ where nothing is split): one string, joined with the first IFS
+            // character ($@ with a space).
+            let sep = match param_value(self.jobs, "IFS") {
+                Some(ifs) if name == "*" => ifs.chars().take(1).collect(),
+                _ => " ".to_string(),
+            };
+            self.result(&args.join(&sep), quoted);
+        } else {
+            // "$@", unquoted $@ and $*: each parameter is a field (then split if unquoted).
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    self.break_field();
+                }
+                self.result(arg, quoted);
+            }
+        }
+    }
+
     fn param(&mut self, param: &Param, quoted: bool) -> Result<(), Error> {
         let name = param.name.as_str();
         let all_args = matches!(name, "@" | "*");
         if all_args && param.op.is_none() && !param.length {
-            let args = self.jobs.positional().to_vec();
-            if quoted && name == "*" || self.mode != Mode::Fields {
-                // "$*" (and $@ where nothing is split): one string, joined with the first IFS
-                // character ($@ with a space).
-                let sep = match param_value(self.jobs, "IFS") {
-                    Some(ifs) if name == "*" => ifs.chars().take(1).collect(),
-                    _ => " ".to_string(),
-                };
-                self.result(&args.join(&sep), quoted);
-            } else {
-                // "$@", unquoted $@ and $*: each parameter is a field (then split if unquoted).
-                for (i, arg) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.break_field();
-                    }
-                    self.result(arg, quoted);
-                }
-            }
+            self.all_args(name, quoted);
             return Ok(());
         }
         let value = param_value(self.jobs, name);
@@ -248,6 +275,11 @@ impl<'a> Fields<'a> {
             Some(value) => !(op.starts_with(':') && value.is_empty()),
             None => false,
         };
+        // ${*-word}, ${@:=word} ... with parameters: as $* or $@ ("${*-x}" joins with IFS).
+        if all_args && set && matches!(op.trim_start_matches(':'), "-" | "=" | "?") {
+            self.all_args(name, quoted);
+            return Ok(());
+        }
         match op.trim_start_matches(':') {
             "-" if !set => self.op_word(word, quoted)?,
             "+" if set => self.op_word(word, quoted)?,

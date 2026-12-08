@@ -165,6 +165,9 @@ struct Parser<'a> {
     warnings: Vec<String>,
     /// How many $(...) the parser is inside.
     depth: usize,
+    /// Parsing the value of an assignment (x=...): in ${x-word} there, a ~ after a : is expanded
+    /// too (as dash).
+    assign_value: bool,
 }
 
 fn is_blank(ch: char) -> bool {
@@ -217,6 +220,7 @@ impl<'a> Parser<'a> {
             spliced: 0,
             warnings: Vec::new(),
             depth: 0,
+            assign_value: false,
         }
     }
 
@@ -1057,7 +1061,12 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     WordPart::DQuoted(self.dquoted(false)?)
                 }
-                '$' => self.dollar(false)?,
+                '$' => {
+                    let outer = std::mem::replace(&mut self.assign_value, assign_like);
+                    let part = self.dollar(false);
+                    self.assign_value = outer;
+                    part?
+                }
                 '`' => self.backquote(false)?,
                 '~' if (parts.is_empty() && lit.is_empty())
                     || (assign_like && (Some(lit.len()) == value_start || lit.ends_with(':'))) =>
@@ -1443,8 +1452,12 @@ impl<'a> Parser<'a> {
                 }
                 Some('$') => self.dollar(dquoted)?,
                 Some('`') => self.backquote(dquoted)?,
-                Some('~') if !dquoted && parts.is_empty() && lit.is_empty() => {
-                    match self.tilde(false) {
+                Some('~')
+                    if !dquoted
+                        && ((parts.is_empty() && lit.is_empty())
+                            || (self.assign_value && lit.ends_with(':'))) =>
+                {
+                    match self.tilde(self.assign_value) {
                         Some(part) => part,
                         None => {
                             self.pos += 1;
@@ -1477,7 +1490,14 @@ impl<'a> Parser<'a> {
             let ch = self.peek().ok_or(ParseError::Incomplete)?;
             self.pos += 1;
             match ch {
-                '\'' => return Ok(text),
+                '\'' => {
+                    // A NUL (\0, \x00) ends the string: what follows it is dropped (as bash; a
+                    // C string can't hold it).
+                    if let Some(end) = text.find('\0') {
+                        text.truncate(end);
+                    }
+                    return Ok(text);
+                }
                 '\\' => {
                     let esc = self.peek().ok_or(ParseError::Incomplete)?;
                     self.pos += 1;
@@ -1506,10 +1526,11 @@ impl<'a> Parser<'a> {
                         'x' => digits(self, 16, 2),
                         'u' => digits(self, 16, 4),
                         'U' => digits(self, 16, 8),
+                        // A control character: its low 5 bits (\c? is DEL), as bash and ksh.
                         'c' => {
                             let ch = self.peek().ok_or(ParseError::Incomplete)?;
                             self.pos += 1;
-                            Some(ch.to_ascii_uppercase() as u32 ^ 0x40)
+                            Some(if ch == '?' { 0x7f } else { ch as u32 & 0x1f })
                         }
                         '\\' | '\'' | '"' | '?' => Some(esc as u32),
                         _ => {
