@@ -1303,7 +1303,7 @@ dependencies = [
 [[package]]
 name = "sl-console"
 version = "0.11.0"
-source = "git+https://github.com/sl-sh-dev/sl-console.git?branch=modernize-2024#6305e10a2a1257102d1651007c100c7d59262aea"
+source = "git+https://github.com/sl-sh-dev/sl-console.git?branch=modernize-2024#9b19dda5335e7ffcb8f15ce82ec3a815b5610a12"
 dependencies = [
  "libc",
  "log",
@@ -1314,7 +1314,7 @@ dependencies = [
 [[package]]
 name = "sl-liner"
 version = "0.8.0"
-source = "git+https://github.com/sl-sh-dev/sl-liner.git?branch=modernize-2024#df9425134ea36449ea8e26de439c7518b17b7086"
+source = "git+https://github.com/sl-sh-dev/sl-liner.git?branch=modernize-2024#9c30e1591519a6fb1c8c23f98306c8cdacdd353a"
 dependencies = [
  "sl-console",
  "unicode-segmentation",
