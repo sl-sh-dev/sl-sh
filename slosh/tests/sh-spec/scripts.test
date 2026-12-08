@@ -1,0 +1,91 @@
+# Running script files and -c with arguments: $SH is the shell under test.
+
+#### a #!/bin/sh script gets $0 and its arguments
+printf '#!/bin/sh\necho "0=$0 1=$1 #=$#"\n' > s
+$SH ./s a b
+## stdout: 0=./s 1=a #=2
+
+#### -c's operands are $0 and the positional parameters
+$SH -c 'echo "0=$0 1=$1 #=$#"' name a b
+## stdout: 0=name 1=a #=2
+
+#### a script's commands run in order, functions and loops included
+cat > s <<'EOF'
+#!/bin/sh
+# a comment
+f() { echo "f: $*"; }
+f x y
+for i in 1 2; do
+  echo "loop $i"
+done
+( echo sub )
+EOF
+$SH ./s
+## stdout:
+f: x y
+loop 1
+loop 2
+sub
+
+#### a script's status is its last command's, or exit's
+printf 'true\nfalse\n' > a.sh
+$SH a.sh; echo "st=$?"
+printf 'echo hi\nexit 7\necho no\n' > b.sh
+$SH b.sh; echo "st=$?"
+## stdout:
+st=1
+hi
+st=7
+
+#### a script can use fds 3-9
+printf 'exec 3>out\necho three >&3\nexec 3>&-\ncat out\n' > s.sh
+$SH s.sh
+## stdout: three
+
+#### a missing script is status 127
+$SH ./nosuch.sh 2>/dev/null; echo "st=$?"
+## skip: dash
+## stdout: st=127
+
+#### a command reading stdin doesn't read the script
+printf 'read line\necho "got $line"\necho after\n' > r.sh
+echo input | $SH r.sh
+## stdout:
+got input
+after
+
+#### a syntax error ends the script after the commands before it
+printf 'echo one\nif then\necho two\n' > e.sh
+$SH e.sh 2>/dev/null; echo "st=$?"
+## stdout:
+one
+st=2
+
+#### #!/usr/bin/env bash, a .sh name, or --posix make a POSIX script
+printf '#!/usr/bin/env bash\n( echo env )\n' > e1
+printf '( echo ext )\n' > e2.sh
+printf '( echo flag )\n' > e3
+$SH ./e1; $SH e2.sh; $SH --posix e3
+## skip: bash dash
+## stdout:
+env
+ext
+flag
+
+#### a script without those is Lisp
+printf '(prn "lisp")\n' > l
+$SH l
+## skip: bash dash
+## stdout: lisp
+
+#### a POSIX script doesn't load init.slosh
+echo '(prn "from init")' > .config/slosh/init.slosh
+printf '#!/bin/sh\necho script\n' > s
+$SH ./s
+## skip: bash dash
+## stdout: script
+
+#### --posix stdin runs every line as shell commands
+printf '(echo sub)\n' | $SH --posix
+## skip: bash dash
+## stdout: sub

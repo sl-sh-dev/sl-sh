@@ -17,6 +17,62 @@ pub struct Config {
     pub interactive: bool,
     /// -s: read commands from stdin (the operands are arguments).
     pub stdin: bool,
+    /// --posix or --lisp: what a script, -c's text or stdin is (see script_mode).  Without
+    /// it, -c and stdin decide for each command (shell or Lisp) and a script is Lisp unless
+    /// its `#!` line or extension says POSIX.
+    pub mode: Option<ScriptMode>,
+}
+
+/// What a script is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptMode {
+    /// POSIX shell commands, run as sh runs a script.
+    Posix,
+    /// slosh Lisp.
+    Lisp,
+}
+
+/// Shells whose scripts run as POSIX scripts when a `#!` line names them.
+const POSIX_SHELLS: &[&str] = &["sh", "bash", "dash", "ksh", "mksh", "ash", "yash", "posh"];
+
+/// What a script file is: the --posix or --lisp flag if given; else what its `#!` line names
+/// (a POSIX shell, directly or through env, is POSIX; slosh is Lisp unless the line gives
+/// slosh --posix); else POSIX for a `.sh` file; else Lisp.
+pub fn script_mode(path: &str, first_line: &str, flag: Option<ScriptMode>) -> ScriptMode {
+    if let Some(mode) = flag {
+        return mode;
+    }
+    if let Some(mode) = first_line.strip_prefix("#!").and_then(shebang_mode) {
+        return mode;
+    }
+    if path.ends_with(".sh") {
+        ScriptMode::Posix
+    } else {
+        ScriptMode::Lisp
+    }
+}
+
+/// The mode a `#!` line (after the `#!`) asks for, if it names a POSIX shell or slosh.
+fn shebang_mode(line: &str) -> Option<ScriptMode> {
+    let base = |word: &str| word.rsplit('/').next().unwrap_or(word).to_string();
+    let mut words = line.split_whitespace();
+    let mut program = base(words.next()?);
+    if program == "env" {
+        // env [-S] [-i] [NAME=value...] program [args]
+        program = base(words.find(|word| !word.starts_with('-') && !word.contains('='))?);
+    }
+    if POSIX_SHELLS.contains(&program.as_str()) {
+        return Some(ScriptMode::Posix);
+    }
+    if program == "slosh" {
+        let posix = words.any(|word| word == "--posix");
+        return Some(if posix {
+            ScriptMode::Posix
+        } else {
+            ScriptMode::Lisp
+        });
+    }
+    None
 }
 
 pub const VERSION_STRING: &str = env!("VERSION_STRING");
@@ -24,10 +80,13 @@ pub const VERSION_STRING: &str = env!("VERSION_STRING");
 const HELP: &str = r#"slosh - Simple Lisp Shell
 
 USAGE:
-    slosh [-ils] [-c command [arg...]] [script [arg...]]
+    slosh [-ils] [--posix|--lisp] [-c command [name [arg...]]] [script [arg...]]
 
 OPTIONS:
     -c command     Run command (shell commands or Lisp) instead of entering the REPL.
+                   The arguments after it are $0, $1 ... (as in sh).
+    --posix        The script, command or stdin is POSIX shell commands (no Lisp).
+    --lisp         The script, command or stdin is Lisp.
     -i             Interactive: read the startup file (init.slosh) even with -c.
     -l, --login    Login shell (slosh has no separate login startup file).
     -s             Read commands from stdin.
@@ -35,7 +94,9 @@ OPTIONS:
     -h, --help     Print help (this) and exit.
 
 Options can be combined (-lc, -ilc) and may follow -c (-c -l command), as in sh.
-Without -c, -s or a script, slosh starts the REPL on a terminal, or runs stdin."#;
+Without -c, -s or a script, slosh starts the REPL on a terminal, or runs stdin.
+A script is Lisp unless --posix is given, its #! line names a POSIX shell (sh, bash,
+dash, ksh ...) or slosh --posix, or its name ends in .sh."#;
 
 /// Why the command line didn't give a config to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +140,8 @@ pub fn parse_args(args: Vec<OsString>) -> Result<Config, ConfigExit> {
             "--" => break,
             "-" => break,
             "--login" => config.login = true,
+            "--posix" => config.mode = Some(ScriptMode::Posix),
+            "--lisp" => config.mode = Some(ScriptMode::Lisp),
             "-v" | "--version" => {
                 println!("{VERSION_STRING}");
                 return Err(ConfigExit::Done);
@@ -200,6 +263,41 @@ mod tests {
         assert_eq!(config.args, ["a", "b"]);
         assert_eq!(parse(&["slosh"]).unwrap(), Config::default());
         assert_eq!(parse(&["slosh", "-"]).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn modes() {
+        assert_eq!(
+            parse(&["slosh", "--posix", "x"]).unwrap().mode,
+            Some(ScriptMode::Posix)
+        );
+        assert_eq!(
+            parse(&["slosh", "--lisp", "-c", "x"]).unwrap().mode,
+            Some(ScriptMode::Lisp)
+        );
+        let posix = Some(ScriptMode::Posix);
+        let mode = |path, line| script_mode(path, line, None);
+        assert_eq!(mode("s", "#!/bin/sh"), ScriptMode::Posix);
+        assert_eq!(mode("s", "#! /bin/bash -e"), ScriptMode::Posix);
+        assert_eq!(mode("s", "#!/usr/bin/env bash"), ScriptMode::Posix);
+        assert_eq!(mode("s", "#!/usr/bin/env -S dash -e"), ScriptMode::Posix);
+        assert_eq!(mode("s", "#!/usr/bin/env A=1 ksh"), ScriptMode::Posix);
+        assert_eq!(mode("s", "#!/usr/local/bin/slosh"), ScriptMode::Lisp);
+        assert_eq!(mode("s.sh", "#!/usr/local/bin/slosh"), ScriptMode::Lisp);
+        assert_eq!(
+            mode("s", "#!/usr/bin/env -S slosh --posix"),
+            ScriptMode::Posix
+        );
+        assert_eq!(mode("s.sh", ""), ScriptMode::Posix);
+        assert_eq!(mode("s.sh", "#!/usr/bin/python3"), ScriptMode::Posix);
+        assert_eq!(mode("s", "echo hi"), ScriptMode::Lisp);
+        assert_eq!(mode("s.slosh", "(prn 1)"), ScriptMode::Lisp);
+        assert_eq!(mode("s", "#!/usr/bin/zsh"), ScriptMode::Lisp);
+        assert_eq!(script_mode("s.slosh", "", posix), ScriptMode::Posix);
+        assert_eq!(
+            script_mode("s.sh", "#!/bin/sh", Some(ScriptMode::Lisp)),
+            ScriptMode::Lisp
+        );
     }
 
     #[test]

@@ -172,11 +172,14 @@ Shell commands follow POSIX sh, with a few bash extensions:
   ```
 
   `-c` loads the core Lisp library but not `init.slosh` (as `sh -c` reads no startup file).
-  `-i` loads `init.slosh` too.
+  `-i` loads `init.slosh` too. As in sh, the operands after the text are `$0`, `$1` ...:
+  `slosh -c 'echo $1' name a` prints `a`.
 - **Piped input** (`slosh < file`, `cmd | slosh`, `slosh -s`): read the same way, also without
   `init.slosh` unless `-i` is given. As in sh, a command in the script that reads stdin gets
   the rest of the script (`slosh < file` moves the file offset back after each unit, and a pipe
-  is read one byte at a time).
+  is read one byte at a time). `-s`'s operands are `$1` ...
+- **`--posix` and `--lisp`** make `-c`'s text, piped input or a script all shell commands
+  (a line starting with `(` is a subshell) or all Lisp.
 - **Options** work as in sh, so other programs can start slosh as they start sh or bash:
   `-c`, `-i`, `-l`/`--login`, `-s`, combined (`-lc`, `-ilc`) or after `-c` (`slosh -c -l
   'cmd'`), and a login shell from a program name starting with `-`.
@@ -184,4 +187,9 @@ Shell commands follow POSIX sh, with a few bash extensions:
   `nil` prints it, as at the prompt.
 - **The exit status** is that of the last shell command. A Lisp form that works leaves the
   status alone, and a Lisp error sets it to 1.
-- **Script files** (`slosh script`) are Lisp.
+- **Script files** (`slosh script [args]`) are Lisp unless `--posix` is given, the `#!` line
+  names a POSIX shell (`#!/bin/sh`, `#!/usr/bin/env bash`; also `sh`, `dash`, `ksh`, `mksh`,
+  `ash`, `yash`, `posh`) or `slosh --posix`, or the name ends in `.sh`. A POSIX script runs
+  as sh runs one: one complete command at a time (a syntax error ends it after the commands
+  before it), without `init.slosh`, with `$0` its name and its operands `$1` ...; a missing
+  script is status 127. Lisp scripts load `init.slosh` first, as before.

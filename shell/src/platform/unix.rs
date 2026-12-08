@@ -210,6 +210,11 @@ impl Platform for Sys {
         exec_error_status(program, &io::Error::last_os_error())
     }
 
+    fn dup_fd_high(fd: UnixFileDesc) -> Result<UnixFileDesc, io::Error> {
+        let new = cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 10) })?;
+        Ok(UnixFileDesc(new))
+    }
+
     fn stack_lowest_address() -> usize {
         stack::lowest_address()
     }
