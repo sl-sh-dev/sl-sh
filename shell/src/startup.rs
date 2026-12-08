@@ -20,6 +20,22 @@ pub fn init_env() {
         // Safety: at startup, before the shell starts threads.
         unsafe { env::set_var("PATH", DEFAULT_PATH) };
     }
+    // $IFS from the environment is not used (as dash and bash; a script shouldn't split words
+    // as its caller chose).
+    if env::var_os("IFS").is_some() {
+        // Safety: as above.
+        unsafe { env::set_var("IFS", DEFAULT_IFS) };
+    }
+}
+
+/// $IFS when the shell starts: space, tab and newline.
+pub const DEFAULT_IFS: &str = " \t\n";
+
+/// Set the shell variables a shell starts with (after init_env): $IFS (POSIX 2.5.3).
+pub fn init_vars(jobs: &mut Jobs) {
+    if env::var_os("IFS").is_none() {
+        jobs.set_local_var("IFS".into(), DEFAULT_IFS.into());
+    }
 }
 
 /// Read the startup files of a POSIX shell, as sh does: a login shell runs `/etc/profile` then

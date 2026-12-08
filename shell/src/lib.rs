@@ -29,6 +29,15 @@ pub mod startup;
 pub mod test_builtin;
 pub mod traps;
 
+/// The shell's argv\[0\] as it was started (`$0` of `sh -c` without a name, or of a script
+/// read from stdin): `/bin/sh`, `-sh` ...
+pub fn shell_arg0() -> String {
+    std::env::args_os()
+        .next()
+        .map(|arg0| arg0.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "slosh".to_string())
+}
+
 /// The name to start error messages with, as sh and bash do ("bash: foo: command not found").
 /// This is the file name of the running program (argv\[0\]), or "slosh" if that is not available.
 pub fn shell_name() -> String {

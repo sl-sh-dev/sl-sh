@@ -644,6 +644,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
     let mut status = 0;
     if let Some(config) = get_config() {
         shell::startup::init_env();
+        SHELL_ENV.with(|jobs| shell::startup::init_vars(&mut jobs.borrow_mut()));
         ENV.with(|renv| {
             let mut env = renv.borrow_mut();
             env.pause_gc();
@@ -689,7 +690,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         if config.command.is_none() && config.script.is_none() {
             // The REPL, or commands from stdin (-s, or stdin is not a terminal).  -s's
             // operands are the positional parameters.
-            set_shell_args(shell::shell_name(), config.args.clone());
+            set_shell_args(shell::shell_arg0(), config.args.clone());
             if mode != Some(ScriptMode::Posix) {
                 load_core_slosh();
             }
@@ -730,7 +731,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         } else if let Some(command) = config.command {
             // As sh -c: the operands are $0 (the shell's name without one) and $1 ...
             let mut args = config.args.into_iter();
-            let arg0 = args.next().unwrap_or_else(shell::shell_name);
+            let arg0 = args.next().unwrap_or_else(shell::shell_arg0);
             set_shell_args(arg0.clone(), args.collect());
             // Core Lisp but not init.slosh (as sh -c does not read a startup file), unless -i
             // (as bash -i -c reads .bashrc; editors run `$SHELL -i -l -c env` to get the user's

@@ -1213,14 +1213,46 @@ fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, Strin
     if jobs.option(Opt::Xtrace) {
         trace_line(&format!("case {} in", trace_quote(&word)), jobs);
     }
-    for arm in arms {
-        for pattern in &arm.patterns {
-            if crate::glob::matches(&expand_pattern(pattern, jobs)?, &word) {
-                return Ok(run_list(&arm.body, jobs));
+    let mut status = 0;
+    let mut next = 0;
+    'arms: while next < arms.len() {
+        // The first arm from next whose pattern matches.
+        let mut found = None;
+        for (i, arm) in arms.iter().enumerate().skip(next) {
+            for pattern in &arm.patterns {
+                if crate::glob::matches(&expand_pattern(pattern, jobs)?, &word) {
+                    found = Some(i);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some(mut i) = found else {
+            break;
+        };
+        loop {
+            let arm = &arms[i];
+            status = run_list(&arm.body, jobs);
+            if jobs.jump().is_some() {
+                break 'arms;
+            }
+            i += 1;
+            match arm.end {
+                CaseEnd::Break => break 'arms,
+                // The next arm's body, without matching (2.9.4.3).  ($? is what the last
+                // command set: an empty body leaves it.)
+                CaseEnd::FallThrough if i < arms.len() => {}
+                CaseEnd::FallThrough => break 'arms,
+                CaseEnd::Continue => {
+                    next = i;
+                    continue 'arms;
+                }
             }
         }
     }
-    Ok(0)
+    Ok(status)
 }
 
 /// In a forked child: set the assignments in the environment, redirect, then run a built-in or

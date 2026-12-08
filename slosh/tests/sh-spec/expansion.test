@@ -227,3 +227,11 @@ $SH e.sh 2>/dev/null || echo ended
 ## stdout:
 ended
 ended
+
+#### ${#-word} and the like are $# with an operator
+b() { printf '[%s]' "$@"; echo; }
+b ${#-""} ${#?X} ${#+""} "${#:+}" ${#=""} "${#:=}"
+set -- a b; b ${#} ${##} ${#?} ${##2} ${#x}
+## stdout:
+[0][0][][][0][0]
+[2][1][1][0]

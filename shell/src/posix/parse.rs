@@ -498,7 +498,7 @@ impl<'a> Parser<'a> {
             if self.command_aliases() && matches!(self.peek(), None | Some('\n')) {
                 continue;
             }
-            if ends.contains(&";;") && self.looking_at_op(";;")
+            if ends.contains(&";;") && self.case_arm_end()
                 || self
                     .reserved_word()
                     .is_some_and(|word| ends.contains(&word))
@@ -513,11 +513,11 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     true
                 }
+                Some(';') if ends.contains(&";;") && self.case_arm_end() => false,
                 Some(';') if self.op_at(1, |ch| ch == ';') != Some(';') => {
                     self.pos += 1;
                     false
                 }
-                Some(';') if ends.contains(&";;") => false,
                 None | Some('\n') => false,
                 Some(ch) if Some(ch) == close => false,
                 // The word that ends the list needs no separator after a compound command
@@ -967,15 +967,36 @@ impl<'a> Parser<'a> {
                 }
             }
             let body = self.program(None, &["esac", ";;"])?;
-            arms.push(CaseArm { patterns, body });
-            if self.looking_at_op(";;") {
+            let end = if self.looking_at_op(";;&") {
+                self.pos += 3;
+                CaseEnd::Continue
+            } else if self.looking_at_op(";;") {
                 self.pos += 2;
+                CaseEnd::Break
+            } else if self.looking_at_op(";&") {
+                self.pos += 2;
+                CaseEnd::FallThrough
             } else {
                 self.expect("esac")?;
+                arms.push(CaseArm {
+                    patterns,
+                    body,
+                    end: CaseEnd::Break,
+                });
                 break;
-            }
+            };
+            arms.push(CaseArm {
+                patterns,
+                body,
+                end,
+            });
         }
         Ok(CommandKind::Case { word, arms })
+    }
+
+    /// Is a case arm's end (`;;`, `;&` or `;;&`) here?
+    fn case_arm_end(&mut self) -> bool {
+        self.looking_at_op(";;") || self.looking_at_op(";&")
     }
 
     /// The end of the word here if it is plain text (no quotes, $, ` or \\), else None.
@@ -1517,7 +1538,15 @@ impl<'a> Parser<'a> {
         // Everything up to the word is joined (see join).
         let any = |_| true;
         self.join(self.pos, any);
-        let length = self.peek() == Some('#') && self.op_at(1, any).is_some_and(|ch| ch != '}');
+        // ${#x} is x's length, but ${#-word} ${#:+word} ${##pattern} ... are $# with an op
+        // (${#-} and ${##} are lengths).
+        let length = self.peek() == Some('#')
+            && match self.op_at(1, any) {
+                None | Some('}') => false,
+                Some('-' | '=' | '?' | '+' | '#' | '%') => self.op_at(2, any) == Some('}'),
+                Some(':') => false,
+                Some(_) => true,
+            };
         if length {
             self.pos += 1;
         }
