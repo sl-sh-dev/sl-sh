@@ -88,7 +88,8 @@ fn sh_run(
         let jobs = &mut jobs_ref.borrow_mut();
         let program = {
             let jobs = &*jobs;
-            shell::posix::parse(&command, &|name| jobs.get_alias(name))
+            // Its lines count from the line running (a Lisp form in a script).
+            shell::posix::parse_at(&command, &|name| jobs.get_alias(name), shell::lineno())
         }
         .map_err(|e| VMError::new_compile(format!("sh: {e}")))?;
         if !pipes.is_empty() {

@@ -53,6 +53,11 @@ pub fn set_script_name(name: Option<String>) -> Option<String> {
     SCRIPT_NAME.with(|script| script.replace(name))
 }
 
+/// The name of the script running (see set_script_name).
+pub fn script_name() -> Option<String> {
+    SCRIPT_NAME.with(|script| script.borrow().clone())
+}
+
 /// The line of the command running, counted in its script (`$LINENO`).
 pub fn lineno() -> usize {
     LINENO.with(|line| line.get())

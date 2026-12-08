@@ -242,3 +242,132 @@ pipe-survived
 cat st=0
 from-stdin
 end
+
+#### an error under ! still ends a script, with a failing status
+printf '! echo ${u?}\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+printf 'f() { ! echo ${u?}; }; f\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+## stdout:
+ended
+ended
+
+#### exec's redirection and assignment errors end a script, but not under command
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'exec 3</nonexistent'
+t 'readonly r=1; r=2 exec'
+t 'exec >/nonexistent/x /bin/echo hi'
+t 'f() { exec 3</nonexistent; echo in-f; }; f'
+t 'command exec 3</nonexistent'
+t 'readonly r=1; for r in 1; do :; done'
+## stdout:
+ended
+ended
+ended
+ended
+after
+ended
+
+#### a count that isn't a number ends a script; one out of range doesn't (bash)
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'shift abc'
+t 'for i in 1; do continue abc; done'
+t 'f() { return abc; }; f'
+t 'for i in 1; do break 0; done'
+t 'for i in 1; do break 1 2; done'
+t 'f() { return 1 2; }; f'
+## skip: dash
+## stdout:
+ended
+ended
+ended
+after
+after
+after
+
+#### -c's errors are named by its $0
+$SH -c 'echo a
+nosuchcmd' myname 2>&1 >/dev/null | sed 's/: [^:]*$//'
+## skip: dash
+## stdout: myname: line 2: nosuchcmd
+
+#### a script from a pipe or /dev/stdin is read whole
+echo 'echo hi' | $SH --posix /dev/stdin
+## skip: dash
+## stdout: hi
+
+#### a script can use fd 10
+printf 'exec 10>f10\necho ten >&10\nexec 10>&-\ncat f10\n' > fd.sh
+$SH fd.sh
+## skip: dash
+## stdout: ten
+
+#### a directory is not a script
+mkdir -p d.sh
+$SH d.sh 2>/dev/null
+echo st=$?
+## skip: dash
+## stdout: st=126
+
+#### a function's errors name the file it was defined in
+printf 'g() {\n  echo "in g $LINENO"\n  nosuchcmd_g\n}\n' > b.sh
+printf '. ./b.sh\ng\n' > a.sh
+$SH a.sh 2>&1 | sed 's/: [^:]*$//'
+## skip: dash
+## stdout:
+in g 2
+./b.sh: line 3: nosuchcmd_g
+
+#### an alias's newlines are not lines of the script
+cat > al.sh <<'EOF'
+alias nl3='echo a
+echo b
+'
+if true; then nl3
+fi
+echo "l6 $LINENO"
+EOF
+$SH al.sh
+## skip: dash
+## stdout:
+a
+b
+l6 6
+
+#### a . file and eval run the lines before a syntax error
+printf 'echo s1\n\nfi\necho s2\n' > syn.sh
+. ./syn.sh 2>/dev/null
+echo "after $?"
+(eval 'echo e1
+(') 2>/dev/null || :
+## skip: dash
+## stdout:
+s1
+after 2
+e1
+
+#### the end of a script ends a here-document, and a backslash at the end is itself
+printf 'cat <<EOF\nhello\n' > h.sh
+$SH h.sh 2>/dev/null
+printf 'echo a \\' > b.sh
+$SH b.sh
+printf 'echo a \\\n' > b.sh
+$SH b.sh
+## stdout:
+hello
+a \
+a
+
+#### $LINENO in Lisp's sh is the line of the form
+printf 'echo a\n\n(do (sh "echo l3 $LINENO") nil)\n' | $SH
+## skip: bash dash
+## stdout:
+a
+l3 3
+
+#### a long script is read as it runs, not again for each line
+{ echo 'cat <<EOF'; i=0; while [ $i -lt 3000 ]; do echo "line $i"; i=$((i + 1)); done; echo EOF; echo 'echo done'; } > long.sh
+$SH long.sh | tail -2
+## stdout:
+line 2999
+done

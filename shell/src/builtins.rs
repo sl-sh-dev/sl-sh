@@ -17,6 +17,13 @@ fn builtin_error(builtin: &str, msg: impl Display) {
     errln!("{}: {builtin}: {msg}", crate::msg_prefix());
 }
 
+/// Print an error as builtin_error does, for one that doesn't end a script even from a special
+/// built-in (as bash: a count out of range, too many arguments; but not a count that isn't a
+/// number).
+fn builtin_warning(builtin: &str, msg: impl Display) {
+    errln!("{}: {builtin}: {msg}", crate::msg_prefix());
+}
+
 thread_local! {
     /// A built-in reported an error (see note_error).
     static ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1110,7 +1117,7 @@ fn shift(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         [] => 1,
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             Ok(n) if n < 0 => {
-                builtin_error("shift", format!("{n}: shift count out of range"));
+                builtin_warning("shift", format!("{n}: shift count out of range"));
                 return 1;
             }
             Ok(n) => n as usize,
@@ -1123,13 +1130,13 @@ fn shift(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
         },
         _ => {
-            builtin_error("shift", "too many arguments");
+            builtin_warning("shift", "too many arguments");
             return 2;
         }
     };
     let mut positional = jobs.replace_positional(Vec::new());
     if n > positional.len() {
-        builtin_error("shift", format!("{n}: shift count out of range"));
+        builtin_warning("shift", format!("{n}: shift count out of range"));
         jobs.replace_positional(positional);
         return 1;
     }
@@ -1395,7 +1402,7 @@ fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
         },
         _ => {
-            builtin_error("return", "too many arguments");
+            builtin_warning("return", "too many arguments");
             return 1;
         }
     };
@@ -1956,7 +1963,7 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             Ok(n) if n <= 0 => {
                 // As bash: an error, and it leaves every loop.
-                builtin_error(name, format!("{n}: loop count out of range"));
+                builtin_warning(name, format!("{n}: loop count out of range"));
                 if jobs.loop_depth() > 0 {
                     jobs.set_jump(Some(crate::jobs::Jump::Break(jobs.loop_depth())));
                 }
@@ -1968,11 +1975,11 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                     name,
                     format!("{}: numeric argument required", arg.to_string_lossy()),
                 );
-                return 1;
+                return 2;
             }
         },
         _ => {
-            builtin_error(name, "too many arguments");
+            builtin_warning(name, "too many arguments");
             return 1;
         }
     };
@@ -2002,7 +2009,7 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
         },
         _ => {
-            builtin_error("exit", "too many arguments");
+            builtin_warning("exit", "too many arguments");
             return 1;
         }
     };

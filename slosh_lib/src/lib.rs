@@ -666,7 +666,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             // As sh -c: the operands are $0 (the shell's name without one) and $1 ...
             let mut args = config.args.into_iter();
             let arg0 = args.next().unwrap_or_else(shell::shell_name);
-            set_shell_args(arg0, args.collect());
+            set_shell_args(arg0.clone(), args.collect());
             // Core Lisp but not init.slosh (as sh -c does not read a startup file), unless -i
             // (as bash -i -c reads .bashrc; editors run `$SHELL -i -l -c env` to get the user's
             // environment).
@@ -675,7 +675,8 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 load_sloshrc_inner();
             }
             // No job control for -c (as in sh): commands stay in slosh's process group.
-            status = run_units(command.as_bytes(), config.mode, shell::shell_name());
+            // Errors say "$0: line 2: ..." (as bash).
+            status = run_units(command.as_bytes(), config.mode, arg0);
             SHELL_ENV.with(|jobs| {
                 jobs.borrow_mut().reap_procs();
             });
@@ -690,11 +691,10 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             set_shell_args(script.clone(), config.args);
             load_core_slosh();
             // No job control for scripts (as in sh): commands stay in slosh's process group.
-            status = run_units(
-                std::io::BufReader::new(file),
-                Some(ScriptMode::Posix),
-                script,
-            );
+            shell::set_script_name(Some(script));
+            let mut file = file;
+            status = SHELL_ENV
+                .with(|jobs| shell::posix::exec::run_script(&mut file, &mut jobs.borrow_mut()));
             SHELL_ENV.with(|jobs| {
                 jobs.borrow_mut().reap_procs();
             });
@@ -762,6 +762,7 @@ fn run_shell_tty() -> i32 {
     });
     let mut status = 0;
     let mut input_errors = 0;
+    let mut next_line = 1;
     loop {
         SHELL_ENV.with(|jobs| {
             jobs.borrow_mut().reap_procs();
@@ -801,6 +802,9 @@ fn run_shell_tty() -> i32 {
         }
 
         con.history.push(&res).expect("Failed to push history.");
+        // $LINENO counts the lines typed (as bash), from the line this one starts on.
+        shell::set_lineno(next_line);
+        next_line += res.lines().count().max(1);
         status = exec_expr_or_run_command(&res, status).0;
     }
     status
@@ -873,14 +877,33 @@ fn set_shell_args(arg0: String, positional: Vec<String>) {
 /// (127 if it doesn't exist, 126 otherwise, as sh).  None for a Lisp script.  A file that can't
 /// be read and gives no sign of being POSIX is left to the Lisp loader, which reports it.
 fn posix_script(script: &str, flag: Option<ScriptMode>) -> Option<Result<File, i32>> {
-    let file = File::open(script);
+    use std::io::Seek;
+    let file = File::open(script).and_then(|file| {
+        // A directory opens, but can't be read.
+        if file.metadata()?.is_dir() {
+            Err(std::io::Error::new(
+                ErrorKind::IsADirectory,
+                "Is a directory",
+            ))
+        } else {
+            Ok(file)
+        }
+    });
     let mut first_line = String::new();
-    if let Ok(mut file) = file.as_ref() {
+    // The #! line is only looked at without a flag, and only in a file that can be read again
+    // from the start: what is read from a pipe (/dev/stdin, <(...)) would be lost.
+    if flag.is_none()
+        && let Ok(mut file) = file.as_ref()
+        && file.stream_position().is_ok()
+    {
         // The first line only, from the first 256 bytes (a binary file has no newline).
         let mut head = [0u8; 256];
         let n = std::io::Read::read(&mut file, &mut head).unwrap_or(0);
         let line = head[..n].split(|&b| b == b'\n').next().unwrap_or_default();
         first_line = String::from_utf8_lossy(line).into_owned();
+        if file.seek(std::io::SeekFrom::Start(0)).is_err() {
+            first_line.clear();
+        }
     }
     if shell::config::script_mode(script, first_line.trim_end(), flag) != ScriptMode::Posix {
         return None;
@@ -901,10 +924,6 @@ fn posix_script(script: &str, flag: Option<ScriptMode>) -> Option<Result<File, i
         }
     };
     use shell::platform::FromFileDesc;
-    use std::io::Seek;
-    // Read from the start (the first line was read through this file).
-    let mut file = file;
-    let _ = file.seek(std::io::SeekFrom::Start(0));
     let fd = file.into();
     let fd = match Sys::dup_fd_high(fd) {
         Ok(high) => {
@@ -923,9 +942,6 @@ trait ScriptSource: BufRead {
 }
 
 impl ScriptSource for &[u8] {}
-
-/// A POSIX script file (it isn't stdin, so the commands it runs can't read it).
-impl ScriptSource for std::io::BufReader<File> {}
 
 /// stdin as the script, read the way sh reads it so that a command in the script that reads
 /// stdin gets the rest of the script (`sh -c read` reads the next line): a file is read in
@@ -1024,7 +1040,12 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
-                eprintln!("{}: error reading input: {err}", shell::shell_name());
+                eprintln!(
+                    "{}: error reading input: {}",
+                    shell::msg_prefix(),
+                    shell::error_reason(&err)
+                );
+                status = 2;
                 break;
             }
         }
@@ -1052,15 +1073,16 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         }
         unit.clear();
     }
-    // Run what is left at the end (it is incomplete, so this reports the error where the text
-    // ends, as bash: after the last newline, the next line).
+    // Run what is left at the end: it is incomplete (the parser reports the line where it
+    // ends), or complete only with aliases the completeness check doesn't know.
     if !unit.trim().is_empty() {
-        shell::set_lineno(if unit.ends_with('\n') {
-            next_line
-        } else {
-            next_line - 1
-        });
-        status = run_unit(unit.trim_end_matches(['\n', '\r']), status, mode).0;
+        shell::set_lineno(unit_line);
+        // With its last newline: an unexpected end is after it, on the next line (as bash).
+        let mut text = unit.trim_end_matches(['\n', '\r']).to_string();
+        if unit.ends_with('\n') {
+            text.push('\n');
+        }
+        status = run_unit(&text, status, mode).0;
     }
     SHELL_ENV.with(|jobs| {
         jobs.borrow_mut().reap_procs();

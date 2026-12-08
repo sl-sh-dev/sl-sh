@@ -211,7 +211,10 @@ impl Platform for Sys {
     }
 
     fn dup_fd_high(fd: UnixFileDesc) -> Result<UnixFileDesc, io::Error> {
-        let new = cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 10) })?;
+        // 255 and up, as bash, out of the way of fds scripts use (exec 10>file); 10 and up if
+        // the fd limit is lower.
+        let new = cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 255) })
+            .or_else(|_| cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 10) }))?;
         Ok(UnixFileDesc(new))
     }
 

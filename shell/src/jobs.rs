@@ -305,6 +305,8 @@ pub struct Jobs {
     jump: Option<Jump>,
     /// Shell functions by name: the compound command (with its redirections) each runs.
     functions: HashMap<String, Rc<Command>>,
+    /// The script each function was defined in (for its error messages), if any.
+    function_files: HashMap<String, String>,
     /// One frame per function call running: the variables its `local` saved, to restore when
     /// it returns.
     frames: Vec<Vec<SavedVar>>,
@@ -386,6 +388,7 @@ impl Jobs {
             loop_depth: 0,
             jump: None,
             functions: HashMap::new(),
+            function_files: HashMap::new(),
             frames: Vec::new(),
             sourcing: 0,
             readonly: HashSet::new(),
@@ -412,13 +415,23 @@ impl Jobs {
         self.functions.get(name).cloned()
     }
 
-    /// Define (or redefine) a shell function.
+    /// Define (or redefine) a shell function, in the script running (crate::script_name).
     pub fn set_function(&mut self, name: String, body: Rc<Command>) {
+        match crate::script_name() {
+            Some(file) => self.function_files.insert(name.clone(), file),
+            None => self.function_files.remove(&name),
+        };
         self.functions.insert(name, body);
+    }
+
+    /// The script the function called name was defined in, if it was defined in one.
+    pub fn function_file(&self, name: &str) -> Option<String> {
+        self.function_files.get(name).cloned()
     }
 
     /// Remove a shell function; true if there was one.
     pub fn remove_function(&mut self, name: &str) -> bool {
+        self.function_files.remove(name);
         self.functions.remove(name).is_some()
     }
 
