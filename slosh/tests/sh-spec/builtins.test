@@ -688,3 +688,54 @@ hi
 x=2 command exec
 echo ${x-unset}
 ## stdout: unset
+
+#### test with too many ( is an error, not a crash
+a=; i=0
+while [ $i -lt 10000 ]; do a="$a \\("; i=$((i + 1)); done
+eval "test $a"; echo not reached
+echo next
+## skip: bash dash
+## stdout: next
+## stderr: nonempty
+
+#### test counts any number of !
+test ! ! ! ! ! a; echo $?
+test ! ! ! ! a; echo $?
+## stdout:
+1
+0
+
+#### an assignment before local: the local stays, the old value comes back
+f() { x=1 local x=2; echo "in[$x]"; }
+x=9; f; echo "out[$x]"
+g() { local x=5; x=1 local x=2; echo "in[$x]"; }
+g; echo "out[$x]"
+## skip: dash
+## stdout:
+in[2]
+out[9]
+in[2]
+out[9]
+
+#### export of an unset variable exports it when set
+export zz
+export -p | grep -c 'export zz$'
+zz=1
+sh -c 'echo ${zz-unset}'
+## skip: dash
+## stdout:
+1
+1
+
+#### set + -- and set - --
+set + -- a b; echo $#
+set - -- a b; echo $#
+## stdout:
+2
+3
+
+#### builtin -- name
+builtin -- cd /
+pwd
+## skip: dash
+## stdout: /

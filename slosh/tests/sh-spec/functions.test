@@ -294,3 +294,18 @@ f
 ## stdout:
 inner
 EOF
+
+#### unset of a caller's unset local leaves a function of that name
+x() { echo fx; }
+f() { unset x; }
+g() { local x; f; }
+g
+x
+## stdout: fx
+
+#### export of an unset name keeps a function of that name on unset
+x() { echo fx; }
+export x
+unset x
+x
+## stdout: fx

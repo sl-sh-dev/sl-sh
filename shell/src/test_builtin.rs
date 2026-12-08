@@ -121,14 +121,19 @@ impl Parser<'_> {
     }
 
     fn not(&mut self) -> Result<bool> {
-        // `! = x` compares the string "!".
-        let binary_next = self.args.get(self.pos + 1).is_some_and(|op| binary_op(op))
-            && self.pos + 2 < self.args.len();
-        if self.peek_is("!") && !binary_next {
+        // Counted, not recursed into: there can be any number of them.
+        let mut negate = false;
+        loop {
+            // `! = x` compares the string "!".
+            let binary_next = self.args.get(self.pos + 1).is_some_and(|op| binary_op(op))
+                && self.pos + 2 < self.args.len();
+            if !self.peek_is("!") || binary_next {
+                break;
+            }
             self.pos += 1;
-            return self.not().map(|value| !value);
+            negate = !negate;
         }
-        self.primary()
+        self.primary().map(|value| value != negate)
     }
 
     fn primary(&mut self) -> Result<bool> {
@@ -141,6 +146,9 @@ impl Parser<'_> {
             return binary(arg, args[self.pos - 2], args[self.pos - 1]);
         }
         if is(arg, "(") {
+            if crate::stack::low() {
+                return Err(crate::stack::TOO_DEEP.into());
+            }
             self.pos += 1;
             let value = self.or()?;
             if !self.peek_is(")") {
@@ -158,6 +166,8 @@ impl Parser<'_> {
     }
 }
 
+// The mode bits are u16 on macOS, u32 elsewhere.
+#[allow(clippy::unnecessary_cast)]
 fn unary(op: &OsStr, arg: &OsStr, jobs: &Jobs) -> Result<bool> {
     let meta = || fs::metadata(arg).ok();
     let mode = |mask: u32| meta().is_some_and(|meta| meta.mode() & mask != 0);

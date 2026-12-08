@@ -300,7 +300,10 @@ impl<'a> Parser<'a> {
     /// Go one level deeper (see MAX_DEPTH); the caller goes back up with depth -= 1.
     fn deeper(&mut self) -> Result<(), String> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH || crate::stack::low() {
+        if crate::stack::low() {
+            return Err(crate::stack::TOO_DEEP.into());
+        }
+        if self.depth > MAX_DEPTH {
             return Err(self.error("expression recursion level exceeded"));
         }
         Ok(())
@@ -771,22 +774,27 @@ mod tests {
             eval("x", &mut vars).unwrap_err(),
             "1 + : arithmetic syntax error: operand expected (error token is \"+ \")"
         );
-        // Too deep: an error, not a stack overflow.
+        // Too deep: an error, not a stack overflow (the depth limit, or on this 2 MB test
+        // thread perhaps the stack check first).
+        let mut too_deep = |text: &str| {
+            let msg = message(text);
+            msg.contains("recursion level exceeded") || msg.contains(crate::stack::TOO_DEEP)
+        };
         let deep = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1", "! ".repeat(20000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1{}", "1 ? ".repeat(5000), " : 0".repeat(5000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1", "0 ? 0 : ".repeat(5000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1", "1 ** ".repeat(5000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1", "a = ".repeat(5000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         // A long flat expression is fine.
         assert_eq!(calc(&format!("1{}", " + 1".repeat(10000))), 10001);
-        assert!(message("loop").contains("recursion level exceeded"));
+        assert!(too_deep("loop"));
     }
 
     /// Nesting up to the limit works for each way to nest, on the 8 MB stack the shell's main

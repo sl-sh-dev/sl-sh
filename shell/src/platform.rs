@@ -54,6 +54,9 @@ pub trait Platform {
     /// children get.  Only returns if that fails (as exec_argv), with the shell's signals as
     /// they were.
     fn exec_shell(argv: &[OsString]) -> i32;
+    /// The lowest address of the calling thread's stack (it grows down to there), or 0 if
+    /// unknown (see crate::stack).
+    fn stack_lowest_address() -> usize;
     /// Close the fds marked close-on-exec (in a forked child, as exec would).  The shell's
     /// private fds (saved copies, the Lisp side of `sh` pipes, files Lisp opened) are all
     /// close-on-exec, so a child that runs shell code without exec (a subshell, a pipeline's

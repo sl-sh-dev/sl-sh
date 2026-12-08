@@ -312,9 +312,10 @@ pub struct Jobs {
     sourcing: usize,
     /// Variables made readonly.
     readonly: HashSet<OsString>,
-    /// Exported variables a `local` without a value unset: setting one exports it again.
+    /// Exported but unset variables (`export x` of an unset x, or a `local` without a value of
+    /// an exported one): setting one exports it.
     export_when_set: HashSet<OsString>,
-    /// Function calls, `.`, `eval` and compound commands running (see MAX_NESTING).
+    /// Function calls, `.` and `eval` running (see MAX_NESTING).
     nesting: usize,
     /// getopts' place: the OPTIND it last set and the char in that argument it is at (0 to
     /// start a new argument).
@@ -501,7 +502,11 @@ impl Jobs {
     /// False (after an error message, stopping what runs) if the stack is nearly used up.
     pub fn check_stack(&mut self, what: &str) -> bool {
         if crate::stack::low() {
-            errln!("{}: {what}: nesting too deep", crate::shell_name());
+            errln!(
+                "{}: {what}: {}",
+                crate::shell_name(),
+                crate::stack::TOO_DEEP
+            );
             self.jump = Some(Jump::Abort);
             return false;
         }
@@ -528,11 +533,32 @@ impl Jobs {
         self.getopts = place;
     }
 
-    /// Did the innermost function call make the variable local?
+    /// Is the variable local to a function that is running (this one or a caller)?
     pub fn is_local(&self, name: &OsStr) -> bool {
+        self.frames.iter().flatten().any(|var| var.name == name)
+    }
+
+    /// Did the innermost function call make the variable local?
+    pub fn local_here(&self, name: &OsStr) -> bool {
         self.frames
             .last()
             .is_some_and(|frame| frame.iter().any(|var| var.name == name))
+    }
+
+    /// Change what the innermost function's return puts back for a local variable.
+    pub fn replace_local_saved(&mut self, saved: SavedVar) {
+        if let Some(var) = self
+            .frames
+            .last_mut()
+            .and_then(|frame| frame.iter_mut().find(|var| var.name == saved.name))
+        {
+            *var = saved;
+        }
+    }
+
+    /// The variables waiting to be exported when set.
+    pub fn export_when_set_names(&self) -> impl Iterator<Item = &OsString> {
+        self.export_when_set.iter()
     }
 
     /// How many `.` files are running.

@@ -19,6 +19,7 @@ use nix::sys::termios;
 use nix::sys::wait::{self, WaitPidFlag, WaitStatus};
 use nix::unistd::{self, Uid};
 
+mod stack;
 mod umask;
 
 // macos does not define __rlimit_resource_t...
@@ -207,6 +208,10 @@ impl Platform for Sys {
         ptrs.push(ptr::null());
         unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };
         exec_error_status(program, &io::Error::last_os_error())
+    }
+
+    fn stack_lowest_address() -> usize {
+        stack::lowest_address()
     }
 
     fn exec_shell(argv: &[OsString]) -> i32 {

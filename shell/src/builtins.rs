@@ -1,5 +1,6 @@
 use crate::jobs::{JobStatus, Jobs, SavedVar};
 use crate::platform::{Platform, RLIM_INFINITY, RLimit, RLimitVals, Sys};
+use crate::posix::ast::Command;
 use nix::libc;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -8,6 +9,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 /// Print an error from a builtin the way bash does: "slosh: cd: /x: No such file or directory".
 fn builtin_error(builtin: &str, msg: impl Display) {
@@ -396,7 +398,7 @@ fn cd_expand_all_dots(cd: PathBuf) -> PathBuf {
 }
 
 /// Print the exported variables so sh can read them back: export NAME='value'.
-fn print_exports() {
+fn print_exports(jobs: &Jobs) {
     let mut vars: Vec<(String, String)> = env::vars_os()
         .map(|(name, val)| {
             (
@@ -409,6 +411,16 @@ fn print_exports() {
     vars.sort();
     for (name, val) in vars {
         outln!("export {name}={}", sh_quote(&val));
+    }
+    // Exported with no value yet.
+    let mut names: Vec<_> = jobs
+        .export_when_set_names()
+        .filter(|name| env::var_os(name).is_none())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for name in names {
+        outln!("export {name}");
     }
 }
 
@@ -464,10 +476,13 @@ fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
             var_changed(jobs, name);
             unsafe { env::set_var(name, value) }
+        } else if env::var_os(name).is_none() {
+            // Not set: exported when it is.
+            jobs.set_export_when_set(name.to_os_string(), true);
         }
     }
     if names == 0 {
-        print_exports();
+        print_exports(jobs);
     }
     status
 }
@@ -969,6 +984,13 @@ pub(crate) fn save_var(jobs: &Jobs, name: &str) -> SavedVar {
     }
 }
 
+/// After `x=1 local x=2`: the local stays as `local` left it (exported, as in bash), but it was
+/// made while the assignment's x was there, so what the function's return puts back is the
+/// variable from before that.
+pub(crate) fn keep_new_local(jobs: &mut Jobs, before: SavedVar) {
+    jobs.replace_local_saved(before);
+}
+
 /// Set a variable and export it (an assignment before a function call, so the commands the
 /// function runs see it, as in sh).
 pub(crate) fn set_exported(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
@@ -1036,6 +1058,8 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let skip = match &*first {
         // set - and set + alone change nothing.
         "-" | "+" if args.len() == 1 => return 0,
+        // set + -- args: options go on after +, so -- ends them (after -, it is an argument).
+        "+" if args.get(1).is_some_and(|arg| arg == "--") => 2,
         "--" | "-" | "+" => 1,
         opt if opt.len() > 1 && (opt.starts_with('-') || opt.starts_with('+')) => {
             builtin_error("set", format!("{opt}: options are not supported yet"));
@@ -1109,7 +1133,7 @@ fn dot(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 enum Found {
     Alias(String),
     Keyword,
-    Function(String),
+    Function(Rc<Command>),
     Builtin { special: bool },
     File(PathBuf),
 }
@@ -1124,9 +1148,7 @@ fn find_command(name: &str, jobs: &Jobs, all: bool) -> Vec<Found> {
         found.push(Found::Keyword);
     }
     if let Some(body) = jobs.function(name) {
-        found.push(Found::Function(crate::posix::ast::function_text(
-            name, &body,
-        )));
+        found.push(Found::Function(body));
     }
     if BUILTIN_NAMES.contains(&name) {
         found.push(Found::Builtin {
@@ -1181,19 +1203,27 @@ fn find_files(name: &str, all: bool) -> Vec<PathBuf> {
     }
 }
 
-/// Print what name is, as bash's type (verbose) or command -v (short).
-fn describe(name: &str, found: &Found, verbose: bool) {
+/// Print what name is, as bash's type (verbose) or command -v (short).  False (after an error
+/// message) if a function is nested too deep to write out here.
+fn describe(name: &str, found: &Found, verbose: bool) -> bool {
     match (found, verbose) {
         (Found::Alias(text), true) => outln!("{name} is aliased to `{text}'"),
         (Found::Alias(text), false) => outln!("alias {name}={}", sh_quote(text)),
         (Found::Keyword, true) => outln!("{name} is a shell keyword"),
-        (Found::Function(text), true) => outln!("{name} is a function\n{text}"),
+        (Found::Function(body), true) => match crate::posix::ast::function_text(name, body) {
+            Some(text) => outln!("{name} is a function\n{text}"),
+            None => {
+                builtin_error("type", format!("{name}: {}", crate::stack::TOO_DEEP));
+                return false;
+            }
+        },
         (Found::Builtin { special: true }, true) => outln!("{name} is a special shell builtin"),
         (Found::Builtin { .. }, true) => outln!("{name} is a shell builtin"),
         (Found::File(path), true) => outln!("{name} is {}", path.display()),
         (Found::File(path), false) => outln!("{}", path.display()),
         (_, false) => outln!("{name}"),
     }
+    true
 }
 
 /// command -v name... or -V name... (the shell runs `command name args` itself, skipping
@@ -1230,7 +1260,11 @@ fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     for name in names {
         match find_command(&name, jobs, false).first() {
-            Some(found) => describe(&name, found, verbose),
+            Some(found) => {
+                if !describe(&name, found, verbose) {
+                    status = 1;
+                }
+            }
             None => {
                 if verbose {
                     builtin_error("command", format!("{name}: not found"));
@@ -1300,8 +1334,8 @@ fn type_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 if let Found::File(path) = found {
                     outln!("{}", path.display());
                 }
-            } else {
-                describe(&name, found, true);
+            } else if !describe(&name, found, true) {
+                status = 1;
             }
         }
     }
@@ -1401,6 +1435,8 @@ pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
     let export = jobs.export_when_set(&key);
     var_changed(jobs, &key);
     if export || env::var_os(&key).is_some() {
+        // Not also a shell variable (Lisp's set-env can leave one behind).
+        jobs.remove_local_var(&key);
         unsafe {
             env::set_var(key, val);
         }
@@ -1833,7 +1869,11 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         "read" => read(args.collect(), jobs),
         "getopts" => getopts(args.collect(), jobs),
         // builtin name args: run the built-in even if a function has its name.
-        "builtin" => match args.next() {
+        "builtin" => match args
+            .next()
+            .filter(|arg| arg != "--")
+            .or_else(|| args.next())
+        {
             None => 0,
             Some(name)
                 if name != "builtin" && BUILTIN_NAMES.contains(&&*name.to_string_lossy()) =>

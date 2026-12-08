@@ -1,7 +1,8 @@
 //! The parsed form of shell commands (POSIX XCU 2.9 and 2.10).  Display prints a command back as
 //! shell text that parses to the same tree (used for job names and the parser tests).
 
-use std::fmt::{self, Display, Formatter};
+use std::fmt::{self, Display, Formatter, Write};
+use std::rc::Rc;
 
 /// Commands separated by `;`, `&` or newlines.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78,7 +79,7 @@ pub enum CommandKind {
     Arith(Word),
     /// `name() compound-command`: define a function (its body has the redirections written
     /// after it).
-    FuncDef { name: String, body: Box<Command> },
+    FuncDef { name: String, body: Rc<Command> },
     /// `for (( init; cond; step )); do body; done` (bash).
     ArithFor {
         init: Word,
@@ -287,6 +288,10 @@ impl Display for Pipeline {
 
 impl Display for Command {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // Writing a deep command recurses as deep: an error (see try_text) near the stack's end.
+        if crate::stack::low() {
+            return Err(fmt::Error);
+        }
         let mut sep = "";
         match &self.kind {
             CommandKind::Simple { assigns, words } => {
@@ -301,7 +306,7 @@ impl Display for Command {
             }
             CommandKind::Subshell(program) => {
                 // ( (a) ) needs the space, or it would be read as ((...)).
-                let text = program.to_string();
+                let text = text(program)?;
                 let space = if text.starts_with('(') { " " } else { "" };
                 write!(f, "({space}{text})")?;
                 sep = " ";
@@ -388,10 +393,10 @@ fn write_compound(f: &mut Formatter<'_>, kind: &CommandKind) -> fmt::Result {
             write!(f, "case {word} in")?;
             for arm in arms {
                 // A bare esac first would end the case: (esac) keeps it a pattern.
-                let esac = arm
-                    .patterns
-                    .first()
-                    .is_some_and(|p| p.to_string() == "esac");
+                let esac = match arm.patterns.first() {
+                    Some(pattern) => text(pattern)? == "esac",
+                    None => false,
+                };
                 f.write_str(if esac { " (" } else { " " })?;
                 join(f, &arm.patterns, "|")?;
                 f.write_str(")")?;
@@ -415,10 +420,15 @@ impl Display for Redirect {
             // The body is not part of the command line (see function_text).  A body that is
             // all quoted text came from a quoted delimiter.
             RedirOp::HereDoc | RedirOp::HereDocTabs if heredoc_quoted(&self.target) => {
-                write!(f, "{}'{}'", self.op.text(), heredoc_delimiter(&self.target))
+                write!(
+                    f,
+                    "{}'{}'",
+                    self.op.text(),
+                    heredoc_delimiter(&self.target)?
+                )
             }
             RedirOp::HereDoc | RedirOp::HereDocTabs => {
-                write!(f, "{}{}", self.op.text(), heredoc_delimiter(&self.target))
+                write!(f, "{}{}", self.op.text(), heredoc_delimiter(&self.target)?)
             }
             _ => write!(f, "{}{}", self.op.text(), self.target),
         }
@@ -436,7 +446,7 @@ fn heredoc_quoted(body: &Word) -> bool {
 
 /// A here-document's body as written between its lines: literal text as it is; in an unquoted
 /// one, `$`, `` ` `` and `\` that were quoted get their backslash back.
-fn heredoc_text(body: &Word) -> String {
+fn heredoc_text(body: &Word) -> Result<String, fmt::Error> {
     let quoted = heredoc_quoted(body);
     // An unquoted body is kept as one "..." part.
     let parts = match body.0.as_slice() {
@@ -456,96 +466,124 @@ fn heredoc_text(body: &Word) -> String {
                     text.push(ch);
                 }
             }
-            part => text.push_str(&part.to_string()),
+            part => write!(text, "{part}")?,
         }
     }
-    text
+    Ok(text)
 }
 
 /// The here-document bodies of a program's commands, in order (see heredoc_bodies).
-fn program_heredoc_bodies<'a>(program: &'a Program, out: &mut Vec<&'a Word>) {
+fn program_heredoc_bodies<'a>(program: &'a Program, out: &mut Vec<&'a Word>) -> fmt::Result {
     for item in &program.0 {
         let pipelines =
             std::iter::once(&item.and_or.first).chain(item.and_or.rest.iter().map(|(_, p)| p));
         for pipeline in pipelines {
             for command in &pipeline.commands {
-                heredoc_bodies(command, out);
+                heredoc_bodies(command, out)?;
             }
         }
     }
+    Ok(())
 }
 
 /// A delimiter for a here-document that no line of its body is: EOF, else EOF1, EOF2...
-fn heredoc_delimiter(body: &Word) -> String {
-    let text = heredoc_text(body);
+fn heredoc_delimiter(body: &Word) -> Result<String, fmt::Error> {
+    let text = heredoc_text(body)?;
     let mut delimiter = "EOF".to_string();
     let mut n = 0;
     while text.lines().any(|line| line == delimiter) {
         n += 1;
         delimiter = format!("EOF{n}");
     }
-    delimiter
+    Ok(delimiter)
 }
 
 /// The lines that follow a command line with these here-documents: each body and its
 /// delimiter (each line after a newline).
-fn heredoc_lines(bodies: &[&Word]) -> String {
+fn heredoc_lines(bodies: &[&Word]) -> Result<String, fmt::Error> {
     let mut text = String::new();
     for body in bodies {
         text.push('\n');
-        text.push_str(&heredoc_text(body));
+        text.push_str(&heredoc_text(body)?);
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&heredoc_delimiter(body));
+        text.push_str(&heredoc_delimiter(body)?);
     }
-    text
+    Ok(text)
 }
 
 /// The here-document bodies of a command, in the order Display writes their `<<` (inner
 /// commands before the command's own redirections).  Those inside `$(...)` are left out.
-fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) {
+fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) -> fmt::Result {
+    if crate::stack::low() {
+        return Err(fmt::Error);
+    }
     let program = program_heredoc_bodies;
     match &command.kind {
         CommandKind::Simple { .. } | CommandKind::Arith(_) => {}
-        CommandKind::Subshell(body) | CommandKind::Group(body) => program(body, out),
+        CommandKind::Subshell(body) | CommandKind::Group(body) => program(body, out)?,
         CommandKind::If {
             branches,
             otherwise,
         } => {
             for (cond, body) in branches {
-                program(cond, out);
-                program(body, out);
+                program(cond, out)?;
+                program(body, out)?;
             }
             if let Some(body) = otherwise {
-                program(body, out);
+                program(body, out)?;
             }
         }
         CommandKind::Loop { cond, body, .. } => {
-            program(cond, out);
-            program(body, out);
+            program(cond, out)?;
+            program(body, out)?;
         }
-        CommandKind::For { body, .. } | CommandKind::ArithFor { body, .. } => program(body, out),
-        CommandKind::Case { arms, .. } => arms.iter().for_each(|arm| program(&arm.body, out)),
-        CommandKind::FuncDef { body, .. } => heredoc_bodies(body, out),
+        CommandKind::For { body, .. } | CommandKind::ArithFor { body, .. } => program(body, out)?,
+        CommandKind::Case { arms, .. } => {
+            for arm in arms {
+                program(&arm.body, out)?;
+            }
+        }
+        CommandKind::FuncDef { body, .. } => heredoc_bodies(body, out)?,
     }
     for redirect in &command.redirects {
         if matches!(redirect.op, RedirOp::HereDoc | RedirOp::HereDocTabs) {
             out.push(&redirect.target);
         }
     }
+    Ok(())
 }
 
 /// A function's definition as shell text that reads back (for `type`): the definition, then
-/// its here-document bodies on the lines after it.
-pub fn function_text(name: &str, body: &Command) -> String {
+/// its here-document bodies on the lines after it.  None if the stack ran low writing it.
+pub fn function_text(name: &str, body: &Command) -> Option<String> {
     let mut bodies = Vec::new();
-    heredoc_bodies(body, &mut bodies);
-    format!("{name}() {body}{}", heredoc_lines(&bodies))
+    heredoc_bodies(body, &mut bodies).ok()?;
+    let mut text = format!("{name}() ");
+    write!(text, "{body}").ok()?;
+    text.push_str(&heredoc_lines(&bodies).ok()?);
+    Some(text)
+}
+
+/// Display text that can fail: None if the stack ran low writing it (a deeply nested
+/// command; to_string() would panic).
+pub fn try_text<T: Display + ?Sized>(value: &T) -> Option<String> {
+    text(value).ok()
+}
+
+fn text<T: Display + ?Sized>(value: &T) -> Result<String, fmt::Error> {
+    let mut text = String::new();
+    write!(text, "{value}")?;
+    Ok(text)
 }
 
 impl Display for Word {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // ${x:-${x:-...}} nests without commands.
+        if crate::stack::low() {
+            return Err(fmt::Error);
+        }
         // Quoted parts next to each other are written as one ('it'\''s', not 'it''\''''s').
         let mut quoted = String::new();
         for part in &self.0 {
@@ -631,15 +669,15 @@ impl Display for WordPart {
             }
             WordPart::CmdSubst(program) => {
                 // $( (sub)) needs the space, or it would be read as $((...)).
-                let text = program.to_string();
+                let text = text(program)?;
                 let space = if text.starts_with('(') { " " } else { "" };
                 // Its here-documents' bodies go inside, before the ).
                 let mut bodies = Vec::new();
-                program_heredoc_bodies(program, &mut bodies);
+                program_heredoc_bodies(program, &mut bodies)?;
                 if bodies.is_empty() {
                     write!(f, "$({space}{text})")
                 } else {
-                    write!(f, "$({space}{text}{}\n)", heredoc_lines(&bodies))
+                    write!(f, "$({space}{text}{}\n)", heredoc_lines(&bodies)?)
                 }
             }
             WordPart::Arith(expr) => {

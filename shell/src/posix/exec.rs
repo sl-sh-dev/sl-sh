@@ -12,7 +12,7 @@ use crate::platform::{Platform, Sys};
 use crate::run::finish_run;
 use nix::libc;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
@@ -50,10 +50,10 @@ pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
     }
 }
 
-/// After an error, stop everything if the stack is nearly used up (the error was too deep
-/// nesting): a loop around it would only fail again.
+/// After an error, stop everything if it was for too deep nesting (the stack check fired, even
+/// in a deeper call that has returned): a loop around it would only fail again.
 fn abort_if_deep(jobs: &mut Jobs) {
-    if crate::stack::low() {
+    if crate::stack::take_hit() {
         jobs.set_jump(Some(Jump::Abort));
     }
 }
@@ -138,6 +138,11 @@ fn run_list(program: &Program, jobs: &mut Jobs) -> i32 {
         } else {
             run_and_or(&item.and_or, jobs)
         };
+        // Something failed for running out of stack: stop, as for too deep recursion (going
+        // on would fail the same way, perhaps over and over).
+        if crate::stack::take_hit() {
+            jobs.set_jump(Some(Jump::Abort));
+        }
         if jobs.jump().is_some() {
             break;
         }
@@ -173,7 +178,7 @@ pub fn run_piped(program: &Program, pipes: &[(RawFd, RawFd)], jobs: &mut Jobs) -
     job.set_no_job_control();
     job.set_stealth(true);
     let keep: Vec<RawFd> = pipes.iter().map(|(_, pipe)| *pipe).collect();
-    let text = program.to_string();
+    let text = crate::posix::ast::try_text(program).unwrap_or_else(|| "...".into());
     fork(&mut job, jobs, &text, &keep, |jobs| {
         if !pipes.iter().any(|(fd, _)| *fd == 0)
             && let Ok(null) = File::open("/dev/null")
@@ -428,13 +433,14 @@ fn command_prefix(argv: &[OsString]) -> (usize, bool) {
                 }
             }
             // builtin name: as command, for a built-in (the builtin built-in reports others).
-            Some(word)
-                if word == "builtin"
-                    && argv.get(skip + 1).is_some_and(|name| {
-                        builtins::BUILTIN_NAMES.contains(&&*name.to_string_lossy())
-                    }) =>
-            {
-                skip += 1
+            Some(word) if word == "builtin" => {
+                let at = skip + 1 + usize::from(argv.get(skip + 1).is_some_and(|w| w == "--"));
+                match argv.get(at) {
+                    Some(name) if builtins::BUILTIN_NAMES.contains(&&*name.to_string_lossy()) => {
+                        skip = at
+                    }
+                    _ => break,
+                }
             }
             _ => break,
         }
@@ -674,11 +680,12 @@ fn run_for(
 
 /// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
 /// redefined.
-fn define_function(name: &str, body: &Command, jobs: &mut Jobs) -> Result<i32, String> {
+fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i32, String> {
     if builtins::POSIX_SPECIAL_BUILTINS.contains(&name) {
         return Err(format!("`{name}': is a special builtin"));
     }
-    jobs.set_function(name.to_string(), Rc::new(body.clone()));
+    // Shared, not copied: a copy of a deep body could take more stack than is left.
+    jobs.set_function(name.to_string(), Rc::clone(body));
     Ok(0)
 }
 
@@ -878,7 +885,8 @@ fn run_builtin_here(
             } else {
                 // Exported while it runs, then the variable is as it was (even if the built-in
                 // set it: y=1 read y keeps the old y, as in sh).
-                old_vars.push(builtins::save_var(jobs, &assign.name));
+                let local = jobs.local_here(OsStr::new(&assign.name));
+                old_vars.push((builtins::save_var(jobs, &assign.name), local));
                 builtins::set_exported(jobs, assign.name.clone().into(), value.into())
             };
             if set != 0 {
@@ -890,8 +898,16 @@ fn run_builtin_here(
     };
     let status = run(jobs).unwrap_or_else(report);
     restore_fds(saved);
-    for var in old_vars.into_iter().rev() {
-        builtins::restore_var(jobs, var);
+    // x=1 local x=2: the local stays (as in bash and dash), not the variable from before.
+    let declares = argv[0] == "local";
+    for (var, was_local) in old_vars.into_iter().rev() {
+        if declares && jobs.local_here(&var.name) {
+            if !was_local {
+                builtins::keep_new_local(jobs, var);
+            }
+        } else {
+            builtins::restore_var(jobs, var);
+        }
     }
     status
 }

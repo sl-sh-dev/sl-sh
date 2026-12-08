@@ -4,6 +4,7 @@
 
 use super::ast::*;
 use std::fmt::{self, Display, Formatter};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -297,7 +298,7 @@ impl<'a> Parser<'a> {
 
     fn command(&mut self) -> Result<Command> {
         if crate::stack::low() {
-            return Err(ParseError::Syntax("nesting too deep".into()));
+            return Err(ParseError::Syntax(crate::stack::TOO_DEEP.into()));
         }
         // Substitute an alias for the command name first: its text can start a subshell.
         self.command_aliases();
@@ -316,7 +317,7 @@ impl<'a> Parser<'a> {
                 return Ok(Command {
                     kind: CommandKind::FuncDef {
                         name,
-                        body: Box::new(body),
+                        body: Rc::new(body),
                     },
                     redirects: Vec::new(),
                     text: self.text(start, self.pos),
@@ -530,7 +531,7 @@ impl<'a> Parser<'a> {
         let body = self.function_body()?;
         Ok(CommandKind::FuncDef {
             name,
-            body: Box::new(body),
+            body: Rc::new(body),
         })
     }
 
@@ -988,7 +989,7 @@ impl<'a> Parser<'a> {
     /// special.
     fn dollar(&mut self, dquoted: bool) -> Result<WordPart> {
         if crate::stack::low() {
-            return Err(ParseError::Syntax("nesting too deep".into()));
+            return Err(ParseError::Syntax(crate::stack::TOO_DEEP.into()));
         }
         self.pos += 1;
         let param = |name: String| {
@@ -1460,7 +1461,10 @@ impl<'a> Parser<'a> {
         for word in command_words(command) {
             self.fill_heredocs_word(word)?;
         }
-        if let CommandKind::FuncDef { body, .. } = &mut command.kind {
+        // The body is only shared once the function is defined.
+        if let CommandKind::FuncDef { body, .. } = &mut command.kind
+            && let Some(body) = Rc::get_mut(body)
+        {
             self.fill_heredocs_command(body)?;
         }
         Ok(())

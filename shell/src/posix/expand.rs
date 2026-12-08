@@ -136,7 +136,7 @@ impl<'a> Fields<'a> {
         if crate::stack::low() {
             // Stop everything, as for too deep recursion (a loop around would go on).
             self.jobs.set_jump(Some(crate::jobs::Jump::Abort));
-            return Err("nesting too deep".into());
+            return Err(crate::stack::TOO_DEEP.into());
         }
         match part {
             WordPart::Lit(text) if quoted => self.quoted(text),
