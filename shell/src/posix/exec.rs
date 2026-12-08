@@ -1415,17 +1415,13 @@ fn assign_only(assigns: &[Assign], command: &Command, jobs: &mut Jobs) -> i32 {
             Err(err) => return expansion_failed(err, jobs),
         }
     }
-    let redirect_only = |jobs: &mut Jobs| match apply_redirects(redirects, jobs, None) {
-        Ok(_) => jobs.take_subst_status().unwrap_or(0),
-        Err(err) => report(err),
-    };
-    // With no command, the redirections are done in a subshell (as bash): `<${x=f}` doesn't
-    // set x.  Forked only when an expansion in them could change the shell.
+    // With no command, the redirections are done in a subshell (POSIX 2.9.1.3, bash):
+    // `<${x=f}` doesn't set x.  Forked only when an expansion in them could change the shell.
     if redirects
         .iter()
         .any(|redirect| may_assign(&redirect.target.0))
     {
-        return fork_and_wait(command, jobs, redirect_only);
+        return redirect_subshell(command, jobs);
     }
     let mut saved = Vec::new();
     let status = match apply_redirects(redirects, jobs, Some(&mut saved)) {
@@ -1449,6 +1445,44 @@ fn may_assign(parts: &[WordPart]) -> bool {
             false
         }
     })
+}
+
+/// A command's redirections, with no command name, done in a forked child.  An expansion error
+/// in them still ends a script (POSIX 2.8.1): the child says so with a byte on a pipe.
+fn redirect_subshell(command: &Command, jobs: &mut Jobs) -> i32 {
+    let (read, write): (RawFd, RawFd) = match Sys::anon_pipe() {
+        Ok((read, write)) => (read.into(), write.into()),
+        Err(err) => return report(err),
+    };
+    // Safety: read and write are this function's own new fds (close-on-exec).
+    let (mut read, write) = unsafe { (File::from_raw_fd(read), File::from_raw_fd(write)) };
+    let mut job = jobs.new_job();
+    let child = |jobs: &mut Jobs| match apply_redirects(&command.redirects, jobs, None) {
+        Ok(_) => jobs.take_subst_status().unwrap_or(0),
+        Err(err) => {
+            if jobs.jump() == Some(Jump::Abort) {
+                let _ = (&write).write_all(b"a");
+            }
+            report(err)
+        }
+    };
+    let status = match fork(&mut job, jobs, &command.text, &[write.as_raw_fd()], child) {
+        Ok(()) => finish_run(false, job, jobs),
+        Err(err) => {
+            jobs.restore_terminal();
+            report(err)
+        }
+    };
+    drop(write);
+    // The child has exited: what it wrote is there.  (Non-blocking: a process it started could
+    // still hold the pipe open.)
+    // Safety: fcntl on an open fd.
+    unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut byte = [0u8; 1];
+    if matches!(read.read(&mut byte), Ok(1)) {
+        jobs.set_jump(Some(Jump::Abort));
+    }
+    status
 }
 
 /// Run program in a child with its standard output read back (command substitution).  Its

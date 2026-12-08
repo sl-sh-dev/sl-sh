@@ -775,3 +775,16 @@ c
 x='y'
 4
 1
+
+#### unalias -- -a removes an alias named -a, not all of them
+alias a=b c=d
+unalias -- -a 2>/dev/null; echo "st=$?"
+alias | wc -l | tr -d ' '
+## stdout:
+st=1
+2
+
+#### a redirection's fd split by a line continuation is not an alias
+printf 'alias 3=:\n3\\\n>/dev/null echo out\n' > al.sh
+$SH al.sh
+## stdout: out

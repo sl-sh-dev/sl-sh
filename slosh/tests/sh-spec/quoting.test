@@ -154,3 +154,24 @@ a
 b
 c\
 d
+
+#### a line continuation before a single quote is not moved into it
+printf "echo \${#+\\\\\n'b'}\necho \${x-\\\\\n'c'}\n" > q.sh
+$SH q.sh
+## stdout:
+b
+c
+
+#### a line continuation between $ and $'...'
+printf "echo \$\\\\\n'a\\\\tb'\n" > q.sh
+$SH q.sh
+# dash has no $'...'.
+## skip: dash
+## stdout: a	b
+
+#### $(( read again as a command substitution keeps quoted continuations
+printf "echo \$((echo '\$\\\\\nx') )\n" > q.sh
+$SH q.sh
+# dash reads $(( as arithmetic only.
+## skip: dash
+## stdout: $\ x

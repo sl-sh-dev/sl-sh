@@ -198,6 +198,8 @@ impl<'a> Fields<'a> {
                 part => self.part(part, quoted)?,
             }
         }
+        // Nor does one at the end of ${x-~} reach past the } (${u-~}/b is //b, as dash).
+        self.tilde_slash = false;
         Ok(())
     }
 
@@ -575,6 +577,8 @@ fn expand_words_globbing(
                 Piece::Part(part) => fields.part(part, false)?,
             }
         }
+        // A ~ at the end of a word doesn't reach into the next one (~ /x).
+        fields.tilde_slash = false;
         // Each word ends a field, unless it expanded to nothing ($empty, "$@" with no
         // parameters).
         if let Some(field) = fields.current.take() {

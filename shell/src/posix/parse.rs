@@ -160,6 +160,9 @@ struct Parser<'a> {
     /// The line continuations the text ends with were moved there by join: the text's own end
     /// is the char before them.
     moved_to_end: bool,
+    /// Each rotation join made (from, to), so that try_arith can undo them when it reads the
+    /// text again.
+    rotations: Vec<(usize, usize)>,
     /// The text is all there is (see parse_at): its end ends a here-document.
     whole: bool,
     /// Parse only the first command line (see parse_first).
@@ -221,6 +224,7 @@ impl<'a> Parser<'a> {
             bodies: Vec::new(),
             continued_at_end: false,
             moved_to_end: false,
+            rotations: Vec::new(),
             whole: false,
             one_line: false,
             spliced: 0,
@@ -265,11 +269,20 @@ impl<'a> Parser<'a> {
                 .get(end)
                 .is_some_and(|&ch| ch != '\\' && continues(ch))
         {
+            if self.chars[end] == '\'' {
+                // Moved into single quotes they would be literal ($\<newline>'a' is $'a'):
+                // skip them if they are next, else leave them.
+                if at == self.pos {
+                    self.pos = end;
+                }
+                return self.chars.get(at.max(self.pos)).copied();
+            }
             if self.line_at.get().0 > at {
                 // Newlines after at move: count lines from at.
                 self.line_at(at);
             }
             self.chars[at..=end].rotate_right(1);
+            self.rotations.push((at, end));
             self.moved_to_end |= end + 1 == self.chars.len();
             if let Some(own) = &mut self.own_chars {
                 own[at..=end].rotate_right(1);
@@ -555,10 +568,18 @@ impl<'a> Parser<'a> {
 
     fn pipeline(&mut self) -> Result<Pipeline> {
         self.skip_blanks();
-        let bang = self.peek() == Some('!')
-            && self
-                .op_at(1, |_| false)
-                .is_none_or(|ch| is_blank(ch) || ch == '\n' || ch == '\\');
+        // ! is a word of its own: then a blank, a newline or the end, maybe after line
+        // continuations (but not !\x).
+        let bang = self.peek() == Some('!') && {
+            let _ = self.op_at(1, |_| false);
+            let mut at = self.pos + 1;
+            while self.chars.get(at) == Some(&'\\') && self.chars.get(at + 1) == Some(&'\n') {
+                at += 2;
+            }
+            self.chars
+                .get(at)
+                .is_none_or(|&ch| is_blank(ch) || ch == '\n')
+        };
         if bang {
             self.pos += 1;
             self.skip_blanks();
@@ -661,9 +682,13 @@ impl<'a> Parser<'a> {
                 return substituted;
             };
             let name = self.text(start, end);
-            // 2>f: the 2 is a redirection's fd, not a word.
+            // 2>f: the 2 is a redirection's fd, not a word (also 2\<newline>>f).
+            let mut after = end;
+            while self.chars.get(after) == Some(&'\\') && self.chars.get(after + 1) == Some(&'\n') {
+                after += 2;
+            }
             if name.bytes().all(|b| b.is_ascii_digit())
-                && matches!(self.chars.get(end), Some('<' | '>'))
+                && matches!(self.chars.get(after), Some('<' | '>'))
             {
                 return substituted;
             }
@@ -1431,6 +1456,7 @@ impl<'a> Parser<'a> {
             self.continued_at_end,
             self.warnings.len(),
         );
+        let (rotations, moved_to_end) = (self.rotations.len(), self.moved_to_end);
         self.pos += 2;
         match self.arith_expr(false) {
             Ok((expr, _)) => Ok(Some(expr)),
@@ -1441,6 +1467,18 @@ impl<'a> Parser<'a> {
                 self.bodies.truncate(bodies);
                 self.continued_at_end = continued;
                 self.warnings.truncate(warnings);
+                // Put back the line continuations joins moved: read as commands, they may be
+                // in quotes or a here-document, where they stay.
+                for (at, end) in self.rotations.split_off(rotations).into_iter().rev() {
+                    if self.line_at.get().0 > at {
+                        self.line_at(at);
+                    }
+                    self.chars[at..=end].rotate_left(1);
+                    if let Some(own) = &mut self.own_chars {
+                        own[at..=end].rotate_left(1);
+                    }
+                }
+                self.moved_to_end = moved_to_end;
                 Ok(None)
             }
             Err(err) => Err(err),

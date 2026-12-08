@@ -1301,12 +1301,12 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
                 shell::posix::exec::verbose(&unit);
             }
             let last = input.at_end();
-            let mut text = unit.trim_end_matches(['\n', '\r']);
+            let mut text = unit.trim_end_matches(['\n', '\r']).to_string();
             if text.ends_with('\\') {
-                // A line continuation (`}\` and an empty line): keep its newline.
-                text = &unit[..text.len() + 1];
+                // A line continuation (`}\` and an empty line): keep a newline (not a CR).
+                text.push('\n');
             }
-            (status, syntax_error) = run_unit(text, status, mode, last);
+            (status, syntax_error) = run_unit(&text, status, mode, last);
             commands += 1;
             // As in sh, a syntax error or an error such as ${x?} ends a script (not an
             // interactive shell).

@@ -1587,12 +1587,23 @@ fn alias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// unalias [-a] NAME..., as in sh.
 fn unalias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut args = args.into_iter().peekable();
+    // Options (-a), up to the first operand or --.
+    while let Some(arg) = args.next_if(|arg| arg.len() > 1 && arg.as_bytes()[0] == b'-') {
+        match arg.to_string_lossy().as_ref() {
+            "--" => break,
+            "-a" => jobs.clear_aliases(),
+            arg => {
+                builtin_error("unalias", format!("{arg}: invalid option"));
+                errln!("unalias: usage: unalias [-a] name [name ...]");
+                return 2;
+            }
+        }
+    }
     let mut status = 0;
-    for arg in operands(args.into_iter()) {
+    for arg in args {
         let arg = arg.to_string_lossy();
-        if arg == "-a" {
-            jobs.clear_aliases();
-        } else if jobs.remove_alias(&arg).is_none() {
+        if jobs.remove_alias(&arg).is_none() {
             builtin_error("unalias", format!("{arg}: not found"));
             status = 1;
         }

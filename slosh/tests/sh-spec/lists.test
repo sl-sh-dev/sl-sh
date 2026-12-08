@@ -125,3 +125,11 @@ echo after
 ## stdout: before
 ## status: 2
 ## stderr: nonempty
+
+#### !\x is a word, not !
+printf '!\\echo hi; echo "st=$?"\n!\\\n echo x; echo "st=$?"\n' > b.sh
+$SH b.sh 2>/dev/null
+## stdout:
+st=127
+x
+st=1

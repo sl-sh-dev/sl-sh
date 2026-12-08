@@ -241,6 +241,15 @@ unset x
 : <${y=/dev/null}
 <${x=/dev/null}
 echo "x=${x-unset} y=$y"
-# dash sets x.
+# POSIX 2.9.1.3 (slosh does > the same way; bash runs > in the shell); dash sets x.
 ## skip: dash
 ## stdout: x=unset y=/dev/null
+
+#### an expansion error in a redirection without a command ends a script
+printf '>f$((1/0))\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo failed
+printf '>${y=1}${zz?boom}\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo failed
+## stdout:
+failed
+failed

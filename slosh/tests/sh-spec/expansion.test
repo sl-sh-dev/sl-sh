@@ -235,3 +235,11 @@ set -- a b; b ${#} ${##} ${#?} ${##2} ${#x}
 ## stdout:
 [0][0][][][0][0]
 [2][1][1][0]
+
+#### a ~ that is / does not take the / of the next word
+printf 'echo ~ /tmp\nset -- ~ /etc; echo "[$2]"\necho ${u-~}/b\n' > t.sh
+HOME=/ $SH t.sh
+## stdout:
+/ /tmp
+[/etc]
+//b
