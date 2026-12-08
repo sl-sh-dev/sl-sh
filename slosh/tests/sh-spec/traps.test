@@ -230,3 +230,15 @@ trap -- - QUIT
 trap -- 'echo t' TERM
 trap -- 'echo t' TERM
 trap -- - QUIT
+
+#### a trap on a real-time signal (where there are any)
+if kill -l RTMIN >/dev/null 2>&1; then
+  trap 'echo rt' RTMIN
+  kill -s RTMIN $$
+  n=$(kill -l RTMAX); kill -l "$n"
+else
+  echo rt; echo RTMAX
+fi
+## stdout:
+rt
+RTMAX

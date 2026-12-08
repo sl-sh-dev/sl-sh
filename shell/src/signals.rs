@@ -60,8 +60,23 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// can run meanwhile, as bash).
 static RUNNING: AtomicU64 = AtomicU64::new(0);
 
+/// The bit for a signal (1 to 64: Linux's real-time signals go to 64) in a mask.
 fn bit(sig: i32) -> u64 {
-    if (1..64).contains(&sig) { 1 << sig } else { 0 }
+    if (1..=64).contains(&sig) {
+        1 << (sig - 1)
+    } else {
+        0
+    }
+}
+
+/// The lowest signal in a mask that isn't empty.
+fn lowest(mask: u64) -> i32 {
+    mask.trailing_zeros() as i32 + 1
+}
+
+/// The signals in a mask.
+fn signals_in(mask: u64) -> impl Iterator<Item = i32> {
+    (1..=64).filter(move |sig| mask & bit(*sig) != 0)
 }
 
 /// The signals reset (or kept ignored) in a new child process.
@@ -217,18 +232,20 @@ pub fn block_trapped(block: bool) {
     if mask == 0 {
         return;
     }
-    let mut set = signal::SigSet::empty();
-    for sig in (1..64).filter(|sig| mask & bit(*sig) != 0) {
-        if let Ok(sig) = Signal::try_from(sig) {
-            set.add(sig);
+    // Safety: set is a valid sigset_t, set up by sigemptyset before use.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        for sig in signals_in(mask) {
+            libc::sigaddset(&mut set, sig);
         }
+        let how = if block {
+            libc::SIG_BLOCK
+        } else {
+            libc::SIG_UNBLOCK
+        };
+        libc::sigprocmask(how, &set, std::ptr::null_mut());
     }
-    let how = if block {
-        signal::SigmaskHow::SIG_BLOCK
-    } else {
-        signal::SigmaskHow::SIG_UNBLOCK
-    };
-    let _ = signal::sigprocmask(how, Some(&set), None);
 }
 
 /// How sig is handled now.
@@ -247,28 +264,41 @@ pub fn set_signal_action(sig: i32, action: &libc::sigaction) {
 /// Catch sig for a trap: it is recorded as pending (see run_pending).  Without SA_RESTART, so
 /// it interrupts a wait or a read.
 pub fn catch_signal(sig: i32) -> Result<(), nix::errno::Errno> {
-    let signal = Signal::try_from(sig)?;
-    let action = signal::SigAction::new(
-        SigHandler::SigAction(trap_handle),
-        signal::SaFlags::empty(),
-        signal::SigSet::empty(),
-    );
-    unsafe { sigaction(signal, &action) }?;
+    let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) = trap_handle;
+    set_handler(sig, handler as usize, libc::SA_SIGINFO)?;
     TRAPPED.fetch_or(bit(sig), Ordering::Relaxed);
     Ok(())
 }
 
 /// Ignore sig (trap '' SIG).
 pub fn ignore_signal(sig: i32) -> Result<(), nix::errno::Errno> {
-    unsafe { signal::signal(Signal::try_from(sig)?, SigHandler::SigIgn) }?;
+    set_handler(sig, libc::SIG_IGN, 0)?;
     TRAPPED.fetch_and(!bit(sig), Ordering::Relaxed);
+    Ok(())
+}
+
+/// sigaction for any signal number (nix's Signal has no real-time signals), with an empty mask.
+fn set_handler(sig: i32, handler: usize, flags: libc::c_int) -> Result<(), nix::errno::Errno> {
+    if bit(sig) == 0 {
+        return Err(nix::errno::Errno::EINVAL);
+    }
+    // Safety: action is a valid sigaction; handler is SIG_IGN or an async-signal-safe handler
+    // of the kind flags says.
+    unsafe {
+        let mut action = std::mem::zeroed::<libc::sigaction>();
+        action.sa_sigaction = handler;
+        action.sa_flags = flags;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
+            return Err(nix::errno::Errno::last());
+        }
+    }
     Ok(())
 }
 
 /// The signals that have a trap command (their handler is the shell's).
 pub fn trapped() -> impl Iterator<Item = i32> {
-    let mask = TRAPPED.load(Ordering::Relaxed);
-    (1..64).filter(move |sig| mask & bit(*sig) != 0)
+    signals_in(TRAPPED.load(Ordering::Relaxed))
 }
 
 /// In a new child: its handlers were reset, and the traps that came are the parent's.
@@ -282,20 +312,20 @@ pub fn forget_traps() {
 /// lowest), without taking it.
 pub fn pending_trap() -> Option<i32> {
     let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed);
-    (mask != 0).then(|| mask.trailing_zeros() as i32)
+    (mask != 0).then(|| lowest(mask))
 }
 
 /// pending_trap, but not sig.
 pub fn pending_trap_but(sig: i32) -> Option<i32> {
     let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed) & !bit(sig);
-    (mask != 0).then(|| mask.trailing_zeros() as i32)
+    (mask != 0).then(|| lowest(mask))
 }
 
 /// Take the trapped signals that came and whose traps can run now (see pending_trap).
 pub fn take_pending_traps() -> Vec<i32> {
     let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed);
     PENDING.fetch_and(!mask, Ordering::Relaxed);
-    (1..64).filter(|sig| mask & bit(*sig) != 0).collect()
+    signals_in(mask).collect()
 }
 
 /// sig's trap is running (true) or done.
@@ -315,7 +345,7 @@ pub fn clear_pending(sig: i32) {
 /// Ignore sig in this process and keep it ignored in the commands it starts.
 pub fn keep_ignored(sig: Signal) {
     let _ = unsafe { signal::signal(sig, SigHandler::SigIgn) };
-    KEEP_IGNORED.fetch_or(1 << sig as u32, Ordering::Relaxed);
+    KEEP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
 }
 
 /// Signals (a bit per number) the shell ignores because it is an asynchronous list without job
@@ -335,7 +365,7 @@ pub fn async_ignored(sig: i32) -> bool {
 
 /// Should sig stay ignored in a child (see keep_ignored)?
 pub fn kept_ignored(sig: Signal) -> bool {
-    KEEP_IGNORED.load(Ordering::Relaxed) & (1 << sig as u32) != 0
+    KEEP_IGNORED.load(Ordering::Relaxed) & bit(sig as i32) != 0
 }
 
 extern "C" fn sig_int_handle(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {

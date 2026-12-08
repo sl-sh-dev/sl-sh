@@ -289,12 +289,11 @@ impl Platform for Sys {
 
     fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error> {
         // Signal 0 sends nothing, it only checks that the process exists (kill -0 pid).
-        let signal = if signal == 0 {
-            None
-        } else {
-            Some(Signal::try_from(signal)?)
-        };
-        Ok(kill(unistd::Pid::from_raw(pid), signal)?)
+        // A number, as nix's Signal has no real-time signals.
+        if unsafe { libc::kill(pid, signal) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn signal_number(name: &str) -> Option<OsSignal> {
@@ -302,17 +301,17 @@ impl Platform for Sys {
             if num == 0 {
                 return Some(0);
             }
-            return Signal::try_from(num).ok().map(|signal| signal as i32);
+            return Self::signal_names()
+                .iter()
+                .any(|(n, _)| *n == num)
+                .then_some(num);
         }
         let upper = name.to_ascii_uppercase();
-        let full = if upper.starts_with("SIG") {
-            upper
-        } else {
-            format!("SIG{upper}")
-        };
-        Signal::iterator()
-            .find(|signal| signal.as_str() == full)
-            .map(|signal| signal as i32)
+        let short = upper.strip_prefix("SIG").unwrap_or(&upper);
+        Self::signal_names()
+            .into_iter()
+            .find(|(_, name)| name == short)
+            .map(|(num, _)| num)
     }
 
     fn signal_names() -> Vec<(OsSignal, String)> {
@@ -325,6 +324,7 @@ impl Platform for Sys {
                 )
             })
             .collect();
+        names.extend(realtime_signals());
         names.sort();
         names
     }
@@ -539,6 +539,32 @@ fn os2c(s: &OsStr, saw_nul: &mut bool) -> CString {
     })
 }
 
+/// Linux's real-time signals, named as bash does: RTMIN, RTMIN+1 ... up to the middle, then
+/// ... RTMAX-1, RTMAX.
+#[cfg(target_os = "linux")]
+fn realtime_signals() -> Vec<(OsSignal, String)> {
+    let (min, max) = (libc::SIGRTMIN(), libc::SIGRTMAX());
+    (min..=max)
+        .map(|sig| {
+            let name = if sig == min {
+                "RTMIN".to_string()
+            } else if sig == max {
+                "RTMAX".to_string()
+            } else if sig - min <= (max - min) / 2 {
+                format!("RTMIN+{}", sig - min)
+            } else {
+                format!("RTMAX-{}", max - sig)
+            };
+            (sig, name)
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn realtime_signals() -> Vec<(OsSignal, String)> {
+    Vec::new()
+}
+
 /// Set the signals the shell catches or ignores back to the default, in a new child process
 /// (right after fork, before redirects or anything else that can block).  Ignored signals stay
 /// ignored across exec, and the Rust runtime ignores SIGPIPE, so without this a program writing
@@ -556,10 +582,12 @@ fn reset_child_signals() {
     }
     // The other trapped ones too (their handler is the shell's).
     for sig in crate::signals::trapped() {
-        if let Ok(sig) = Signal::try_from(sig)
-            && !crate::signals::CHILD_SIGNALS.contains(&sig)
+        if !crate::signals::CHILD_SIGNALS
+            .iter()
+            .any(|child| *child as i32 == sig)
         {
-            let _ = unsafe { signal::signal(sig, SigHandler::SigDfl) };
+            // (A number: nix's Signal has no real-time signals.)
+            unsafe { libc::signal(sig, libc::SIG_DFL) };
         }
     }
 }
