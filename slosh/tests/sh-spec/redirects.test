@@ -270,3 +270,9 @@ cat hd.sh | $SH | tr -d ' '
 ## stdout:
 3000
 done
+
+#### a <<- body whose last line is joined and has no newline, read from a pipe
+printf 'cat <<-E\n\t\t\\\nx' | $SH 2>/dev/null
+## stdout:
+x
+## skip: dash

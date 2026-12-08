@@ -488,6 +488,9 @@ fn brace_expand(word: &Word) -> Vec<Vec<Piece<'_>>> {
         .collect();
     let mut expanded = Vec::new();
     brace_items(&items, &mut expanded);
+    if expanded.len() > MAX_BRACE_WORDS {
+        return vec![word.0.iter().map(Piece::Part).collect()];
+    }
     expanded
         .into_iter()
         .map(|items| {
@@ -505,6 +508,10 @@ fn brace_expand(word: &Word) -> Vec<Vec<Piece<'_>>> {
 }
 
 fn brace_items<'a>(items: &[Item<'a>], out: &mut Vec<Vec<Item<'a>>>) {
+    // Too many already (see MAX_BRACE_WORDS): the caller gives up.
+    if out.len() > MAX_BRACE_WORDS {
+        return;
+    }
     let is = |i: usize, c: char| matches!(items[i], Item::Char(ch) if ch == c);
     for open in (0..items.len()).filter(|&i| is(i, '{')) {
         let mut depth = 0;
@@ -547,9 +554,10 @@ fn brace_items<'a>(items: &[Item<'a>], out: &mut Vec<Vec<Item<'a>>>) {
     out.push(items.to_vec());
 }
 
-/// The most values a {start..end} range gives: a bigger one stays as it is (not expanded),
-/// rather than take all the memory there is.
-const MAX_BRACE_RANGE: i128 = 1 << 20;
+/// The most words brace expansion makes of a word (or values a {start..end} range gives): a
+/// word that would make more stays as it is (not expanded), rather than take all the memory
+/// there is.
+const MAX_BRACE_WORDS: usize = 1 << 20;
 
 /// The values of a {start..end} range of numbers or letters.
 fn brace_range(items: &[Item]) -> Option<Vec<String>> {
@@ -569,7 +577,7 @@ fn brace_range(items: &[Item]) -> Option<Vec<String>> {
         }
     };
     if let (Ok(a), Ok(b)) = (start.parse::<i64>(), end.parse::<i64>()) {
-        if (i128::from(a) - i128::from(b)).abs() >= MAX_BRACE_RANGE {
+        if (i128::from(a) - i128::from(b)).abs() >= MAX_BRACE_WORDS as i128 {
             return None;
         }
         return Some(range(a, b).iter().map(i64::to_string).collect());

@@ -29,6 +29,8 @@ pub trait Platform {
     fn keep_terminal(terminal: FileDesc);
     /// The shell's terminal (see keep_terminal; stdin before that).
     fn terminal() -> FileDesc;
+    /// Put the shell's process group back in the terminal's foreground (settings unchanged).
+    fn take_terminal() -> Result<(), io::Error>;
     /// stdin, or else stderr, if it is a terminal whose foreground process group is the
     /// shell's: the terminal `set -m` in a script can use.
     fn foreground_terminal() -> Option<FileDesc>;
@@ -77,11 +79,8 @@ pub trait Platform {
     /// builtin).
     fn wait_job_interruptible(job: &mut Job) -> Option<i32>;
     /// Move the job to the foreground, continue it if stopped, and wait for it.  Returns its
-    /// exit status.
-    fn foreground_job(
-        job: &mut Job,
-        term_settings: &Option<TermSettings>,
-    ) -> Result<i32, io::Error>;
+    /// exit status.  The caller takes the terminal back (Jobs::terminal_back).
+    fn foreground_job(job: &mut Job) -> Result<i32, io::Error>;
     /// Send signal to pid (a negative pid is a process group).
     fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error>;
     /// The signal number for a name (TERM, SIGTERM or term) or a number.

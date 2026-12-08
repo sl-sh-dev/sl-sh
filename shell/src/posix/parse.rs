@@ -161,8 +161,10 @@ pub fn parse_expandable(text: &str) -> Result<Word> {
     let mut parser = Parser::new(text, &|_| None, crate::lineno());
     let parts = parser.dquoted(true)?;
     let mut word = Word(vec![WordPart::DQuoted(parts)]);
-    parser.fill_heredocs_word(&mut word)?;
-    Ok(word)
+    let result = parser.fill_heredocs_word(&mut word);
+    // Not a reader's parse: nothing waits.
+    set_heredoc_wait(None);
+    result.map(|()| word)
 }
 
 /// parse_at, without making the line of an error the current one (it is returned) or printing
@@ -242,6 +244,10 @@ struct Parser<'a> {
     too_deep: bool,
     /// How many `'` arith_expr has met (see try_arith).
     arith_squotes: usize,
+    /// Where try_arith found a `((` that is not arithmetic: it doesn't read it as that again
+    /// (nested `$((echo $((echo ...`, each level read twice, would take 2^levels).  Forgotten
+    /// when chars move (an alias, a join).
+    not_arith: std::collections::HashSet<usize>,
     /// How many $(...) the parser is inside.
     depth: usize,
     /// Parsing the value of an assignment (x=...): in ${x-word} there, a ~ after a : is expanded
@@ -302,6 +308,7 @@ impl<'a> Parser<'a> {
             warnings: Vec::new(),
             too_deep: false,
             arith_squotes: 0,
+            not_arith: std::collections::HashSet::new(),
             depth: 0,
             assign_value: false,
         }
@@ -356,6 +363,7 @@ impl<'a> Parser<'a> {
             }
             self.chars[at..=end].rotate_right(1);
             self.rotations.push((at, end));
+            self.not_arith.clear();
             self.moved_to_end |= end + 1 == self.chars.len();
             if let Some(own) = &mut self.own_chars {
                 own[at..=end].rotate_right(1);
@@ -646,12 +654,12 @@ impl<'a> Parser<'a> {
         while self.at_bang() {
             bang = !bang;
             self.pos += 1;
+            // A command starts here: an alias too (`alias not='! '; not not cmd`, as bash).
+            self.command_aliases();
             self.skip_blanks();
             // A pipeline follows (`!` alone, or `! | cmd`, is an error, as in bash and dash).
-            match self.peek() {
-                Some('\n') => return Err(syntax_near("newline")),
-                Some(ch @ (';' | '&' | '|' | ')')) => return Err(syntax_near(&ch.to_string())),
-                _ => {}
+            if matches!(self.peek(), Some('\n' | ';' | '&' | '|' | ')')) {
+                return Err(syntax_near(&self.token()));
             }
         }
         let mut commands = vec![self.command()?];
@@ -680,9 +688,9 @@ impl<'a> Parser<'a> {
             while self.chars.get(at) == Some(&'\\') && self.chars.get(at + 1) == Some(&'\n') {
                 at += 2;
             }
-            self.chars
-                .get(at)
-                .is_none_or(|&ch| is_blank(ch) || matches!(ch, '\n' | ';' | '&' | '|' | '(' | ')'))
+            self.chars.get(at).is_none_or(|&ch| {
+                is_blank(ch) || matches!(ch, '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>')
+            })
         }
     }
 
@@ -1224,6 +1232,7 @@ impl<'a> Parser<'a> {
         let old_end = self.pos;
         self.chars.splice(start..self.pos, value);
         self.spliced += len as isize - removed as isize;
+        self.not_arith.clear();
         let own = self
             .own_chars
             .get_or_insert_with(|| vec![true; self.chars.len() - len + removed]);
@@ -1556,6 +1565,9 @@ impl<'a> Parser<'a> {
         );
         let (rotations, moved_to_end) = (self.rotations.len(), self.moved_to_end);
         let squotes = self.arith_squotes;
+        if self.not_arith.contains(&start) {
+            return Ok(None);
+        }
         self.pos += 2;
         match self.arith_expr(false) {
             Ok((expr, _)) => Ok(Some(expr)),
@@ -1571,6 +1583,7 @@ impl<'a> Parser<'a> {
                 // Forget here-documents met on the way: they are read again (and one the
                 // text ran out in is waited for only if that reading runs out in it too).
                 set_heredoc_wait(None);
+                self.arith_squotes = squotes;
                 self.pos = start;
                 self.pending.truncate(pending);
                 self.bodies.truncate(bodies);
@@ -1578,7 +1591,11 @@ impl<'a> Parser<'a> {
                 self.warnings.truncate(warnings);
                 // Put back the line continuations joins moved: read as commands, they may be
                 // in quotes or a here-document, where they stay.
-                for (at, end) in self.rotations.split_off(rotations).into_iter().rev() {
+                let undo = self.rotations.split_off(rotations);
+                if !undo.is_empty() {
+                    self.not_arith.clear();
+                }
+                for (at, end) in undo.into_iter().rev() {
                     if self.line_at.get().0 > at {
                         self.line_at(at);
                     }
@@ -1588,6 +1605,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.moved_to_end = moved_to_end;
+                self.not_arith.insert(start);
                 Ok(None)
             }
             Err(err) => Err(err),
@@ -1930,10 +1948,10 @@ impl<'a> Parser<'a> {
         ));
     }
 
-    /// The text ran out in heredoc's body: Incomplete, noting what it waits for (heredoc_wait;
-    /// an Incomplete is never recovered from, so it is the parse's result).
-    /// The body of heredoc needs more text.  joined: the lines (backslash-newlines out) that
-    /// the line where the text ends (or the next one) goes on from.
+    /// The text ran out in heredoc's body: Incomplete, noting what it waits for (heredoc_wait,
+    /// the parse's result unless try_arith reads the text again, which clears it).  joined:
+    /// the lines (backslash-newlines out) that the line where the text ends (or the next one)
+    /// goes on from.
     fn wait_for(&self, heredoc: &PendingHereDoc, joined: &str) -> ParseError {
         set_heredoc_wait(Some(HereDocWait {
             delimiter: heredoc.delimiter.clone(),
@@ -1989,6 +2007,9 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
             }
+            // The lines a partial last line goes on from (taken before the tabs are stripped:
+            // last_start is a place in line as read).
+            let joined = line[..last_start].to_string();
             if heredoc.strip_tabs {
                 line = line.trim_start_matches('\t').to_string();
             }
@@ -1996,7 +2017,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if at_end && !self.whole {
-                return Err(self.wait_for(heredoc, &line[..last_start]));
+                return Err(self.wait_for(heredoc, &joined));
             }
             body.push_str(&line);
             body.push('\n');

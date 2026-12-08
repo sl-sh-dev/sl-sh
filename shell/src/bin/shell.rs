@@ -34,7 +34,12 @@ fn main() {
     // Shell options from the command line; -o alone lists them (as bash and dash, then goes
     // on).
     for (opt, on) in &config.options {
-        jobs.set_option(*opt, *on);
+        // (See Jobs::defer_monitor.)
+        if *opt == Opt::Monitor && config.interactive_on_tty() {
+            jobs.defer_monitor(*on);
+        } else {
+            jobs.set_option(*opt, *on);
+        }
     }
     if let Some(plus) = config.list_options {
         shell::builtins::print_options(&jobs, !plus);
@@ -53,8 +58,8 @@ fn main() {
         // Errors say "$0: line 2: ..." (as bash).  No job control (as sh).
         shell::set_script_name(Some(arg0));
         shell::posix::exec::run_script_text(command, &mut jobs)
-    } else if let Some(script) = &config.script {
-        match shell::input::open_script(script) {
+    } else if let (Some(script), Some(path)) = (&config.script, &config.script_path) {
+        match shell::input::open_script(path) {
             Ok(mut file) => {
                 jobs.set_args(script.clone(), config.args.clone());
                 if config.interactive {

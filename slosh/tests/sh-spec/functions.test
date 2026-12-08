@@ -340,3 +340,18 @@ set +f
 in u
 restored
 kept f
+
+#### type writes a here-document's ${x-word} so it reads back the same
+f() { cat <<E
+${x-\}} ${x-a\$b} ${x-"q"} ${x-'s'} ${x-$(echo c)} ${y-${x-n\}}}
+E
+}
+f
+type f | sed 1d > def.sh
+unset -f f
+. ./def.sh
+f
+## stdout:
+} a$b q 's' c n}
+} a$b q 's' c n}
+## skip: dash

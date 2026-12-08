@@ -62,11 +62,10 @@ fn shell_variable(name: &str) -> bool {
 
 /// True if name runs something in the shell: a shell function, a built-in or a program.
 fn shell_command(name: &str) -> bool {
-    shell::builtins::is_command(name)
-        || crate::SHELL_ENV.with(|jobs| {
-            jobs.try_borrow()
-                .is_ok_and(|jobs| jobs.function(name).is_some())
-        })
+    crate::SHELL_ENV.with(|jobs| match jobs.try_borrow() {
+        Ok(jobs) => shell::builtins::is_command(name, Some(&jobs)) || jobs.function(name).is_some(),
+        Err(_) => shell::builtins::is_command(name, None),
+    })
 }
 
 /// True if head (the first item of a list) names a special form or a macro.

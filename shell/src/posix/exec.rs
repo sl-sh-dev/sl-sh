@@ -69,6 +69,8 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
     let mut eof = false;
     let mut status = 0;
     let mut chunk = vec![0u8; 64 * 1024];
+    // End-of-file in a row that set -o ignoreeof ignored (see crate::startup::ignore_eof).
+    let mut eofs = 0;
     // While a here-document body waits for its delimiter: what it waits for, and where in text
     // the lines not looked at yet start.
     let mut waiting: Option<crate::posix::parse::HereDocWait> = None;
@@ -123,8 +125,7 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
                     if !jobs.interactive() {
                         break;
                     }
-                    // Go on after all the text the error was found in (the whole command,
-                    // and at the end of input, all the rest), as bash.
+                    // Go on after the line the error was found on (see parse_window_to).
                     let skip = if end == 0 { rest.len() } else { end };
                     line += rest[..skip].matches('\n').count();
                     at += skip;
@@ -156,14 +157,26 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
             chunk.resize(text.len().next_power_of_two(), 0);
         }
         match input.read(&mut chunk) {
+            // sh -i with ignoreeof: end-of-file between commands is ignored (10 times).
+            Ok(0)
+                if prompts
+                    && jobs.interactive()
+                    && text.trim().is_empty()
+                    && crate::startup::ignore_eof(jobs, &mut eofs) => {}
             Ok(0) => eof = true,
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                eofs = 0;
+                bytes.extend_from_slice(&chunk[..n]);
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                 // A trapped signal came while the shell waited for more of its input (a pipe,
-                // a FIFO): its command runs now, as in sh, not after the next command comes.
-                if crate::signals::pending_trap().is_some() {
-                    crate::traps::run_pending(jobs);
-                    if jobs.take_aborted() && !jobs.interactive() {
+                // a FIFO): its command runs now (see run_pending_at_read).
+                if crate::signals::pending_trap().is_some()
+                    && crate::traps::run_pending_at_read(jobs)
+                {
+                    jobs.take_aborted();
+                    status = jobs.last_status();
+                    if !jobs.interactive() {
                         break;
                     }
                 }
@@ -209,8 +222,7 @@ pub fn run_typed(text: &str, first_line: usize, jobs: &mut Jobs) -> i32 {
                 report(err);
                 status = 2;
                 jobs.set_last_status(status);
-                // Go on after the text the error was found in (the whole command), as bash
-                // and run_input.
+                // Go on after the line the error was found on (see parse_window_to).
                 let skip = if end == 0 { rest.len() } else { end };
                 line += rest[..skip].matches('\n').count();
                 rest = &rest[skip..];
@@ -271,8 +283,9 @@ fn parse_window(
     parse_window_to(rest, line, eof, jobs).map_err(|(err, _)| err)
 }
 
-/// parse_window, with an error also giving how much of rest it looked at: an interactive
-/// shell goes on after that (the whole command in error, not one line of it).
+/// parse_window, with an error also giving how much of rest to skip: an interactive shell goes
+/// on after the line the error was found on, as bash (the rest of that line is dropped, the
+/// lines after it are read again), or after all of rest if it ended too soon.
 fn parse_window_to(
     rest: &str,
     line: usize,
@@ -300,7 +313,17 @@ fn parse_window_to(
         match parse_first(&rest[..end], &|name| jobs.get_alias(name), line, whole) {
             Err(ParseError::Incomplete) if end < rest.len() => want = end * 2,
             Err(ParseError::Incomplete) if !eof => return Ok(None),
-            result => return result.map(Some).map_err(|err| (err, end)),
+            Err(ParseError::Incomplete) => return Err((ParseError::Incomplete, end)),
+            Err(err) => {
+                // parse_first noted the error's line.
+                let lines = crate::lineno().saturating_sub(line);
+                let skip = rest[..end]
+                    .match_indices('\n')
+                    .nth(lines)
+                    .map_or(end, |(at, _)| at + 1);
+                return Err((err, skip));
+            }
+            Ok(result) => return Ok(Some(result)),
         }
         want = want.min(rest.len());
     }
@@ -946,11 +969,24 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
                 }
             }
         }
+        // What each variable holds now (a later one's expansion can change an earlier one:
+        // `x=1 y=$((x=5)) cmd` gives cmd x=5, as in sh).
+        if failed.is_none() {
+            for (assign, value) in assigns.iter().zip(values.iter_mut()) {
+                if let Some(now) = jobs.get_env_or_local_var(OsStr::new(&assign.name)) {
+                    *value = now.to_string_lossy().into_owned();
+                }
+            }
+        }
         for var in old_vars.into_iter().rev() {
             builtins::restore_var(jobs, var);
         }
         if let Some(err) = failed {
             return expansion_failed(err.to_string(), jobs);
+        }
+        // Ctrl-C in a $(...) of an assignment stops the command, as in sh.
+        if interrupted(jobs) {
+            return 128 + libc::SIGINT;
         }
         let redirects = (&command.redirects[..], Some(&targets[..]));
         let assigns = (&assigns[..], Some(&values[..]));
@@ -1643,6 +1679,10 @@ fn run_builtin_here(
                 assign_failed = true;
                 return Ok(1);
             }
+        }
+        // Ctrl-C in a $(...) of an assignment stops the command, as in sh.
+        if interrupted(jobs) {
+            return Ok(128 + libc::SIGINT);
         }
         trace(argv, jobs);
         apply_redirects(redirects, jobs, Some(&mut saved))?;

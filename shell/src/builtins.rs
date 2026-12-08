@@ -1994,11 +1994,12 @@ fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         return job.exit_status();
     }
     outln!("{}", job.command());
-    let term_settings = jobs.term_settings().clone();
-    let status = match Sys::foreground_job(&mut job, &term_settings) {
+    let status = match Sys::foreground_job(&mut job) {
         Ok(status) => {
+            jobs.terminal_back(&job);
             if job.killed_by(libc::SIGINT) {
                 crate::signals::note_interrupt();
+                crate::run::interrupt_script(jobs);
             }
             status
         }
@@ -2143,8 +2144,8 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             // It would never end (until continued): don't wait, as bash.  (Its stop was
             // already reported, so waitpid wouldn't see it again.)
             builtin_warning("wait", format!("job {id} stopped"));
+            status = 128 + job.stop_signal();
             jobs.push_job(job);
-            status = 128 + libc::SIGTSTP;
             continue;
         }
         match Sys::wait_job_interruptible(&mut job) {
@@ -2515,9 +2516,14 @@ pub const POSIX_SPECIAL_BUILTINS: &[&str] = &[
 ];
 
 /// True if name would run something as a command: a built-in, a path to an executable file,
-/// or an executable file in a $PATH directory.  (Aliases are not checked.)
-pub fn is_command(name: &str) -> bool {
-    BUILTIN_NAMES.contains(&name) || !find_files_in(name, false, env::var_os("PATH")).is_empty()
+/// or an executable file in a directory of the shell's PATH (exported or not; jobs gives it,
+/// else the environment's).  (Aliases are not checked.)
+pub fn is_command(name: &str, jobs: Option<&Jobs>) -> bool {
+    let path = match jobs {
+        Some(jobs) => crate::posix::exec::shell_path(jobs),
+        None => env::var_os("PATH"),
+    };
+    BUILTIN_NAMES.contains(&name) || !find_files_in(name, false, path).is_empty()
 }
 
 /// Takes a PathBuf, if it contains ~ then replaces it with HOME and returns the new PathBuf, else

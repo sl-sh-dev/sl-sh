@@ -317,3 +317,17 @@ echo {1..99999999999} {-9223372036854775808..9223372036854775807}
 ## stdout:
 {1..99999999999} {-9223372036854775808..9223372036854775807}
 ## skip: bash dash
+
+#### a later assignment's expansion can change an earlier one before a program
+x=0; x=1 y=$((x=5)) sh -c 'echo $x $y'
+echo "after $x"
+## stdout:
+5 5
+after 0
+## skip: bash
+
+#### a brace word that would make too many words stays as it is
+echo {1..2000}{1..2000}{1..2000} | wc -w | tr -d ' '
+## stdout:
+1
+## skip: bash dash

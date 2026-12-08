@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::ptr;
 use std::str::FromStr;
@@ -66,6 +67,11 @@ impl Platform for Sys {
                 Ok(_) => {
                     // Safety: setting a signal's action, put back after.
                     let old = unsafe { signal::signal(Signal::SIGTTIN, SigHandler::SigDfl) };
+                    // Nor blocked (inherited blocked, it would never stop: a busy loop).
+                    let mut ttin = signal::SigSet::empty();
+                    ttin.add(Signal::SIGTTIN);
+                    let _ =
+                        signal::pthread_sigmask(signal::SigmaskHow::SIG_UNBLOCK, Some(&ttin), None);
                     // (0: the shell's own process group.)
                     if let Err(err) = signal::kill(unistd::Pid::from_raw(0), Signal::SIGTTIN) {
                         errln!(
@@ -138,6 +144,11 @@ impl Platform for Sys {
 
     fn terminal() -> UnixFileDesc {
         UnixFileDesc(TERMINAL.load(Ordering::Relaxed))
+    }
+
+    fn take_terminal() -> Result<(), io::Error> {
+        ttou_blocked(|| unistd::tcsetpgrp(Self::terminal(), unistd::getpgrp()))?;
+        Ok(())
     }
 
     fn foreground_terminal() -> Option<UnixFileDesc> {
@@ -214,6 +225,7 @@ impl Platform for Sys {
             crate::signals::forget_wake();
             // A trapped signal that came since the fork now gets its default action here.
             crate::signals::block_trapped(false);
+            crate::signals::forget_int_handler();
             jobs.traps().enter_subshell();
             close_cloexec_fds(keep);
             // The shell's copy of the terminal was closed; a child has no job control.
@@ -248,26 +260,54 @@ impl Platform for Sys {
         }
         let mut ptrs: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
         ptrs.push(ptr::null());
-        // execvp searches the environment's PATH; the shell's can differ (not exported, after
-        // `unset PATH; PATH=...`): then find the program here.
+        // The program is looked for on the shell's PATH (path), which can differ from the
+        // environment's that execvp would search (not exported, or unset: then only a name
+        // with a `/` runs, as sh).  As execvp: the first executable file, else the first file
+        // (which then fails, Permission denied).  execvp still runs a file without #! with sh.
         let name = program.to_string_lossy();
-        let file = match path {
-            Some(search)
-                if !name.contains('/') && std::env::var_os("PATH").as_deref() != Some(search) =>
-            {
-                let found = crate::builtins::find_files_in(&name, false, Some(search.into()));
-                match found.into_iter().next() {
-                    Some(found) => os2c(found.as_os_str(), &mut saw_nul),
-                    None => {
-                        let err = io::Error::from_raw_os_error(libc::ENOENT);
-                        return exec_error_status(program, &err, path);
-                    }
-                }
-            }
-            _ => args[0].clone(),
+        let not_found = || {
+            let err = io::Error::from_raw_os_error(libc::ENOENT);
+            exec_error_status(program, &err, None)
         };
+        let tried = if name.contains('/') {
+            std::path::PathBuf::from(program)
+        } else {
+            let Some(search) = path else {
+                return not_found();
+            };
+            let files: Vec<std::path::PathBuf> = std::env::split_paths(search)
+                .map(|dir| {
+                    // An empty entry is the current directory.
+                    let dir = if dir.as_os_str().is_empty() {
+                        ".".into()
+                    } else {
+                        dir
+                    };
+                    dir.join(program)
+                })
+                .filter(|file| file.is_file())
+                .collect();
+            let executable = files.iter().find(|file| {
+                std::fs::metadata(file).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+            });
+            match executable.or(files.first()) {
+                Some(file) => file.clone(),
+                None => return not_found(),
+            }
+        };
+        let file = os2c(tried.as_os_str(), &mut saw_nul);
+        // SIGCHLD ignored in what the shell starts (trap '' CHLD, or ignored when it
+        // started), but not in the shell itself (see reset_child_signals).
+        let ignore_chld = crate::signals::kept_ignored(Signal::SIGCHLD);
+        if ignore_chld {
+            let _ = unsafe { signal::signal(Signal::SIGCHLD, SigHandler::SigIgn) };
+        }
         unsafe { libc::execvp(file.as_ptr(), ptrs.as_ptr()) };
-        exec_error_status(program, &io::Error::last_os_error(), path)
+        let err = io::Error::last_os_error();
+        if ignore_chld {
+            let _ = unsafe { signal::signal(Signal::SIGCHLD, SigHandler::SigDfl) };
+        }
+        exec_error_status(program, &err, Some(&tried))
     }
 
     fn dup_fd_high(fd: UnixFileDesc) -> Result<UnixFileDesc, io::Error> {
@@ -318,10 +358,7 @@ impl Platform for Sys {
     }
     /// Move the job to the foreground (give it the terminal), continue it if it is stopped, and
     /// wait for it.  Returns its exit status.
-    fn foreground_job(
-        job: &mut Job,
-        term_settings: &Option<UnixTermSettings>,
-    ) -> Result<i32, io::Error> {
+    fn foreground_job(job: &mut Job) -> Result<i32, io::Error> {
         let pgid = job.pgid();
         job.set_background(false);
         ttou_blocked(|| unistd::tcsetpgrp(Self::terminal(), unistd::Pid::from_raw(pgid.0)))?;
@@ -329,11 +366,7 @@ impl Platform for Sys {
             signal::kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGCONT)?;
         }
         job.mark_running();
-        let status = Self::wait_job(job).unwrap_or(0);
-        if let Some(term_settings) = term_settings {
-            Self::restore_terminal(term_settings)?;
-        }
-        Ok(status)
+        Ok(Self::wait_job(job).unwrap_or(0))
     }
 
     fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error> {
@@ -622,7 +655,9 @@ fn realtime_signals() -> Vec<(OsSignal, String)> {
 /// errors are ignored.
 fn reset_child_signals() {
     for sig in crate::signals::CHILD_SIGNALS {
-        let handler = if crate::signals::kept_ignored(sig) {
+        // Not SIGCHLD, even if it is to stay ignored: a child that is a shell (a subshell,
+        // `$(...)`) waits for its own children.  It is ignored just before exec (exec_argv).
+        let handler = if crate::signals::kept_ignored(sig) && sig != Signal::SIGCHLD {
             SigHandler::SigIgn
         } else {
             SigHandler::SigDfl
@@ -749,7 +784,7 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
             (true, Some(status))
         }
         Ok(WaitStatus::Stopped(_, signal)) => {
-            job.mark_stopped();
+            job.mark_stopped(signal as i32);
             (true, Some(128 + signal as i32))
         }
         Ok(WaitStatus::Signaled(pid, signal, _core_dumped)) => {
@@ -771,21 +806,12 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
 
 /// Print the error for a failed exec the way sh does, and return the exit status for it: 127
 /// if the command was not found, 126 if it was found but could not be run.
-fn exec_error_status(program: &OsStr, err: &io::Error, search: Option<&OsStr>) -> i32 {
+fn exec_error_status(program: &OsStr, err: &io::Error, tried: Option<&std::path::Path>) -> i32 {
     let shell = crate::msg_prefix();
     let program = program.to_string_lossy();
     let reason = crate::error_reason(err);
-    // The file exec tried: program itself, or the first match on PATH.
-    let path = if program.contains('/') {
-        Some(std::path::PathBuf::from(&*program))
-    } else {
-        search.and_then(|paths| {
-            std::env::split_paths(paths)
-                .map(|dir| dir.join(&*program))
-                .find(|path| path.is_file())
-        })
-    };
-    match path {
+    // tried: the file exec tried (none if none was found).
+    match tried {
         Some(path) if path.is_dir() => {
             errln!("{shell}: {program}: Is a directory");
             126
@@ -793,7 +819,7 @@ fn exec_error_status(program: &OsStr, err: &io::Error, search: Option<&OsStr>) -
         // The file is there, so the #! interpreter is what is missing.
         Some(path) if err.kind() == ErrorKind::NotFound && path.exists() => {
             let mut first = Vec::new();
-            if let Ok(file) = std::fs::File::open(&path) {
+            if let Ok(file) = std::fs::File::open(path) {
                 let _ = io::Read::read_to_end(&mut io::Read::take(file, 256), &mut first);
             }
             let first = first.split(|&b| b == b'\n').next().unwrap_or_default();

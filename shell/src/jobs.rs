@@ -84,6 +84,8 @@ pub struct Job {
     /// Job control: the job gets its own process group (and the terminal, if in the
     /// foreground).  Without it the processes stay in the shell's process group.
     interactive: bool,
+    /// The signal that stopped it last (SIGTSTP, SIGSTOP...).
+    stop_signal: i32,
     background: bool,
     stealth: bool, // If true don't report when background job ends.
     /// set -o pipefail when it started: its status is that of its last process that failed.
@@ -101,6 +103,7 @@ impl Job {
             names: vec![],
             status: JobStatus::New,
             interactive,
+            stop_signal: nix::libc::SIGTSTP,
             background: false,
             stealth: false,
             pipefail: false,
@@ -133,8 +136,21 @@ impl Job {
     }
 
     /// Mark the job as stopped.
-    pub fn mark_stopped(&mut self) {
+    pub fn mark_stopped(&mut self, signal: i32) {
         self.status = JobStatus::Stopped;
+        self.stop_signal = signal;
+    }
+
+    /// The signal that stopped the job (for its status, 128 plus it).
+    pub fn stop_signal(&self) -> i32 {
+        self.stop_signal
+    }
+
+    /// True if a process of the job was killed by a signal.
+    pub fn signaled(&self) -> bool {
+        self.pids
+            .iter()
+            .any(|pid| matches!(pid, PidStatus::Signaled(..)))
     }
 
     /// Mark the job as running.
@@ -331,6 +347,8 @@ pub struct Jobs {
     frames: Vec<Vec<SavedVar>>,
     /// For each frame, the options `local -` saved, to restore when the call returns.
     frame_options: Vec<Option<Options>>,
+    /// See defer_monitor.
+    deferred_monitor: Option<bool>,
     /// How many `.` (source) files are running (`return` leaves one).
     sourcing: usize,
     /// Variables made readonly.
@@ -436,6 +454,7 @@ impl Jobs {
             function_files: HashMap::new(),
             frames: Vec::new(),
             frame_options: Vec::new(),
+            deferred_monitor: None,
             sourcing: 0,
             readonly: HashSet::new(),
             export_when_set: HashSet::new(),
@@ -1121,6 +1140,35 @@ impl Jobs {
         for id in done {
             self.take_job(id);
         }
+    }
+
+    /// After a foreground job under job control: the terminal back to the shell.  As bash,
+    /// a job that exited leaves the terminal's settings as it set them (`stty -echo` stays,
+    /// and is what the shell keeps from then on); one a signal killed or stopped gets the
+    /// shell's back.
+    pub fn terminal_back(&mut self, job: &Job) {
+        if self.term_settings.is_none() || !job.interactive() {
+            return;
+        }
+        if job.signaled() || job.status() == JobStatus::Stopped {
+            self.restore_terminal();
+        } else {
+            if let Err(err) = Sys::take_terminal() {
+                errln!("Error taking back the terminal: {}", err);
+            }
+            self.cap_term();
+        }
+    }
+
+    /// `-m` or `+m` on the command line of a shell that will be interactive on a terminal:
+    /// it is set after that (see crate::startup::interactive_tty), as the terminal is only
+    /// known then.
+    pub fn defer_monitor(&mut self, on: bool) {
+        self.deferred_monitor = Some(on);
+    }
+
+    pub(crate) fn take_deferred_monitor(&mut self) -> Option<bool> {
+        self.deferred_monitor.take()
     }
 
     /// Restore terminal settings and put the shell back into the foreground.

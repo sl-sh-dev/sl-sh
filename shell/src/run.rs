@@ -79,8 +79,7 @@ extern "C" fn give_back_terminal() {
 /// 0, as in sh; its last pid is recorded (see Jobs::last_background_pid).
 pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32 {
     job.mark_running();
-    let mut interrupted = false;
-    let status = if background {
+    if background {
         let last_pid = job.pids().last().map(|pid| pid.pid());
         let stealth = job.stealth();
         let id = jobs.push_job(job);
@@ -95,9 +94,10 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
     } else {
         // wait_job only returns None for a job with no processes.
         let status = Sys::wait_job(&mut job).unwrap_or(0);
+        jobs.terminal_back(&job);
         if job.killed_by(nix::libc::SIGINT) {
             crate::signals::note_interrupt();
-            interrupted = true;
+            interrupt_script(jobs);
         }
         if job.status() == JobStatus::Stopped {
             let id = jobs.push_job(job);
@@ -108,16 +108,18 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
             jobs.report_job(id);
         }
         status
-    };
-    jobs.restore_terminal();
-    // A script with job control (set -m) is not in its foreground job's process group, so
-    // Ctrl-C reached only the job: the shell acts as if it had reached it too (its INT trap
-    // runs, or it ends), as bash and dash.
-    if interrupted && jobs.job_control() && !jobs.interactive() {
+    }
+}
+
+/// A foreground job died of SIGINT (Ctrl-C).  A script with job control (set -m) is not in
+/// its job's process group, so the Ctrl-C reached only the job: the shell acts as if it had
+/// reached it too, as dash: its INT trap runs, or it ends.  (Without job control it did get
+/// it.)
+pub(crate) fn interrupt_script(jobs: &Jobs) {
+    if jobs.job_control() && !jobs.interactive() {
         // Safety: sending a signal to this process.
         unsafe { nix::libc::kill(nix::libc::getpid(), nix::libc::SIGINT) };
     }
-    status
 }
 
 /// Parse command (shell text) and run it.  A syntax error is returned as an InvalidInput

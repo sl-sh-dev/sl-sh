@@ -251,3 +251,16 @@ echo "echo $s" > deep.sh
 $SH -n deep.sh 2>/dev/null; echo "status $?"
 ## stdout:
 status 2
+
+#### a $(( that is a command, with a quote, inside a (( that goes on to the next line
+(( $((echo 1'') ) <
+2 )); echo "st=$?"
+## stdout:
+st=0
+## skip: dash
+
+#### many nested $(( that are commands parse quickly
+echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo $((echo x) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )) )
+## stdout:
+x
+## skip: dash

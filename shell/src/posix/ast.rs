@@ -484,10 +484,21 @@ fn heredoc_text(body: &Word) -> Result<String, fmt::Error> {
                     text.push(ch);
                 }
             }
+            // Its word is read as in "..." (see write_param).
+            WordPart::Param(param) => write!(text, "{}", InDquotes(param))?,
             part => write!(text, "{part}")?,
         }
     }
     Ok(text)
+}
+
+/// A parameter expansion as written in "..." or a here-document's body.
+struct InDquotes<'a>(&'a Param);
+
+impl Display for InDquotes<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write_param(f, self.0, true)
+    }
 }
 
 /// The here-document bodies of a program's commands, in order (see heredoc_bodies).

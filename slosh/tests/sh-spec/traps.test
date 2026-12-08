@@ -312,3 +312,25 @@ echo "status $?"
 ## stdout:
 got term
 status 3
+
+#### an error in a trap that runs while the shell waits for input ends the script
+{ echo "trap ': \${x?boom}' USR1"; echo 'echo $$ > pid'; sleep 0.5; kill -USR1 $(cat pid); sleep 1; echo 'echo next'; } | $SH 2>/dev/null
+echo "status $?"
+## stdout:
+status 1
+## skip: dash
+
+#### trap '' CHLD doesn't lose a background child's status in a subshell
+trap '' CHLD
+( sh -c 'exit 6' & i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; wait $!; echo "sub $?" )
+## stdout:
+sub 6
+
+#### a command an interactive shell runs doesn't have SIGINT blocked or ignored
+cat > m.sh <<'E'
+perl -e 'use POSIX; my $s=POSIX::SigSet->new; sigprocmask(SIG_BLOCK, POSIX::SigSet->new, $s); print "blocked=", ($s->ismember(SIGINT)?1:0), " ignored=", (($SIG{INT}||"") eq "IGNORE" ?1:0), "\n"'
+true
+E
+$SH -i m.sh 2>/dev/null
+## stdout:
+blocked=0 ignored=0

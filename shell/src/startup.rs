@@ -96,10 +96,10 @@ pub enum PromptKind {
 }
 
 /// Ctrl-D at the primary prompt with `set -o ignoreeof`: say how to leave and keep reading
-/// (true), as sh.  As bash, the tenth one in a row (eofs counts them) exits anyway, so input
-/// that is really gone doesn't loop forever.
+/// (true), as sh.  As bash, ten in a row are ignored (eofs counts them) and the next exits,
+/// so input that is really gone doesn't loop forever.
 pub fn ignore_eof(jobs: &Jobs, eofs: &mut u32) -> bool {
-    if !jobs.option(crate::options::Opt::Ignoreeof) || *eofs >= 9 {
+    if !jobs.option(crate::options::Opt::Ignoreeof) || *eofs >= 10 {
         return false;
     }
     *eofs += 1;
@@ -162,6 +162,9 @@ pub fn interactive_tty(jobs: &mut Jobs) {
         jobs.set_job_control(true);
         jobs.set_option(crate::options::Opt::Monitor, true);
         jobs.cap_term();
+    }
+    if let Some(on) = jobs.take_deferred_monitor() {
+        jobs.set_option(crate::options::Opt::Monitor, on);
     }
 }
 

@@ -58,3 +58,24 @@ $SH < s.txt
 $SH -Z -c true
 ## status: 2
 ## stderr: nonempty
+
+#### a file that isn't executable on an unexported PATH is Permission denied
+mkdir -p pd && echo 'echo ran' > pd/only
+unset PATH; PATH=$PWD/pd:/bin:/usr/bin
+only 2>/dev/null; echo "rc=$?"
+## stdout:
+rc=126
+
+#### with PATH unset, a name without / is not found
+unset PATH
+ls /dev/null 2>/dev/null; echo "rc=$?"
+/bin/echo slash runs
+## stdout:
+rc=127
+slash runs
+
+#### sh -i with ignoreeof ignores ten end-of-files without a terminal
+$SH -i -o ignoreeof </dev/null 2>&1 | grep -c 'Use "exit"'
+## stdout:
+10
+## skip: dash

@@ -179,9 +179,11 @@ Shell commands follow POSIX sh, with a few bash extensions:
   and subshells have it too, as bash), `-o pipefail` (a pipeline's status is that of its last
   command that failed). `-e` applies to Lisp's `(sh ...)` too: a command failing there exits
   slosh, as `exit` there does. `-o ignoreeof` makes Ctrl-D at the prompt
-  say to use `exit` (ten in a row still exit), and `-m` turns job control on and off (in a
+  say to use `exit` (after ten in a row, the next exits), and `-m` turns job control on and off (in a
   script too, as bash: each job then gets its own process group and a foreground one the
-  terminal; without a terminal it stays off, as dash). `-b`, `-h`, `-o nolog` and `-o vi` are accepted and shown, and
+  terminal, whose settings stay as a job that exits left them (`stty`), and are put back
+  after one a signal killed or stopped; without a terminal it stays off, as dash; `-m` and
+  `+m` on the command line of an interactive shell apply after it takes the terminal). `-b`, `-h`, `-o nolog` and `-o vi` are accepted and shown, and
   change nothing.
 - **`trap 'command' INT TERM ...`** runs command when the shell gets one of the signals (a
   name, with or without `SIG`, in any case, or a number), and `trap 'command' EXIT` (or `0`)
@@ -194,7 +196,8 @@ Shell commands follow POSIX sh, with a few bash extensions:
   it did before. `trap` lists the traps as commands (in `$(trap)`, the shell's, as bash),
   `trap -p [SIG...]` too, and `trap -l` lists the signals. A command runs after the command
   that was running when the signal came (a foreground program, at the prompt before the line
-  typed; while a script waits for piped input, at once), with `$?` kept; `wait` and `read` are interrupted by it (status 128 plus the
+  typed; while a script waits for piped input, at once, where bash and dash wait for the next
+  command; an error in it that ends a script ends it there), with `$?` kept; `wait` and `read` are interrupted by it (status 128 plus the
   signal; not `read` by CHLD), even one that came just before they blocked (bash's and
   dash's `read` see that one only once input comes). With an INT trap, Ctrl-C runs it and the line goes on (as
   bash), Ctrl-C while typing at the prompt too. A CHLD trap doesn't run again for its own

@@ -490,8 +490,9 @@ Section: core"#,
 
 fn export_args(env: &mut SloshVm) {
     let mut v = Vec::new();
-    for a in std::env::args() {
-        let s = env.alloc_string(a);
+    // (Lossy: an argument that isn't UTF-8 must not panic; the shell's $1... are lossy too.)
+    for a in std::env::args_os() {
+        let s = env.alloc_string(a.to_string_lossy().into_owned());
         v.push(s);
     }
     // We should always have at least one arg, the shell executable, so this should be fine (won't panic).
@@ -653,7 +654,12 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         SHELL_ENV.with(|jobs| {
             let mut jobs = jobs.borrow_mut();
             for (opt, on) in &config.options {
-                jobs.set_option(*opt, *on);
+                // (See Jobs::defer_monitor.)
+                if *opt == shell::options::Opt::Monitor && config.interactive_on_tty() {
+                    jobs.defer_monitor(*on);
+                } else {
+                    jobs.set_option(*opt, *on);
+                }
             }
             if let Some(plus) = config.list_options {
                 shell::builtins::print_options(&jobs, !plus);
@@ -670,7 +676,8 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         let posix = config
             .script
             .as_deref()
-            .and_then(|script| posix_script(script, config.mode, config.named_sh));
+            .zip(config.script_path.as_deref())
+            .and_then(|(script, path)| posix_script(script, path, config.mode, config.named_sh));
         // Shell text dies of SIGPIPE, as sh (see default_sigpipe): POSIX first, --posix and
         // POSIX scripts.  Text that mixes Lisp and shell (-c, stdin) switches for each unit
         // (exec_expr_or_run_command); Lisp keeps it ignored, to see a closed pipe as an error.
@@ -1058,11 +1065,13 @@ fn set_shell_args(arg0: String, positional: Vec<String>) {
 /// be read and gives no sign of being POSIX is left to the Lisp loader, which reports it.
 fn posix_script(
     script: &str,
+    path: &std::path::Path,
     flag: Option<ScriptMode>,
     named_sh: bool,
 ) -> Option<Result<File, i32>> {
     use std::io::Seek;
-    let file = File::open(script).and_then(|file| {
+    // (path: script as given, which need not be UTF-8.)
+    let file = File::open(path).and_then(|file| {
         // A directory opens, but can't be read.
         if file.metadata()?.is_dir() {
             Err(std::io::Error::new(
@@ -1254,14 +1263,15 @@ impl BufRead for StdinScript {
                 Err(err) => {
                     self.buf.clear();
                     // A trapped signal came while the shell waited for more of its input (a
-                    // pipe, a FIFO): its command runs now, as in sh, not after the next
-                    // command comes.  (read_until then reads again.)
+                    // pipe, a FIFO): its command runs now (see run_pending_at_read; an error
+                    // in it that ends a script leaves the shell aborted, for run_units).
+                    // read_until then reads again.
                     if err.kind() == ErrorKind::Interrupted
                         && shell::signals::pending_trap().is_some()
                     {
                         SHELL_ENV.with(|jobs| {
                             if let Ok(mut jobs) = jobs.try_borrow_mut() {
-                                shell::traps::run_pending(&mut jobs);
+                                shell::traps::run_pending_at_read(&mut jobs);
                             }
                         });
                     }
@@ -1316,6 +1326,8 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
     let prompts = interactive && POSIX_FIRST.get() && input.prompts();
     let mut heredoc: Option<shell::posix::parse::HereDocWait> = None;
     let mut commands = 1;
+    // End-of-file in a row that set -o ignoreeof ignored (see shell::startup::ignore_eof).
+    let mut eofs = 0;
     shell::set_script_name(Some(name));
     loop {
         if interactive {
@@ -1338,8 +1350,15 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         // Read bytes, not a String: a line that is not UTF-8 (a Latin-1 comment, say) must not
         // end the script.
         match input.read_until(b'\n', &mut line) {
+            // slosh -i with ignoreeof: end-of-file between units is ignored (10 times).
+            Ok(0)
+                if interactive
+                    && input.prompts()
+                    && unit.trim().is_empty()
+                    && SHELL_ENV
+                        .with(|jobs| shell::startup::ignore_eof(&jobs.borrow(), &mut eofs)) => {}
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(_) => eofs = 0,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
                 eprintln!(
@@ -1350,6 +1369,18 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
                 status = 2;
                 break;
             }
+        }
+        // A trap that ran while this line was awaited (see StdinScript) had an error that ends
+        // a script: the line doesn't run.
+        let trap_error = SHELL_ENV.with(|jobs| {
+            let mut jobs = jobs.borrow_mut();
+            jobs.take_aborted().then(|| jobs.last_status())
+        });
+        if let Some(trap_status) = trap_error
+            && !interactive
+        {
+            status = trap_status;
+            break;
         }
         if unit.is_empty() {
             unit_line = next_line;

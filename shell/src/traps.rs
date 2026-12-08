@@ -332,6 +332,22 @@ pub fn run_pending(jobs: &mut Jobs) {
     }
 }
 
+/// run_pending, while the shell waits for more of its input (a pipe, a FIFO): the trap runs
+/// then, before the next command comes (bash and dash run it when that command has been
+/// read, still before it).  True if it had an error that ends a script (an expansion error,
+/// a special built-in's): the shell is then marked aborted (see Jobs::take_aborted), with
+/// `$?` the error's status, so the reader stops instead of running the next command.
+pub fn run_pending_at_read(jobs: &mut Jobs) -> bool {
+    run_pending(jobs);
+    if jobs.jump() == Some(crate::jobs::Jump::Abort) {
+        jobs.set_jump(None);
+        jobs.set_aborted();
+        true
+    } else {
+        false
+    }
+}
+
 /// Run a trap's command, as eval does.  $? is the same before and after it, and exit or
 /// return without a status in it use that $? (see Traps::exit_status).  set -e applies in it
 /// wherever the signal came (in an if condition, say).  A break, continue or return in it (or

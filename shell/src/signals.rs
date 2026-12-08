@@ -46,11 +46,20 @@ pub fn wake_fd() -> Option<RawFd> {
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return None;
     }
-    // Out of the way of the fds scripts use (exec 10>file), as Sys::dup_fd_high.  Not at
-    // all if it can't be (a tiny fd limit): a script could take a low fd over.
+    // Out of the way of the fds scripts use (exec 10>file): 255 and up, or (a lower fd limit,
+    // 256 is common) the highest free ones under it.  Not at all if those are below 64.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let top = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        limit.rlim_cur.saturating_sub(1).min(255) as libc::c_int
+    } else {
+        255
+    };
     let [read, write] = fds.map(|fd| {
-        let high = [255, 10]
-            .into_iter()
+        let high = (64..=top)
+            .rev()
             .map(|min| unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
             .find(|high| *high >= 0);
         unsafe { libc::close(fd) };
@@ -91,6 +100,12 @@ fn drain_wake(fd: RawFd) {
 pub fn forget_wake() {
     WAKE_WRITE.store(-1, Ordering::Relaxed);
     WAKE_READ.store(-1, Ordering::Relaxed);
+}
+
+/// In a new child, once block_trapped(false) has unblocked SIGINT (blocked for the fork): the
+/// child doesn't handle SIGINT (see reset_child_signals), until it sets that up itself.
+pub fn forget_int_handler() {
+    SIG_INT_HANDLED.store(false, Ordering::Relaxed);
 }
 
 /// What wait_for saw.

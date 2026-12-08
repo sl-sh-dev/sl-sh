@@ -45,8 +45,10 @@ design, a limitation, or open.
 - **`!` in `$PS1`** counts commands from 1, not from the history number.
   **Open**, cosmetic.
 - **A trap doesn't run while the interactive shell waits at its prompt**: it
-  runs when the next line has been read (a trapped signal while a command
-  runs, or while a script waits for input, runs it at once). **Open.**
+  runs when the next line has been read. A trapped signal while a command
+  runs, or while a script waits for more of its input (a pipe, a FIFO), runs
+  it at once; bash and dash run that one only once the next command has been
+  read, before it runs. **Open** (the prompt); **by design** (a script).
 - **Completion and colouring that know POSIX keywords**, and Lisp access to
   shell variables and functions: Phase 6e, not started.
 
@@ -89,8 +91,19 @@ design, a limitation, or open.
   the line runs; bash `--posix` drops the rest of that line, dash exits.
   `unalias` with no operands is status 0 (dash; bash: 2). **Minor.**
 - Brace expansion (not in POSIX) has no `{01..03}` zero padding or
-  `{a..e..2}` step, and a range of more than about a million values stays
-  as it is rather than expand. **By design.**
+  `{a..e..2}` step, and a word that would expand to more than about a
+  million words stays as it is. **By design.**
+- The order of expansion before a program and before a built-in differs:
+  for a program, redirection targets are expanded before the assignments
+  (as dash); for a built-in, after them (as bash). It only shows when both
+  have side effects (`x=$((i+=1)) true > g$((i+=10))`). **Minor.**
+- `slosh -i script` ends at a syntax error, as bash does with a script; the
+  `shell` binary's `sh -i script` goes on after that line, as dash.
+  **Minor.**
+- The line number in the "here-document delimited by end-of-file" warning
+  is not always the last line (bash's). In `-c` text without a final
+  newline, an unquoted here-document whose last line is `E\` gets `E` in its
+  body; bash and dash keep `E\`. **Open**, cosmetic.
 - `$PWD`/`pwd` corner cases that Oils tests (`unset PWD; pwd`, lying about
   `PWD` before any `cd`) differ from bash and dash. **Open**, minor.
 - `getopts` with `OPTIND` reused across different option strings, `kill -l
@@ -114,16 +127,24 @@ design, a limitation, or open.
 - **The shell's own fds are at 255 and up** (the script being read, the
   wake pipe for signals), as in bash. A script that closes or reuses them
   (`exec 256>file`) can break the shell; a high fd for `read -u` (1024 and
-  up) can't be watched, so a signal can wait for input there.
+  up) can't be watched, so a signal can wait for input there. Under an fd
+  limit below 256, the wake pipe takes the highest free fds (none if those
+  are below 64), and the script being read goes to 10 and up, where `exec
+  10>f` is then refused ("in use by the shell").
 - **Copies of fds a redirection replaces are kept at 10 and up** while the
   command runs, so a script using fds 10 and up inside a redirected group
   (`{ exec 10>f; ...; } 3>/dev/null`) can collide with them. POSIX only
   promises fds 0 to 9; bash is also odd here.
 - **Long multi-line commands read from stdin** (other than here-documents)
   are parsed again for each line, so a very long function piped into the
-  shell is slow (quadratic). Script files, here-documents and `-c` text are
-  linear, though parsing is slower than bash's (about half a second per MB
-  in a release build).
+  shell is slow (quadratic): a 1000-line `if` (46 KB) through `cat f | sh`
+  takes 17 s in a debug build. Many separate functions and commands, as
+  most installers are, are fine; one wrapped whole in `{ ... }` is not.
+  Script files, here-documents and `-c` text are linear, though parsing is
+  slower than bash's (about half a second per MB in a release build).
+- **A trap that runs a built-in while another built-in waits** (`fg`,
+  `wait`) clears a write error the outer one had recorded, so it doesn't
+  report it. **Open**, edge case.
 - **Finished background jobs stay on the jobs list until `wait`** (as
   POSIX asks), and starting a job scans the list, so a script that starts
   thousands of jobs without `wait` slows down.

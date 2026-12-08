@@ -452,3 +452,11 @@ ls history_debug 2>/dev/null; echo done
 ## stdout:
 after
 done
+
+#### sh -i goes on after the line a syntax error is on, not the whole command
+printf 'if true; then\n  : 1\n  echo ) ; echo dropped\nfi\necho c1\necho c2\n' > typed.sh
+$SH -i typed.sh 2>/dev/null
+## stdout:
+c1
+c2
+## skip: bash dash slosh
