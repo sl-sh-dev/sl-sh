@@ -312,5 +312,5 @@ x
 
 #### a function named after a special built-in is an error that ends a script
 printf 'set() { echo f; }\necho after\n' > f.sh
-$SH f.sh 2>/dev/null || echo ended
-## stdout: ended
+$SH f.sh 2>/dev/null; echo "st=$?"
+## stdout: st=2

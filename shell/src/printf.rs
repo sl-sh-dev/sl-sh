@@ -56,9 +56,10 @@ fn write_out(name: &str, bytes: &[u8]) -> i32 {
     0
 }
 
-/// Do the backslash escapes of text (echo's, or printf's %b with zero_octal: an octal number
-/// is \0 and up to three digits; else (a printf format) \ and one to three digits), adding the
-/// result to out.  Returns true at \c: nothing more is to be written.
+/// Do the backslash escapes of text (echo's, or printf's %b with zero_octal; else a printf
+/// format's), adding the result to out.  An octal number is \ and one to three digits; with
+/// zero_octal also \0 and up to three more (as dash).  Returns true at \c (echo, %b): nothing
+/// more is to be written.
 fn escapes(text: &[u8], zero_octal: bool, out: &mut Vec<u8>) -> bool {
     let mut i = 0;
     while i < text.len() {
@@ -87,10 +88,9 @@ fn escapes(text: &[u8], zero_octal: bool, out: &mut Vec<u8>) -> bool {
         }
         match esc {
             b'c' if zero_octal => return true,
-            b'0'..=b'7' if !zero_octal || esc == b'0' => {
-                // \0nnn (echo, %b) or \nnn (a format).
-                let mut value: u32 = if zero_octal { 0 } else { u32::from(esc - b'0') };
-                let max = if zero_octal { 3 } else { 2 };
+            b'0'..=b'7' => {
+                let mut value = u32::from(esc - b'0');
+                let max = if zero_octal && esc == b'0' { 3 } else { 2 };
                 for _ in 0..max {
                     match text.get(i) {
                         Some(&digit @ b'0'..=b'7') => {
@@ -119,6 +119,12 @@ fn escapes(text: &[u8], zero_octal: bool, out: &mut Vec<u8>) -> bool {
 pub fn printf(args: &[OsString]) -> i32 {
     let args = match args.first() {
         Some(first) if first == "--" => &args[1..],
+        // No options (dash): a format starting with - needs a -- before it.
+        Some(first) if first.len() > 1 && first.as_bytes()[0] == b'-' => {
+            let option = String::from_utf8_lossy(&first.as_bytes()[..2]).into_owned();
+            crate::builtins::builtin_error("printf", format!("{option}: invalid option"));
+            return 2;
+        }
         _ => args,
     };
     let Some(format) = args.first() else {
@@ -170,12 +176,16 @@ impl Operands<'_> {
     }
 
     /// A number argument: an integer (decimal, 0x hex, 0 octal, with a sign), or 'c for c's
-    /// code.  An argument that isn't all a number is an error (status 1) but what it starts
-    /// with is used.
-    fn integer(&mut self) -> i64 {
+    /// code; for an unsigned conversion (%u %o %x), as strtoumax gives it (-1 is the largest),
+    /// as an i64's bits.  An argument that isn't all a number is an error (status 1) but what
+    /// it starts with is used; one out of range is the nearest value, also an error.
+    fn integer(&mut self, unsigned: bool) -> i64 {
         let text = String::from_utf8_lossy(self.text()).into_owned();
         if let Some(rest) = text.strip_prefix(['\'', '"']) {
             return rest.chars().next().map_or(0, |ch| ch as i64);
+        }
+        if text.is_empty() {
+            return 0;
         }
         let trimmed = text.trim_start();
         let (negative, digits) = match trimmed.as_bytes().first() {
@@ -196,17 +206,12 @@ impl Operands<'_> {
         let end = digits
             .find(|ch: char| !ch.is_digit(radix))
             .unwrap_or(digits.len());
-        let value = i64::from_str_radix(&digits[..end], radix)
-            .or_else(|_| u64::from_str_radix(&digits[..end], radix).map(|v| v as i64));
-        let value = match value {
-            Ok(value) => value,
-            Err(_) if end == 0 => 0,
-            // Too big: as strtoimax, the largest value.
-            Err(_) => i64::MAX,
+        // The magnitude, or None if it is too big for any 64-bit value.
+        let magnitude = if end == 0 {
+            Some(0)
+        } else {
+            u64::from_str_radix(&digits[..end], radix).ok()
         };
-        if text.is_empty() {
-            return 0;
-        }
         if end == 0 || end < digits.len() {
             let what = if end == 0 && !digits.is_empty() || trimmed.is_empty() {
                 "invalid number"
@@ -216,11 +221,22 @@ impl Operands<'_> {
             crate::builtins::builtin_error("printf", format!("{text}: {what}"));
             self.status = 1;
         }
-        if negative {
-            value.wrapping_neg()
-        } else {
-            value
-        }
+        let value = match (magnitude, unsigned, negative) {
+            (Some(n), true, false) => Some(n as i64),
+            (Some(n), true, true) => Some(n.wrapping_neg() as i64),
+            (Some(n), false, false) => i64::try_from(n).ok(),
+            (Some(n), false, true) => 0i64.checked_sub_unsigned(n),
+            (None, ..) => None,
+        };
+        value.unwrap_or_else(|| {
+            crate::builtins::builtin_error("printf", format!("{text}: Result too large"));
+            self.status = 1;
+            match (unsigned, negative) {
+                (true, _) => -1,
+                (false, false) => i64::MAX,
+                (false, true) => i64::MIN,
+            }
+        })
     }
 
     /// A floating point argument (or 'c).
@@ -289,7 +305,7 @@ fn format_once(format: &[u8], operands: &mut Operands, out: &mut Vec<u8>) -> Res
         let number = |i: &mut usize, spec: &mut String, operands: &mut Operands| {
             if format.get(*i) == Some(&b'*') {
                 *i += 1;
-                spec.push_str(&operands.integer().to_string());
+                spec.push_str(&operands.integer(false).to_string());
             } else {
                 while let Some(&digit @ b'0'..=b'9') = format.get(*i) {
                     spec.push(digit as char);
@@ -316,11 +332,11 @@ fn format_once(format: &[u8], operands: &mut Operands, out: &mut Vec<u8>) -> Res
         i += 1;
         match conversion {
             b'd' | b'i' => {
-                let value = operands.integer();
+                let value = operands.integer(false);
                 out.extend(c_format(&format!("{spec}lld"), Arg::Int(value)));
             }
             b'o' | b'u' | b'x' | b'X' => {
-                let value = operands.integer();
+                let value = operands.integer(true);
                 let spec = format!("{spec}ll{}", conversion as char);
                 out.extend(c_format(&spec, Arg::Int(value)));
             }
@@ -476,6 +492,21 @@ mod tests {
         assert_eq!(run("%b|", &["a\\tb\\0101"]), "a\tbA|");
         assert_eq!(run("%b%s", &["x\\cy", "z"]), "x");
         assert_eq!(run("\\101\\x%%", &[]), "A\\x%");
+        assert_eq!(
+            run("%b|%b|%b|%b", &["\\141", "\\0141", "\\558", "\\1419"]),
+            "a|a|-8|a9"
+        );
+        assert_eq!(run("\\0141", &[]), "\u{c}1");
+        assert_eq!(
+            run("%u %d", &["18446744073709551615", "-5"]),
+            "18446744073709551615 -5"
+        );
+        assert_eq!(run("%d", &["18446744073709551615"]), "9223372036854775807");
+        assert_eq!(run("%u", &["-18446744073709551615"]), "1");
+        assert_eq!(
+            run("%d", &["-18446744073709551616"]),
+            "-9223372036854775808"
+        );
         assert_eq!(run("%s %s|", &["a"]), "a |");
         assert_eq!(run("%c%c", &["hello", ""]), "h\0");
         assert_eq!(run("%+d % d", &["5", "5"]), "+5  5");

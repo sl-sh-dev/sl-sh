@@ -1120,7 +1120,9 @@ fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i3
         if !jobs.interactive() {
             jobs.set_jump(Some(Jump::Abort));
         }
-        return Err(format!("`{name}': is a special builtin"));
+        // Status 2, as bash and dash.
+        report(format!("`{name}': is a special builtin"));
+        return Ok(2);
     }
     // Shared, not copied: a copy of a deep body could take more stack than is left.
     jobs.set_function(name.to_string(), Rc::clone(body));

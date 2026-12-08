@@ -985,3 +985,30 @@ command -v ./prog | grep -c "^/.*[^.]/prog$"
 #### OPTIND starts as 1
 echo "$OPTIND"
 ## stdout: 1
+
+#### printf %b and echo take \NNN and \0NNN
+printf '%b|%b|%b\n' '\141' '\0141' '\558'
+echo '\141|\0141'
+## skip: bash
+## stdout:
+a|a|-8
+a|a
+
+#### printf integer overflow is the nearest value and status 1
+printf '%d\n' 18446744073709551615 2>/dev/null; echo "st=$?"
+printf '%u\n' 18446744073709551615; echo "st=$?"
+printf '%u\n' -1
+## stdout:
+9223372036854775807
+st=1
+18446744073709551615
+st=0
+18446744073709551615
+
+#### printf takes no options; -- before a format starting with -
+printf -v x %s y 2>/dev/null; echo "st=$?"
+printf -- '-%s\n' a
+## skip: bash
+## stdout:
+st=2
+-a
