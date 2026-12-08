@@ -429,8 +429,10 @@ fn exec_builtin(
             if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
                 return 1;
             }
-        } else {
+        } else if builtins::writable(jobs, assign.name.as_ref()) {
             unsafe { env::set_var(&assign.name, value) };
+        } else {
+            return 1;
         }
     }
     // The shell's own fds (the line editor's terminal, saved copies, files Lisp opened) are
@@ -629,12 +631,16 @@ fn call_function(
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
             old_vars.push(builtins::save_var(jobs, &assign.name));
-            builtins::set_var(jobs, assign.name.clone().into(), value.into());
+            if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
+                return Ok(false);
+            }
         }
-        apply_redirects(redirects, jobs, Some(&mut saved_fds))
+        apply_redirects(redirects, jobs, Some(&mut saved_fds))?;
+        Ok(true)
     };
     let status = match set_up(jobs) {
-        Ok(()) => {
+        Ok(false) => 1,
+        Ok(true) => {
             let args = argv[1..]
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
@@ -747,6 +753,7 @@ fn exec_simple(
 ) -> i32 {
     for assign in assigns {
         match expand_text(&assign.value, jobs) {
+            Ok(_) if !builtins::writable(jobs, assign.name.as_ref()) => return 1,
             Ok(value) => unsafe { env::set_var(&assign.name, value) },
             Err(err) => return report(err),
         }
@@ -794,7 +801,11 @@ fn run_builtin_here(
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
             if special {
-                builtins::set_var(jobs, assign.name.clone().into(), value.into());
+                if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
+                    return Ok(1);
+                }
+            } else if !builtins::writable(jobs, assign.name.as_ref()) {
+                return Ok(1);
             } else {
                 old_env.push((&assign.name, env::var_os(&assign.name)));
                 unsafe { env::set_var(&assign.name, value) };

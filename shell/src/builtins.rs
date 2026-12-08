@@ -1,5 +1,6 @@
 use crate::jobs::{JobStatus, Jobs, SavedVar};
 use crate::platform::{Platform, RLIM_INFINITY, RLimit, RLimitVals, Sys};
+use nix::libc;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
@@ -442,6 +443,10 @@ fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             status = 1;
             continue;
         }
+        if value.is_some() && !writable(jobs, name) {
+            status = 1;
+            continue;
+        }
         // Once exported it lives in the environment, not with the shell variables.
         let local = jobs.remove_local_var(name);
         if let Some(value) = value.or(local) {
@@ -495,6 +500,12 @@ fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 format!("`{}': not a valid identifier", arg.to_string_lossy()),
             );
             status = 1;
+        } else if jobs.is_readonly(&arg) {
+            builtin_error(
+                "unset",
+                format!("{}: cannot unset: readonly variable", arg.to_string_lossy()),
+            );
+            status = 1;
         } else if jobs.get_env_or_local_var(&arg).is_some() {
             jobs.remove_local_var(&arg);
             unsafe {
@@ -540,6 +551,375 @@ fn umask(mask_str: Option<OsString>) -> i32 {
             }
         }
     }
+}
+
+/// False (after saying so) if the variable is readonly.
+pub(crate) fn writable(jobs: &Jobs, name: &OsStr) -> bool {
+    if jobs.is_readonly(name) {
+        errln!(
+            "{}: {}: readonly variable",
+            crate::shell_name(),
+            name.to_string_lossy()
+        );
+        return false;
+    }
+    true
+}
+
+/// readonly [-p] [name[=value]...]: make variables readonly (setting them first with a value).
+/// With no names (or -p), print them so they read back.
+fn readonly(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut args = args.as_slice();
+    let mut print = args.is_empty();
+    while let Some(opt) = args.first().map(|arg| arg.to_string_lossy()) {
+        match &*opt {
+            "-p" => print = true,
+            "--" => {}
+            _ if opt.starts_with('-') && opt.len() > 1 => {
+                builtin_error("readonly", format!("{opt}: invalid option"));
+                errln!("readonly: usage: readonly [-p] [name[=value] ...]");
+                return 2;
+            }
+            _ => break,
+        }
+        args = &args[1..];
+    }
+    if print && args.is_empty() {
+        for name in jobs.readonly_names() {
+            match jobs.get_env_or_local_var(name) {
+                Some(value) => outln!(
+                    "readonly {}={}",
+                    name.to_string_lossy(),
+                    sh_quote(&value.to_string_lossy())
+                ),
+                None => outln!("readonly {}", name.to_string_lossy()),
+            }
+        }
+        return 0;
+    }
+    let mut status = 0;
+    for arg in args {
+        let (name, value) = match split_assignment(arg) {
+            Some((name, value)) => (name, Some(value.to_os_string())),
+            None => (arg.as_os_str(), None),
+        };
+        if !name.to_str().is_some_and(is_var_name) {
+            builtin_error(
+                "readonly",
+                format!("`{}': not a valid identifier", arg.to_string_lossy()),
+            );
+            status = 1;
+            continue;
+        }
+        if let Some(value) = value
+            && set_var(jobs, name.to_os_string(), value) != 0
+        {
+            status = 1;
+            continue;
+        }
+        jobs.set_readonly(name.to_os_string());
+    }
+    status
+}
+
+/// read [-r] [-p prompt] [-d delim] [-u fd] [name...]: read a line (to delim, newline without
+/// -d) from fd (stdin without -u) and split it on $IFS into the names (REPLY, unsplit, if
+/// none), as sh: the last name gets the rest of the line.  Without -r a backslash quotes the
+/// next char and a backslash-newline joins lines.  Status 1 at end of input (the names are
+/// still set from what was read), 130 if Ctrl-C interrupted it.
+fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut raw = false;
+    let mut prompt = None;
+    let mut delim = b'\n';
+    let mut fd = 0;
+    let mut args = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .peekable();
+    while let Some(opt) = args
+        .peek()
+        .filter(|arg| arg.starts_with('-') && arg.len() > 1)
+    {
+        let opt = opt.clone();
+        args.next();
+        if opt == "--" {
+            break;
+        }
+        let mut chars = opt.chars().skip(1);
+        while let Some(ch) = chars.next() {
+            match ch {
+                'r' => raw = true,
+                'p' | 'd' | 'u' => {
+                    // The value is the rest of this argument or the next one.
+                    let rest: String = chars.by_ref().collect();
+                    let Some(value) = (if rest.is_empty() {
+                        args.next()
+                    } else {
+                        Some(rest)
+                    }) else {
+                        builtin_error("read", format!("-{ch}: option requires an argument"));
+                        return 2;
+                    };
+                    match ch {
+                        'p' => prompt = Some(value),
+                        'd' => delim = value.bytes().next().unwrap_or(0),
+                        _ => match value.parse::<i32>() {
+                            Ok(n) if n >= 0 => fd = n,
+                            _ => {
+                                builtin_error("read", format!("{value}: invalid file descriptor"));
+                                return 1;
+                            }
+                        },
+                    }
+                }
+                _ => {
+                    builtin_error("read", format!("-{ch}: invalid option"));
+                    errln!("read: usage: read [-r] [-d delim] [-p prompt] [-u fd] [name ...]");
+                    return 2;
+                }
+            }
+        }
+    }
+    let names: Vec<String> = args.collect();
+    if let Some(bad) = names.iter().find(|name| !is_var_name(name)) {
+        builtin_error("read", format!("`{bad}': not a valid identifier"));
+        return 1;
+    }
+    if let Some(prompt) = prompt
+        && unsafe { libc::isatty(fd) } == 1
+    {
+        eprint!("{prompt}");
+    }
+    // The line, each byte with whether a backslash quoted it.
+    let mut line: Vec<(u8, bool)> = Vec::new();
+    let mut status = 0;
+    let mut escaped = false;
+    loop {
+        let mut byte = 0u8;
+        let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                if crate::signals::test_clear_sigint() {
+                    crate::signals::note_interrupt();
+                    return 128 + libc::SIGINT;
+                }
+                continue;
+            }
+            builtin_error("read", format!("read error: {fd}: {err}"));
+            return 1;
+        }
+        if n == 0 {
+            status = 1;
+            break;
+        }
+        if byte == 0 && delim != 0 {
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            if byte != b'\n' {
+                line.push((byte, true));
+            }
+            continue;
+        }
+        if byte == delim {
+            break;
+        }
+        if byte == b'\\' && !raw {
+            escaped = true;
+            continue;
+        }
+        line.push((byte, false));
+    }
+    let ifs = jobs
+        .get_env_or_local_var(OsStr::new("IFS"))
+        .map_or_else(|| b" \t\n".to_vec(), |ifs| ifs.as_bytes().to_vec());
+    let values = if names.is_empty() {
+        vec![line.iter().map(|(byte, _)| *byte).collect()]
+    } else {
+        split_read(&line, &ifs, names.len())
+    };
+    let names = if names.is_empty() {
+        vec!["REPLY".to_string()]
+    } else {
+        names
+    };
+    for (name, value) in names.into_iter().zip(values) {
+        use std::os::unix::ffi::OsStringExt;
+        if set_var(jobs, name.into(), OsString::from_vec(value)) != 0 {
+            status = 1;
+        }
+    }
+    status
+}
+
+/// Split read's line into count fields on ifs (POSIX 2.6.5, with read's rule for the last
+/// field: the rest of the line, less trailing IFS white space and one trailing delimiter if
+/// nothing else in it would split).
+fn split_read(line: &[(u8, bool)], ifs: &[u8], count: usize) -> Vec<Vec<u8>> {
+    let white = |&(byte, quoted): &(u8, bool)| {
+        !quoted && matches!(byte, b' ' | b'\t' | b'\n') && ifs.contains(&byte)
+    };
+    let delim = |&(byte, quoted): &(u8, bool)| !quoted && ifs.contains(&byte);
+    let bytes = |part: &[(u8, bool)]| part.iter().map(|(byte, _)| *byte).collect::<Vec<u8>>();
+    let skip_white = |mut at: usize| {
+        while line.get(at).is_some_and(white) {
+            at += 1;
+        }
+        at
+    };
+    let mut fields = Vec::new();
+    let mut at = skip_white(0);
+    for _ in 1..count {
+        let start = at;
+        while line.get(at).is_some_and(|c| !delim(c)) {
+            at += 1;
+        }
+        fields.push(bytes(&line[start..at]));
+        // The delimiter: white space, at most one other IFS char, white space.
+        at = skip_white(at);
+        if line.get(at).is_some_and(|c| delim(c) && !white(c)) {
+            at = skip_white(at + 1);
+        }
+    }
+    let mut rest = &line[at.min(line.len())..];
+    while rest.last().is_some_and(white) {
+        rest = &rest[..rest.len() - 1];
+    }
+    if let Some((last, before)) = rest.split_last()
+        && delim(last)
+    {
+        let mut before = before;
+        while before.last().is_some_and(white) {
+            before = &before[..before.len() - 1];
+        }
+        if !before.iter().any(delim) {
+            rest = before;
+        }
+    }
+    fields.push(bytes(rest));
+    fields
+}
+
+/// getopts optstring name [args]: the next option in args (the positional parameters without
+/// them), as sh: name is set to it (`?` for a bad one), OPTARG to its argument, OPTIND to the
+/// next argument's index.  Status 1 at the end of the options.  An optstring starting with `:`
+/// reports errors in name and OPTARG instead of on stderr.
+fn getopts(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let [optstring, name, rest @ ..] = args.as_slice() else {
+        builtin_error("getopts", "usage: getopts optstring name [arg ...]");
+        return 2;
+    };
+    if !is_var_name(name) {
+        builtin_error("getopts", format!("`{name}': not a valid identifier"));
+        return 1;
+    }
+    let words: Vec<String> = if rest.is_empty() {
+        jobs.positional().to_vec()
+    } else {
+        rest.to_vec()
+    };
+    let optind = jobs
+        .get_env_or_local_var(OsStr::new("OPTIND"))
+        .and_then(|value| value.to_string_lossy().trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(1);
+    let (last_optind, mut char_at) = jobs.getopts_place();
+    if optind != last_optind {
+        char_at = 0;
+    }
+    let silent = optstring.starts_with(':');
+    let mut optind = optind;
+    let set = |jobs: &mut Jobs, var: &str, value: &str| {
+        set_var(jobs, var.into(), value.into());
+    };
+    let unset = |jobs: &mut Jobs, var: &str| {
+        jobs.remove_local_var(OsStr::new(var));
+        unsafe { env::remove_var(var) };
+    };
+    let finish = |jobs: &mut Jobs, optind: usize, char_at: usize| {
+        jobs.set_getopts_place((optind, char_at));
+        set_var(jobs, "OPTIND".into(), optind.to_string().into());
+    };
+    let word: Vec<char> = words
+        .get(optind - 1)
+        .map(|word| word.chars().collect())
+        .unwrap_or_default();
+    if char_at == 0 {
+        if word.len() < 2 || word[0] != '-' {
+            set(jobs, name, "?");
+            finish(jobs, optind, 0);
+            return 1;
+        }
+        if word == ['-', '-'] {
+            set(jobs, name, "?");
+            finish(jobs, optind + 1, 0);
+            return 1;
+        }
+        char_at = 1;
+    }
+    let Some(&opt) = word.get(char_at) else {
+        // OPTIND was changed under us: start the next argument.
+        finish(jobs, optind + 1, 0);
+        return getopts(args.iter().map(OsString::from).collect(), jobs);
+    };
+    char_at += 1;
+    if char_at >= word.len() {
+        optind += 1;
+        char_at = 0;
+    }
+    let spec = optstring.chars().position(|ch| ch == opt && ch != ':');
+    let Some(spec) = spec else {
+        if silent {
+            set(jobs, "OPTARG", &opt.to_string());
+        } else {
+            errln!("{}: illegal option -- {opt}", jobs.arg0());
+            unset(jobs, "OPTARG");
+        }
+        set(jobs, name, "?");
+        finish(jobs, optind, char_at);
+        return 0;
+    };
+    if optstring[spec..].chars().nth(1) == Some(':') {
+        let value = if char_at > 0 {
+            // The rest of this argument (-ofile).
+            let value: String = word[char_at..].iter().collect();
+            optind += 1;
+            char_at = 0;
+            Some(value)
+        } else if let Some(value) = words.get(optind - 1) {
+            optind += 1;
+            Some(value.clone())
+        } else {
+            None
+        };
+        match value {
+            Some(value) => set(jobs, "OPTARG", &value),
+            None if silent => {
+                set(jobs, "OPTARG", &opt.to_string());
+                set(jobs, name, ":");
+                finish(jobs, optind, char_at);
+                return 0;
+            }
+            None => {
+                errln!("{}: option requires an argument -- {opt}", jobs.arg0());
+                unset(jobs, "OPTARG");
+                set(jobs, name, "?");
+                finish(jobs, optind, char_at);
+                return 0;
+            }
+        }
+    } else {
+        unset(jobs, "OPTARG");
+    }
+    set(jobs, name, &opt.to_string());
+    finish(jobs, optind, char_at);
+    0
 }
 
 /// A variable's value now (shell and environment), to restore later (see restore_var).
@@ -906,6 +1286,11 @@ fn local(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             status = 1;
             continue;
         }
+        if jobs.is_readonly(OsStr::new(name)) {
+            builtin_error("local", format!("{name}: readonly variable"));
+            status = 1;
+            continue;
+        }
         let saved = save_var(jobs, name);
         jobs.save_local(saved);
         match value {
@@ -923,6 +1308,9 @@ fn local(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// Set a shell variable (NAME=value).  If NAME is already exported, the exported value changes.
 pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
+    if !writable(jobs, &key) {
+        return 1;
+    }
     if val.as_bytes().contains(&0) {
         errln!(
             "{}: {}: a value can not contain a NUL byte",
@@ -1034,7 +1422,7 @@ fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let term_settings = jobs.term_settings().clone();
     let status = match Sys::foreground_job(&mut job, &term_settings) {
         Ok(status) => {
-            if job.killed_by(nix::libc::SIGINT) {
+            if job.killed_by(libc::SIGINT) {
                 crate::signals::note_interrupt();
             }
             status
@@ -1360,6 +1748,13 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         },
         "unset" => unset(args.collect(), jobs),
         "set" => set(args.collect(), jobs),
+        "readonly" => readonly(args.collect(), jobs),
+        "read" => read(args.collect(), jobs),
+        "getopts" => getopts(args.collect(), jobs),
+        "test" | "[" => {
+            let args: Vec<OsString> = args.collect();
+            crate::test_builtin::test(&name.to_string_lossy(), &args, jobs)
+        }
         "shift" => shift(args.collect(), jobs),
         "eval" => {
             let words: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
@@ -1450,9 +1845,10 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// The names of the shell's built-in commands (the ones run_builtin runs).
 pub const BUILTIN_NAMES: &[&str] = &[
-    ".", ":", "alias", "bg", "break", "cd", "command", "continue", "eval", "exec", "exit",
-    "export", "false", "fg", "jobs", "kill", "local", "return", "set", "shift", "source", "true",
-    "type", "ulimit", "umask", "unalias", "unset", "wait",
+    ".", ":", "[", "alias", "bg", "break", "cd", "command", "continue", "eval", "exec", "exit",
+    "export", "false", "fg", "getopts", "jobs", "kill", "local", "read", "readonly", "return",
+    "set", "shift", "source", "test", "true", "type", "ulimit", "umask", "unalias", "unset",
+    "wait",
 ];
 
 /// POSIX's special built-ins (2.14), which a function can't replace.

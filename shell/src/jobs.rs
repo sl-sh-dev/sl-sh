@@ -1,7 +1,7 @@
 use crate::builtins::sh_quote;
 use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
 use crate::posix::ast::Command;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::rc::Rc;
 use std::{env, fmt};
@@ -310,6 +310,11 @@ pub struct Jobs {
     frames: Vec<Vec<SavedVar>>,
     /// How many `.` (source) files are running (`return` leaves one).
     sourcing: usize,
+    /// Variables made readonly.
+    readonly: HashSet<OsString>,
+    /// getopts' place: the OPTIND it last set and the char in that argument it is at (0 to
+    /// start a new argument).
+    getopts: (usize, usize),
 }
 
 /// A variable's value before a function's `local` (or an assignment in front of a function
@@ -364,6 +369,8 @@ impl Jobs {
             functions: HashMap::new(),
             frames: Vec::new(),
             sourcing: 0,
+            readonly: HashSet::new(),
+            getopts: (1, 0),
         }
     }
 
@@ -425,6 +432,32 @@ impl Jobs {
             frame.push(saved);
         }
         true
+    }
+
+    /// Is the variable readonly?
+    pub fn is_readonly(&self, name: &OsStr) -> bool {
+        self.readonly.contains(name)
+    }
+
+    /// Make a variable readonly.
+    pub fn set_readonly(&mut self, name: OsString) {
+        self.readonly.insert(name);
+    }
+
+    /// The readonly variables, sorted.
+    pub fn readonly_names(&self) -> Vec<&OsString> {
+        let mut names: Vec<_> = self.readonly.iter().collect();
+        names.sort();
+        names
+    }
+
+    /// getopts' place (see the field).
+    pub fn getopts_place(&self) -> (usize, usize) {
+        self.getopts
+    }
+
+    pub fn set_getopts_place(&mut self, place: (usize, usize)) {
+        self.getopts = place;
     }
 
     /// How many `.` files are running.

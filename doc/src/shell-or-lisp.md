@@ -148,8 +148,12 @@ Shell commands follow POSIX sh, with a few bash extensions:
   redirections stay; the fds the shell itself uses, such as the line editor's terminal,
   can't be replaced); `command name` (skips functions), `command -v`/`-V`, and `type`
   (`-a`, `-t`, `-p`, `-P`).
-- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...), `read`, `readonly`, `getopts`,
-  and `test`/`[` as a built-in.
+- **`read [-r] [-p prompt] [-d delim] [-u fd] [name...]`** splits a line on `$IFS` as sh
+  (the last name gets the rest; `REPLY` without names). `readonly`, `getopts`, and `test`/`[`
+  are built-ins too (`test` has bash's `==`, `<`, `>`, `-nt`, `-ot`, `-ef` and `-v`).
+- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...), `trap`, and an error in a
+  special built-in or an assignment (such as to a readonly variable) exiting a script:
+  for now the command fails with status 1 and the script goes on.
 
 ## Scripts, `-c` and piped input
 

@@ -513,6 +513,9 @@ impl super::arith::Vars for ShellVars<'_> {
     }
 
     fn set(&mut self, name: &str, value: i64) -> Result<(), String> {
+        if self.0.is_readonly(name.as_ref()) {
+            return Err(format!("{name}: readonly variable"));
+        }
         match crate::builtins::set_var(self.0, name.into(), value.to_string().into()) {
             0 => Ok(()),
             _ => Err(format!("{name}: can not assign")),

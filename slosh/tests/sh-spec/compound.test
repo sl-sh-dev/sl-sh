@@ -138,7 +138,6 @@ b
 
 #### while read loop
 printf 'one\ntwo\n' | while read line; do echo "got $line"; done
-## slosh-fails: Phase 4: read
 ## stdout:
 got one
 got two
