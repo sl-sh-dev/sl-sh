@@ -181,6 +181,7 @@ impl Platform for Sys {
                 }
             }
             reset_child_signals();
+            crate::signals::forget_wake();
             // A trapped signal that came since the fork now gets its default action here.
             crate::signals::block_trapped(false);
             jobs.traps().enter_subshell();
@@ -607,6 +608,8 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
     if test_clear_sigint() {
         note_interrupt();
     }
+    // A child ending or stopping wakes wait_for below, as do SIGINT and trapped signals.
+    let _child_wake = crate::signals::ChildWake::new();
     let mut i = 0;
     while let Some(pid) = job.pids().get(i) {
         if stop_status.is_some() {
@@ -620,11 +623,11 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
             continue;
         }
         let pid = pid.pid();
+        let mut block = false;
         loop {
-            // SIGINT interrupts waitpid (the handler is installed without SA_RESTART).  A
-            // SIGINT that arrives between this check and the waitpid call is seen with the
-            // next one.
-            // A trapped signal interrupts wait too (its trap runs after it).
+            // Check for signals, then for the process, then wait for either.  A signal or
+            // the process ending after these checks wakes wait_for (the wake pipe), so none
+            // is missed.  A trapped signal interrupts wait (its trap runs after it).
             if interruptible && crate::signals::pending_trap().is_some() {
                 return None;
             }
@@ -647,13 +650,16 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
                     int_cnt += 1;
                 }
             }
-            let (finished, status) = wait_pid(pid, job, true);
+            let (finished, status) = wait_pid(pid, job, block);
             if finished {
                 if job.status() == JobStatus::Stopped {
                     stop_status = status;
                 }
                 break;
             }
+            // Without a wake pipe, block in waitpid (a signal interrupts it, but one that
+            // comes just before is only seen after the process is done).
+            block = crate::signals::wait_for(None) == crate::signals::Ready::Fd;
         }
     }
     if stop_status.is_some() {

@@ -66,3 +66,9 @@ sleep 0.2
 echo done
 ## stdout: done
 ## stderr: empty
+
+#### quick children don't hang a wait (one that ends before the shell blocks still wakes it)
+i=0
+while [ $i -lt 300 ]; do x=$(echo $i); (:) & wait; : | :; i=$((i+1)); done
+echo $x
+## stdout: 299

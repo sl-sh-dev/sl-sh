@@ -1014,7 +1014,28 @@ fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut line: Vec<(u8, bool)> = Vec::new();
     let mut status = 0;
     let mut escaped = false;
+    // A signal that can end read (SIGINT, a trap) wakes it while it waits for input (see
+    // wait_for): checked first, it could come before read blocks.  A file never blocks.
+    let wakeable = crate::signals::read_wakeable()
+        && !is_regular_file(fd)
+        && crate::signals::wake_fd().is_some();
+    if wakeable && crate::signals::test_clear_sigint() {
+        // From before read (as in wait): the shell stops what it runs after it.
+        crate::signals::note_interrupt();
+    }
     loop {
+        if wakeable {
+            if crate::signals::test_clear_sigint() {
+                crate::signals::note_interrupt();
+                return 128 + libc::SIGINT;
+            }
+            if let Some(sig) = crate::signals::pending_trap_but(libc::SIGCHLD) {
+                return 128 + sig;
+            }
+            if crate::signals::wait_for(Some(fd)) == crate::signals::Ready::Signal {
+                continue;
+            }
+        }
         let mut byte = 0u8;
         let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
         if n < 0 {
@@ -2112,6 +2133,13 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
     }
     if args.is_empty() { 0 } else { status }
+}
+
+/// Is fd open on a regular file (whose reads never block)?
+fn is_regular_file(fd: i32) -> bool {
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    let ok = unsafe { libc::fstat(fd, &mut stat) } == 0;
+    ok && stat.st_mode & libc::S_IFMT == libc::S_IFREG
 }
 
 /// Print the signal names for `kill -l`, as bash does (` 1) SIGHUP` in columns).

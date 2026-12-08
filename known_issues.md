@@ -30,12 +30,6 @@ design, a limitation, or open.
 
 ## Not done
 
-- **The `wait`/`read` signal window.** A trapped signal that arrives just
-  before `wait` or `read` starts blocking isn't seen until the child exits,
-  input comes, or another signal arrives. The check for a pending trap and
-  the blocking call are separate steps. Fixing it needs a self-pipe (the
-  handler writes a byte, the blocking call polls it) or `sigsuspend`. **Open:
-  being discussed.**
 - **POSIX 2024 "intrinsic utilities"**: `PATH= echo` should fail because
   `echo` isn't intrinsic, and `command -v echo` should print a path. dash
   and bash don't do this either. **Open**, low value.
@@ -58,6 +52,11 @@ design, a limitation, or open.
 - `echo` and `printf` follow dash: `echo` always does backslash escapes and
   takes only `-n` (`echo -e x` prints `-e x`); `printf` takes no options
   (`printf -v` is an error). **By design.**
+- `read` ends (with 128 plus the signal, and the trap runs) for a trapped
+  signal or Ctrl-C that came after it started, even before it blocked, for
+  example while its arguments were expanded. bash and dash only see such a
+  signal once input comes. **By design** (it is how the signal window is
+  closed: the shell's handlers write to a pipe that `read` and `wait` watch).
 - `command -v ./foo` prints an absolute path, as POSIX says (bash and dash
   print `./foo`). **By design.**
 - `continue 1 2` and `return` outside a function are status 2, as bash.
@@ -92,6 +91,10 @@ design, a limitation, or open.
   slosh can't tell, and a SIGPIPE ignored by its parent isn't kept ignored
   for its commands.
 - **Real-time signals** (`RTMIN+n`) exist only on Linux.
+- **The shell's own fds are at 255 and up** (the script being read, the
+  wake pipe for signals), as in bash. A script that closes or reuses them
+  (`exec 256>file`) can break the shell; a high fd for `read -u` (1024 and
+  up) can't be watched, so a signal can wait for input there.
 - **Long multi-line commands read from stdin** (other than here-documents)
   are still parsed again for each line, so a very long function piped into
   the shell is slow (quadratic). Here-documents and `-c` text are linear.
@@ -100,10 +103,10 @@ design, a limitation, or open.
 
 ## Repository (also on `main`)
 
-- With the current toolchain (rustc 1.100), CI's checks fail:
-  `cargo fmt -- --check` wants a change in `vm/src/heap/vm_hashmap.rs`, and
-  `cargo clippy -- -D warnings -A clippy::uninlined_format_args` stops at
-  `bridge_macros/src/lib.rs` (a redundant `&` in `format!`) and
-  `compiler/src/reader.rs` ("use `?`"); crates after those may have more.
+- CI's fmt and clippy checks failed on `main` with rustc 1.100 (new
+  rustfmt and clippy rules); fixed at the bottom of the stack
+  (`liner-modernize-2024`). Every branch of the stack passes them.
+- Cargo warns that `bridge_macros` doesn't use its `slvm` dependency (a
+  cargo lint, not a CI failure).
 - The build scripts run `git`, so building a source tree without `.git`
   (a `git archive` copy) panics.

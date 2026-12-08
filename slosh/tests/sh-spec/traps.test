@@ -242,3 +242,56 @@ fi
 ## stdout:
 rt
 RTMAX
+
+#### read is interrupted by a trapped signal, even one that came just before it blocked
+# The signal comes while read's arguments are expanded: bash and dash only see it once input
+# comes (here after 3 seconds), slosh checks before it blocks.
+trap 'echo T' USR1
+mkfifo f
+sleep 3 > f & p=$!
+exec 3< f
+read -p "$(kill -USR1 $$)" x <&3; [ $? -gt 128 ] && echo before
+(sleep 0.2; kill -USR1 $$) &
+read x <&3; [ $? -gt 128 ] && echo during
+kill $p
+## skip: bash dash
+## stdout:
+T
+before
+T
+during
+
+#### a CHLD trap interrupts wait, as any trapped signal (POSIX; dash finishes the wait)
+trap 'echo c' CHLD
+sleep 0.2 & wait $!; [ $? -gt 128 ] && echo interrupted
+trap - CHLD
+wait
+## skip: dash
+## stdout:
+c
+interrupted
+
+#### a subshell's trap interrupts the subshell's wait; wait for several jobs
+( trap 'echo sub' USR1; sleep 3 & p=$!; sh -c 'sleep 0.2; kill -USR1 $PPID' & wait $p; [ $? -gt 128 ] && echo sub-interrupted; kill $p )
+echo "s=$?"
+sleep 0.1 & sleep 0.3 & wait; echo "all=$?"
+## stdout:
+sub
+sub-interrupted
+s=0
+all=0
+
+#### many signals while waiting: each trap runs, and wait never misses one
+trap 'n=$((n+1))' USR1
+n=0 i=0 late=0
+while [ $i -lt 100 ]; do
+  sleep 5 & p=$!
+  (sleep 0.01; kill -USR1 $$) &
+  wait $p; r=$?
+  [ $r -gt 128 ] || late=$((late+1))
+  kill $p; wait $p 2>/dev/null
+  i=$((i+1))
+done
+wait
+echo "n=$n late=$late"
+## stdout: n=100 late=0
