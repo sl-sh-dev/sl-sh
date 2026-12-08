@@ -325,9 +325,11 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
     // And a stack check that fired before (parsing text that was too deep, which isn't run;
     // classifying a line): it is about that, not this.
     crate::stack::take_hit();
-    let status = run_list(program, jobs);
+    let mut status = run_list(program, jobs);
     if jobs.jump() == Some(Jump::Abort) {
         jobs.set_aborted();
+        // The error's status: it may have been in a trap that ran after the last command.
+        status = jobs.last_status();
     }
     jobs.set_jump(None);
     status
@@ -342,9 +344,10 @@ pub fn run_program_last(program: &Program, jobs: &mut Jobs) -> i32 {
         crate::signals::take_interrupt();
     }
     crate::stack::take_hit();
-    let status = run_list_tail(program, jobs, true);
+    let mut status = run_list_tail(program, jobs, true);
     if jobs.jump() == Some(Jump::Abort) {
         jobs.set_aborted();
+        status = jobs.last_status();
     }
     jobs.set_jump(None);
     status
@@ -707,7 +710,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     let words = &argv[..];
     let argv = &argv[skip..];
     let Some(name) = argv.first() else {
-        return assign_only(assigns, &command.redirects, jobs);
+        return assign_only(assigns, command, jobs);
     };
     let name = name.to_string_lossy();
     if name == "exec" {
@@ -1394,7 +1397,8 @@ fn run_builtin_here(
 /// Assignments and redirections with no command: the assignments set shell variables, the
 /// redirections are done (creating files) and undone.  The status is that of the last command
 /// substitution, or 0.
-fn assign_only(assigns: &[Assign], redirects: &[Redirect], jobs: &mut Jobs) -> i32 {
+fn assign_only(assigns: &[Assign], command: &Command, jobs: &mut Jobs) -> i32 {
+    let redirects = &command.redirects;
     for assign in assigns {
         match expand_text(&assign.value, jobs) {
             Ok(value) => {
@@ -1408,6 +1412,18 @@ fn assign_only(assigns: &[Assign], redirects: &[Redirect], jobs: &mut Jobs) -> i
             Err(err) => return expansion_failed(err, jobs),
         }
     }
+    let redirect_only = |jobs: &mut Jobs| match apply_redirects(redirects, jobs, None) {
+        Ok(_) => jobs.take_subst_status().unwrap_or(0),
+        Err(err) => report(err),
+    };
+    // With no command, the redirections are done in a subshell (as bash): `<${x=f}` doesn't
+    // set x.  Forked only when an expansion in them could change the shell.
+    if redirects
+        .iter()
+        .any(|redirect| may_assign(&redirect.target.0))
+    {
+        return fork_and_wait(command, jobs, redirect_only);
+    }
     let mut saved = Vec::new();
     let status = match apply_redirects(redirects, jobs, Some(&mut saved)) {
         Ok(_) => jobs.take_subst_status().unwrap_or(0),
@@ -1415,6 +1431,21 @@ fn assign_only(assigns: &[Assign], redirects: &[Redirect], jobs: &mut Jobs) -> i
     };
     restore_fds(saved);
     status
+}
+
+/// Could expanding these parts set a variable (${x=word}, $((x=1)))?
+fn may_assign(parts: &[WordPart]) -> bool {
+    parts.iter().any(|part| match part {
+        WordPart::DQuoted(parts) => may_assign(parts),
+        WordPart::Param(param) => param
+            .op
+            .as_ref()
+            .is_some_and(|(op, word)| op.ends_with('=') || may_assign(&word.0)),
+        WordPart::Arith(_) => true,
+        WordPart::Lit(_) | WordPart::Quoted(_) | WordPart::CmdSubst(_) | WordPart::Tilde(_) => {
+            false
+        }
+    })
 }
 
 /// Run program in a child with its standard output read back (command substitution).  Its

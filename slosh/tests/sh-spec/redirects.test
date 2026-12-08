@@ -225,3 +225,22 @@ chmod +x s
 echo $?
 ## skip: dash
 ## stdout: 126
+
+#### a script doesn't glob a redirection's word
+echo one > in1
+cat <in* 2>/dev/null || echo "no in*"
+echo x > out*
+ls
+## stdout:
+no in*
+in1
+out*
+
+#### a redirection without a command runs in a subshell
+unset x
+: <${y=/dev/null}
+<${x=/dev/null}
+echo "x=${x-unset} y=$y"
+# dash sets x.
+## skip: dash
+## stdout: x=unset y=/dev/null

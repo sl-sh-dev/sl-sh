@@ -204,3 +204,29 @@ ln -s /nonexistent/x dangling
 set -C
 (echo x > dangling) 2>/dev/null || echo refused
 ## stdout: refused
+
+#### an error that ends a script, in a trap, ends it with its status
+printf "trap 'set <_none_' INT\nkill -s INT \$\$\necho not reached\n" > t.sh
+$SH t.sh 2>/dev/null; echo "st=$?"
+printf "trap 'set <_none_' EXIT\necho main\n" > t.sh
+$SH t.sh 2>/dev/null; echo "st=$?"
+# dash's status is 2.
+## skip: dash
+## stdout:
+st=1
+main
+st=1
+
+#### trap -p lists every condition, the default ones as -
+trap '' INT; trap 'echo t' TERM
+trap -p | grep -E ' (EXIT|INT|QUIT|TERM)$'
+trap -p TERM QUIT
+# dash has no trap -p.
+## skip: dash
+## stdout:
+trap -- - EXIT
+trap -- '' INT
+trap -- - QUIT
+trap -- 'echo t' TERM
+trap -- 'echo t' TERM
+trap -- - QUIT

@@ -128,23 +128,27 @@ fn bracket(pattern: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
             i += len + 4;
             continue;
         }
-        let (low, next) = if c == '\\' && i + 1 < pattern.len() {
-            (pattern[i + 1], i + 2)
-        } else {
-            (c, i + 1)
-        };
+        let (low, next) = element(pattern, i);
         if pattern.get(next) == Some(&'-') && pattern.get(next + 1).is_some_and(|&c| c != ']') {
-            let (high, after) = if pattern[next + 1] == '\\' && next + 2 < pattern.len() {
-                (pattern[next + 2], next + 3)
-            } else {
-                (pattern[next + 1], next + 2)
-            };
+            let (high, after) = element(pattern, next + 1);
             matched |= low <= ch && ch <= high;
             i = after;
         } else {
             matched |= low == ch;
             i = next;
         }
+    }
+}
+
+/// One char of a bracket expression at pattern\[i\]: a char, `\x`, or a collating symbol
+/// `[.x.]` or equivalence class `[=x=]` of one char (in the C locale, each is just x).
+/// Returns it and the index after it.
+fn element(pattern: &[char], i: usize) -> (char, usize) {
+    match pattern[i..] {
+        ['[', open @ ('.' | '='), x, close, ']', ..] if close == open => (x, i + 5),
+        ['\\', x, ..] => (x, i + 2),
+        [c, ..] => (c, i + 1),
+        [] => ('\0', i + 1),
     }
 }
 
@@ -220,6 +224,10 @@ mod tests {
             ("[a-c]", "b"),
             ("[]x]", "]"),
             ("[[:alpha:]]1", "q1"),
+            ("[[.a.]]", "a"),
+            ("[[=a=]]", "a"),
+            ("[[.0.]-[.2.]]", "1"),
+            ("[x[.-.]]", "-"),
             ("a\\*", "a*"),
             ("a[", "a["),
             ("*.tar.gz", "x.tar.gz"),

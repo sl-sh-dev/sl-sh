@@ -140,7 +140,7 @@ pub fn trap(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         rest = more;
     }
     if print || rest.is_empty() {
-        return list(rest, jobs);
+        return list(rest, print, jobs);
     }
     // A first operand that is a number (or the only operand) is a condition: reset them all.
     let (action, conditions) = match rest {
@@ -176,8 +176,10 @@ pub fn trap(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     status
 }
 
-/// Print the traps (those of conditions, or all) as commands that set them again.
-fn list(conditions: &[String], jobs: &mut Jobs) -> i32 {
+/// Print the traps (those of conditions, or all) as commands that set them again.  With -p
+/// (all), conditions with the default action are printed too (`trap -- - INT`), so the output
+/// puts every condition back as it was (POSIX 2024).
+fn list(conditions: &[String], all: bool, jobs: &mut Jobs) -> i32 {
     let traps = jobs.traps();
     let actions = traps.listing.as_ref().unwrap_or(&traps.actions);
     let mut status = 0;
@@ -190,6 +192,22 @@ fn list(conditions: &[String], jobs: &mut Jobs) -> i32 {
                 status = 1;
             }
         }
+    }
+    if all {
+        if conditions.is_empty() {
+            wanted = std::iter::once(0)
+                .chain(Sys::signal_names().into_iter().map(|(sig, _)| sig))
+                .collect();
+            wanted.sort_unstable();
+            wanted.dedup();
+        }
+        for sig in wanted {
+            let action = actions
+                .get(&sig)
+                .map_or("-".to_string(), |action| sh_quote(action));
+            outln!("trap -- {action} {}", condition_name(sig));
+        }
+        return status;
     }
     for (sig, action) in actions {
         if conditions.is_empty() || wanted.contains(sig) {
@@ -317,16 +335,18 @@ pub fn run_pending(jobs: &mut Jobs) {
 /// Run a trap's command, as eval does.  $? is the same before and after it, and exit or
 /// return without a status in it use that $? (see Traps::exit_status).  set -e applies in it
 /// wherever the signal came (in an if condition, say).  A break, continue or return in it (or
-/// an error that ends a script) acts where the shell was.
+/// an error that ends a script) acts where the shell was; the shell exits with that error's
+/// status.
 fn run_action(action: &str, jobs: &mut Jobs) {
     let status = jobs.last_status();
     let depth = jobs.function_depth();
     let context = jobs.traps().context.replace((status, depth));
     let ignored = jobs.take_errexit_ignored();
-    crate::posix::exec::eval_text(action, jobs);
+    let result = crate::posix::exec::eval_text(action, jobs);
     jobs.restore_errexit_ignored(ignored);
     jobs.traps().context = context;
-    jobs.set_last_status(status);
+    let aborted = jobs.jump() == Some(crate::jobs::Jump::Abort);
+    jobs.set_last_status(if aborted { result } else { status });
 }
 
 /// The shell (or a subshell) is exiting with status: run the EXIT trap (once).  Returns the
@@ -339,6 +359,10 @@ pub fn run_exit_trap(status: i32, jobs: &mut Jobs) -> i32 {
         jobs.set_last_status(status);
         jobs.set_jump(None);
         run_action(&action, jobs);
+        if jobs.jump() == Some(crate::jobs::Jump::Abort) {
+            // An error that ends a script (set <nofile).
+            return jobs.last_status();
+        }
     }
     status
 }

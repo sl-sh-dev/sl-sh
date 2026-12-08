@@ -316,12 +316,13 @@ impl<'a> Fields<'a> {
     }
 
     /// The fields, with pathname expansion done.
-    fn finish(mut self) -> Vec<OsString> {
+    /// The fields, globbed (pathname expansion) if glob is set (and not set -f).
+    fn finish_globbing(mut self, glob: bool) -> Vec<OsString> {
         if let Some(field) = self.current.take() {
             self.done.push(field);
         }
         let mut words = Vec::new();
-        let noglob = self.jobs.option(crate::options::Opt::Noglob);
+        let noglob = !glob || self.jobs.option(crate::options::Opt::Noglob);
         for field in self.done {
             let matches = if field.glob && !noglob {
                 crate::glob::glob_paths(&field.pattern)
@@ -558,6 +559,14 @@ pub fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Er
 }
 
 fn expand_words_here(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Error> {
+    expand_words_globbing(words, true, jobs)
+}
+
+fn expand_words_globbing(
+    words: &[Word],
+    glob: bool,
+    jobs: &mut Jobs,
+) -> Result<Vec<OsString>, Error> {
     let mut fields = Fields::new(jobs, Mode::Fields);
     for pieces in words.iter().flat_map(brace_expand) {
         for piece in pieces {
@@ -572,7 +581,7 @@ fn expand_words_here(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, E
             fields.done.push(field);
         }
     }
-    Ok(fields.finish())
+    Ok(fields.finish_globbing(glob))
 }
 
 /// Expand a word to one string, without field splitting or globbing (an assignment's value, a
@@ -655,7 +664,10 @@ fn expand_pattern_here(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
 
 /// Expand a redirection's target: it must be one field.
 pub fn expand_target(word: &Word, jobs: &mut Jobs) -> Result<OsString, Error> {
-    let mut fields = expand_words(std::slice::from_ref(word), jobs)?;
+    // Only an interactive shell globs a redirection's word (POSIX 2.7, as dash and bash).
+    let glob = jobs.interactive();
+    let result = expand_words_globbing(std::slice::from_ref(word), glob, jobs);
+    let mut fields = stop_on_error(result, jobs)?;
     if fields.len() == 1 {
         Ok(fields.remove(0))
     } else {
@@ -770,6 +782,6 @@ mod tests {
         let mut fields = Fields::new(&mut jobs, Mode::Fields);
         // As in sh: IFS=': ' splits a::b: c into a, "", b, c.
         fields.expanded("a::b: c");
-        assert_eq!(fields.finish(), ["a", "", "b", "c"]);
+        assert_eq!(fields.finish_globbing(true), ["a", "", "b", "c"]);
     }
 }
