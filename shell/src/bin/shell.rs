@@ -180,6 +180,8 @@ fn interactive(jobs: &mut Jobs) -> i32 {
     set_keys(&mut con, keys);
     if let Some(file) = history_file()
         && let Err(err) = con.history.set_file_name_and_load_history(&file)
+        // No file yet (or no home directory): nothing to load.
+        && err.kind() != ErrorKind::NotFound
     {
         eprintln!(
             "{}: {file}: {}",
@@ -225,7 +227,9 @@ fn interactive(jobs: &mut Jobs) -> i32 {
             // Traps of signals that came while the line was read.
             shell::traps::run_pending(jobs);
             let Some(read) = read else {
-                // Ctrl-C: forget the command.
+                // Ctrl-C: forget the command; $? is 130, as bash.
+                status = 130;
+                jobs.set_last_status(status);
                 continue 'commands;
             };
             next_line += 1;
