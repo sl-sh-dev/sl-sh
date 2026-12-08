@@ -136,7 +136,7 @@ fn get_return_type(
                 original_item_fn.span(),
                 format!(
                     "sl_sh_fn macros can only return generic arguments of types {:?}.",
-                    &POSSIBLE_RETURN_TYPES
+                    POSSIBLE_RETURN_TYPES
                 ),
             )),
         }

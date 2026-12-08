@@ -9,7 +9,7 @@ use std::hash::{BuildHasher, Hash, Hasher};
  * to the same hash.
  * Note, this is public only to allow use of insert_id and remove_id which we need to work around
  * borrowing issues.
-*/
+ */
 #[derive(Copy, Clone, Debug)]
 pub struct ValHash {
     val: Value,

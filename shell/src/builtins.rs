@@ -475,11 +475,8 @@ where
                 }
             }
             (Some(val), None) if command_str.ends_with('=') => {
-                if let Some(key) = command_str.strip_suffix('=') {
-                    set_var(jobs, key.into(), val)
-                } else {
-                    return None;
-                }
+                let key = command_str.strip_suffix('=')?;
+                set_var(jobs, key.into(), val)
             }
             _ => return None,
         },
