@@ -37,6 +37,51 @@ pub fn parse(text: &str, aliases: Aliases) -> Result<Program> {
     parse_lines(text, aliases, 1, false, &mut Vec::new()).0
 }
 
+thread_local! {
+    /// The here-document the last parse that ran out of text stopped in (see heredoc_wait).
+    static HEREDOC_WAIT: std::cell::RefCell<Option<HereDocWait>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A here-document body that needs more lines: its delimiter, and how a line is compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HereDocWait {
+    pub delimiter: String,
+    pub strip_tabs: bool,
+    pub quoted: bool,
+}
+
+impl HereDocWait {
+    /// Could line (one line of text, with or without its newline) end the body?  If not, a
+    /// reader that has been told the text is incomplete needn't parse it again with this line:
+    /// only the delimiter line (or a backslash joining lines, in a body that is expanded)
+    /// can.  prev_backslash: the line before it ended in a backslash.
+    pub fn line_may_end(&self, line: &str, prev_backslash: bool) -> bool {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        if !self.quoted && (prev_backslash || line.ends_with('\\')) {
+            return true;
+        }
+        let line = if self.strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        line == self.delimiter
+    }
+}
+
+/// If the last parse (parse, parse_at, parse_first) was incomplete because it was reading a
+/// here-document body when the text ran out, that body: until a line that may end it comes
+/// (HereDocWait::line_may_end), more text leaves the parse incomplete, so it needn't be done
+/// again.  This makes reading a long here-document a line at a time linear, not quadratic.
+pub fn heredoc_wait() -> Option<HereDocWait> {
+    HEREDOC_WAIT.with(|wait| wait.borrow().clone())
+}
+
+fn set_heredoc_wait(wait: Option<HereDocWait>) {
+    HEREDOC_WAIT.with(|cell| *cell.borrow_mut() = wait);
+}
+
 /// parse, for text that starts on line first_line of its script, to run: each command gets its
 /// line (Command::line) counted from there, and an error makes its line the current one
 /// (crate::lineno), so the message says where it is (for an unexpected end, where the text
@@ -71,6 +116,7 @@ pub fn parse_first(
     first_line: usize,
     whole: bool,
 ) -> Result<(Program, usize)> {
+    set_heredoc_wait(None);
     let mut parser = Parser::new(text, aliases, first_line);
     parser.whole = whole;
     parser.one_line = true;
@@ -112,6 +158,7 @@ fn parse_lines(
     whole: bool,
     warnings: &mut Vec<String>,
 ) -> (Result<Program>, usize) {
+    set_heredoc_wait(None);
     let mut parser = Parser::new(text, aliases, first_line);
     parser.whole = whole;
     let result = parser.program(None, &[]);
@@ -1825,6 +1872,17 @@ impl<'a> Parser<'a> {
         ));
     }
 
+    /// The text ran out in heredoc's body: Incomplete, noting what it waits for (heredoc_wait;
+    /// an Incomplete is never recovered from, so it is the parse's result).
+    fn wait_for(&self, heredoc: &PendingHereDoc) -> ParseError {
+        set_heredoc_wait(Some(HereDocWait {
+            delimiter: heredoc.delimiter.clone(),
+            strip_tabs: heredoc.strip_tabs,
+            quoted: heredoc.quoted,
+        }));
+        ParseError::Incomplete
+    }
+
     /// Read a here-document body (the lines after the newline, up to the delimiter line).
     fn heredoc_body(&mut self, heredoc: &PendingHereDoc) -> Result<Word> {
         let body_line = self.line_at(self.pos);
@@ -1835,7 +1893,7 @@ impl<'a> Parser<'a> {
                     self.heredoc_at_end(heredoc);
                     break;
                 }
-                return Err(ParseError::Incomplete);
+                return Err(self.wait_for(heredoc));
             }
             let start = self.pos;
             while self.peek().is_some_and(|ch| ch != '\n') {
@@ -1870,7 +1928,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if at_end && !self.whole {
-                return Err(ParseError::Incomplete);
+                return Err(self.wait_for(heredoc));
             }
             body.push_str(&line);
             body.push('\n');

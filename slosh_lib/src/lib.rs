@@ -851,7 +851,8 @@ fn run_shell_tty() -> i32 {
     //Box::new(keymap::Emacs::new())
     con.set_keymap(Box::new(vi));
 
-    if let Err(e) = con.history.set_file_name_and_load_history(history_file()) {
+    let history = history_file();
+    if let Err(e) = con.history.set_file_name_and_load_history(history) {
         eprintln!("Error loading history: {e}");
     }
     // An interactive shell on a terminal has job control (POSIX first, set up before the
@@ -1134,11 +1135,66 @@ trait ScriptSource: BufRead {
     fn at_end(&mut self) -> bool {
         false
     }
+
+    /// The text not read yet, if it is all there (-c's): a unit's end can be found in it
+    /// (see rest_of_command).
+    fn rest(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl ScriptSource for &[u8] {
     fn at_end(&mut self) -> bool {
         self.iter().all(u8::is_ascii_whitespace)
+    }
+
+    fn rest(&self) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+
+/// Is unit shell text (not Lisp) in this mode?
+fn shell_unit(unit: &str, mode: Option<ScriptMode>) -> bool {
+    match mode {
+        Some(ScriptMode::Posix) => true,
+        Some(ScriptMode::Lisp) => false,
+        None => !mode::starts_as_lisp(unit.trim()),
+    }
+}
+
+/// unit is an incomplete shell command and rest is the text after it: how many bytes of rest
+/// complete it, or None if that isn't known (then the lines are read and checked one at a
+/// time).  The command's end is looked for in a window of rest that doubles while the command
+/// needs more, so a long command (a big here-document) isn't parsed again after every line.
+fn rest_of_command(
+    unit: &str,
+    rest: &[u8],
+    mode: Option<ScriptMode>,
+    line: usize,
+) -> Option<usize> {
+    if !shell_unit(unit, mode) {
+        return None;
+    }
+    let mut want = unit.len().max(4096);
+    loop {
+        // Whole lines only.
+        let cut = match rest[want.min(rest.len())..]
+            .iter()
+            .position(|&b| b == b'\n')
+        {
+            Some(at) => want.min(rest.len()) + at + 1,
+            None => rest.len(),
+        };
+        let eof = cut == rest.len();
+        let more = std::str::from_utf8(&rest[..cut]).ok()?;
+        let window = format!("{unit}{more}");
+        let len = SHELL_ENV
+            .with(|jobs| shell::posix::exec::command_line_len(&window, line, eof, &jobs.borrow()));
+        match len {
+            Ok(Some(used)) if used > unit.len() => return Some(used - unit.len()),
+            Ok(None) if !eof => want = cut * 2,
+            _ => return None,
+        }
     }
 }
 
@@ -1238,6 +1294,8 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
     let mut unit_line = 1;
     let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
     let prompts = interactive && POSIX_FIRST.get() && input.prompts();
+    let mut heredoc: Option<shell::posix::parse::HereDocWait> = None;
+    let mut prev_backslash = false;
     let mut commands = 1;
     shell::set_script_name(Some(name));
     loop {
@@ -1278,9 +1336,37 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             unit_line = next_line;
         }
         next_line += 1;
-        unit.push_str(&String::from_utf8_lossy(&line));
+        let text = String::from_utf8_lossy(&line);
+        unit.push_str(&text);
+        // More of a here-document body that can't end it: still incomplete (see
+        // shell::posix::parse::heredoc_wait), so don't check the whole unit again.
+        if let Some(wait) = &heredoc {
+            let may_end = wait.line_may_end(&text, prev_backslash);
+            prev_backslash = text.trim_end_matches(['\n', '\r']).ends_with('\\');
+            if !may_end {
+                continue;
+            }
+            heredoc = None;
+        }
         if !unit_complete(&unit, mode) {
-            continue;
+            // A shell command waiting for a here-document's delimiter.
+            heredoc = shell_unit(&unit, mode)
+                .then(shell::posix::parse::heredoc_wait)
+                .flatten();
+            prev_backslash = text.trim_end_matches(['\n', '\r']).ends_with('\\');
+            // With the rest of the text there, take the rest of the command at once.
+            let Some(extra) = input
+                .rest()
+                .and_then(|rest| rest_of_command(&unit, rest, mode, unit_line))
+            else {
+                continue;
+            };
+            let rest = input.rest().unwrap_or_default();
+            let more = String::from_utf8_lossy(&rest[..extra]).into_owned();
+            next_line += more.matches('\n').count();
+            unit.push_str(&more);
+            input.consume(extra);
+            heredoc = None;
         }
         input.sync();
         SHELL_ENV.with(|jobs| {
@@ -1361,6 +1447,15 @@ fn read_expression_to_list(res: String, env: &mut SloshVm) -> Result<Vec<Value>,
     reader.collect()
 }
 
+/// After a Lisp error: the debugger (it reads commands from the terminal) only at the
+/// interactive prompt.  -c text, stdin and scripts go on (or stop) without it.
+fn debug_if_interactive(env: &mut SloshVm) {
+    let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
+    if interactive && Sys::is_tty(STDIN_FILENO) {
+        debug(env);
+    }
+}
+
 /// Read, compile and run Lisp text, printing each non-nil result.  Errors are printed to
 /// stderr; returns false if there was one.  A form that fails to compile stops the rest, one
 /// that fails while running does not.
@@ -1391,7 +1486,7 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                                 err_frame.current_offset()
                             );
                         }
-                        debug(env);
+                        debug_if_interactive(env);
                         return false;
                     }
                 }
@@ -1406,8 +1501,13 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                 let chunk = Arc::new(state.chunk.clone());
                 match env.execute(chunk.clone()) {
                     Ok(res) => {
-                        if !res.is_nil() {
-                            println!("{}", display_value(env, res));
+                        // (Not println!: it panics on a closed pipe.)
+                        if !res.is_nil()
+                            && let Err(err) =
+                                writeln!(std::io::stdout(), "{}", display_value(env, res))
+                        {
+                            eprintln!("ERROR: writing the result: {}", shell::error_reason(&err));
+                            return false;
                         }
                     }
                     Err(err) => {
@@ -1421,7 +1521,7 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                                 err_frame.current_offset()
                             );
                         }
-                        debug(env);
+                        debug_if_interactive(env);
                         ok = false;
                     }
                 }

@@ -426,3 +426,29 @@ CDPATH=$PWD/cp $SH l
 true
 true
 srctrue
+
+#### a long here-document read from a pipe and from -c isn't parsed again for every line
+i=0; { echo 'cat <<EOF | wc -l'; while [ $i -lt 6000 ]; do echo "line $i"; i=$((i+1)); done; echo EOF; } > big.sh
+cat big.sh | $SH | tr -d ' '
+$SH -c "$(cat big.sh)" | tr -d ' '
+## stdout:
+6000
+6000
+
+#### Lisp output to a closed pipe is a Lisp error, not a panic
+printf '(loop (i) (0) (do (prn "y") (recur (+ i 1))))\n' > l
+$SH l 2>err | head -1
+grep -q panicked err || echo no-panic
+## skip: bash dash shell
+## stdout:
+y
+no-panic
+
+#### a Lisp error in -c text doesn't start the debugger
+$SH -c '(err "boom")
+echo after' </dev/null 2>/dev/null
+ls history_debug 2>/dev/null; echo done
+## skip: bash dash shell
+## stdout:
+after
+done

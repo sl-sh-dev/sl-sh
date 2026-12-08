@@ -69,9 +69,32 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
     let mut eof = false;
     let mut status = 0;
     let mut chunk = vec![0u8; 64 * 1024];
+    // While a here-document body waits for its delimiter: what it waits for, where in text the
+    // lines not looked at yet start, and whether the line before ended in a backslash.
+    let mut waiting: Option<crate::posix::parse::HereDocWait> = None;
+    let mut scanned = 0;
+    let mut prev_backslash = false;
     loop {
+        // More of a here-document body that can't end it: no need to parse it all again.
+        if let Some(wait) = &waiting
+            && !eof
+        {
+            let lines_end = text
+                .rfind('\n')
+                .map_or(scanned, |end| (end + 1).max(scanned));
+            let mut may_end = false;
+            for piece in text[scanned..lines_end].split_inclusive('\n') {
+                may_end |= wait.line_may_end(piece, prev_backslash);
+                prev_backslash = piece.trim_end_matches('\n').ends_with('\\');
+            }
+            scanned = lines_end;
+            if may_end {
+                waiting = None;
+            }
+        }
         let rest = &text[at..];
-        if !rest.is_empty() {
+        if !rest.is_empty() && (waiting.is_none() || eof) {
+            waiting = None;
             match parse_window_to(rest, line, eof, jobs) {
                 // (A line always takes some text; if not, stop rather than run it forever.)
                 Ok(Some((_, 0))) => break,
@@ -92,7 +115,11 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
                     continue;
                 }
                 // The line goes on in text not read yet.
-                Ok(None) => {}
+                Ok(None) => {
+                    waiting = crate::posix::parse::heredoc_wait();
+                    scanned = text.rfind('\n').map_or(at, |end| end + 1).max(at);
+                    prev_backslash = text[..scanned].trim_end_matches('\n').ends_with('\\');
+                }
                 Err((err, end)) => {
                     report(err);
                     status = 2;
@@ -122,6 +149,7 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
             let _ = err.write_all(prompt.as_bytes());
             let _ = err.flush();
         }
+        scanned = scanned.saturating_sub(at);
         text.drain(..at);
         at = 0;
         match input.read(&mut chunk) {
@@ -252,6 +280,19 @@ fn parse_window_to(
         }
         want = want.min(rest.len());
     }
+}
+
+/// How long the first command line of text (starting on line `line`) is: Ok(Some(bytes)) if
+/// it ends in text, Ok(None) if it may go on past it (unless eof: text is all there is), or
+/// the syntax error.  For a reader that collects a command's lines itself (slosh's units),
+/// so it needn't check the text again after every line (see parse_window).
+pub fn command_line_len(
+    text: &str,
+    line: usize,
+    eof: bool,
+    jobs: &Jobs,
+) -> Result<Option<usize>, ParseError> {
+    Ok(parse_window(text, line, eof, jobs)?.map(|(_, used)| used))
 }
 
 /// set -v: write input to standard error as it is read.
