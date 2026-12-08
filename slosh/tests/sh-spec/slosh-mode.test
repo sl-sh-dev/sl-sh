@@ -194,3 +194,21 @@ verbose=1
 #<Lambda>
 inner
 on
+
+#### ((name)) is shell when name is a shell variable, even a Lisp builtin's name
+max=1
+((max)) && echo shell
+## stdout: shell
+
+#### invalid arithmetic in (( )) is shell, to show the error
+((1 +))
+echo st=$?
+## stdout: st=1
+## stderr: nonempty
+
+#### ((f)) calls a hyphenated Lisp function's result
+(defn make-counter () (fn () (prn "called")))
+((make-counter))
+## stdout:
+#<Lambda>
+called

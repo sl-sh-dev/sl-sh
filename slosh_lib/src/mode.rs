@@ -5,9 +5,13 @@
 //! - A `(` line that does not read and compile as Lisp, but is a complete shell command, runs
 //!   as a shell command, so a pasted subshell like `(cd dir && make)` works.
 //! - A line that starts with bash's arithmetic command, `(( expression ))`, is a shell
-//!   command (`((n > 3)) && echo big`): the text up to the matching `))` must be a valid
-//!   expression, so Lisp like `((fn (x) x) 1)` or `((fn () 1))` stays Lisp.  When the
-//!   expression is only a name, `((f))`, it is Lisp if it compiles as Lisp (f is defined).
+//!   command (`((n > 3)) && echo big`, and `((1 +))`, to show the error), unless:
+//!   - the expression is one word naming a Lisp function that is no shell variable: `((f))`
+//!     calls what `(f)` returns (`((make-counter))`);
+//!   - the expression is not valid arithmetic and has parentheses of its own: Lisp like
+//!     `((fn () 1))` is then checked as Lisp, as any other `(` line.
+//!
+//!   `((fn (x) x) 1)` is not an arithmetic command at all, so it is Lisp.
 //!
 //! `(do ...)` always forces Lisp; to force a shell subshell use `{ (...); }` or start the line
 //! with something other than `(`.
@@ -35,6 +39,24 @@ pub enum Mode {
 /// True if the text starts (after blanks) with `(`, so it is Lisp unless it fails as Lisp.
 pub fn starts_as_lisp(text: &str) -> bool {
     text.trim_start().starts_with('(')
+}
+
+/// True if name is a global Lisp function (a lambda or closure, not a builtin or special form).
+fn lisp_function(env: &SloshVm, name: &str) -> bool {
+    let Some(slot) = env
+        .get_if_interned(name)
+        .and_then(|i| env.global_intern_slot(i))
+    else {
+        return false;
+    };
+    let global = env.get_global(slot);
+    matches!(global, Value::Lambda(_) | Value::Closure(_))
+        && !matches!(env.get_heap_property(global, ":macro"), Some(Value::True))
+}
+
+/// True if name is a set shell variable (or environment variable).
+fn shell_variable(name: &str) -> bool {
+    crate::SHELL_ENV.with(|jobs| posix::expand::param_value(&jobs.borrow(), name).is_some())
 }
 
 /// True if head (the first item of a list) names a special form or a macro.
@@ -113,12 +135,18 @@ pub fn classify(text: &str, env: &mut SloshVm) -> Mode {
     if forced_lisp(text) {
         return Mode::Lisp;
     }
-    // ((expr)) is shell; ((name)) only if it isn't Lisp (a call of what (name) returns).
-    match posix::arith_command_start(text.trim()) {
-        Some(false) => return Mode::Posix { lisp_error: None },
-        Some(true) if check_lisp(text, env).is_err() => return Mode::Posix { lisp_error: None },
-        Some(true) => return Mode::Lisp,
-        None => {}
+    if let Some(arith) = posix::arith_command_start(text.trim()) {
+        let shell = Mode::Posix { lisp_error: None };
+        match &arith.word {
+            // ((f)) calls what Lisp's (f) returns when f is a Lisp function (and no shell
+            // variable): otherwise it is shell arithmetic (((verbose)), ((max))).
+            Some(word) if lisp_function(env, word) && !shell_variable(word) => return Mode::Lisp,
+            Some(_) => return shell,
+            // ((fn () ...)) is Lisp: not valid arithmetic, with parentheses inside.  Other
+            // invalid arithmetic (((1 +))) is shell, to show the error.
+            None if arith.valid || !arith.nested => return shell,
+            None => {}
+        }
     }
     match check_lisp(text, env) {
         Ok(()) => Mode::Lisp,
@@ -226,6 +254,7 @@ pub fn input_complete(text: &str) -> bool {
         lisp_balanced(trimmed)
             || (posix::completeness(trimmed) == Completeness::Complete
                 && shell::builtins::is_command(first_word(trimmed)))
+            // A complete (( )) line (even an invalid one: running shows the error).
             || posix::arith_command_start(trimmed).is_some()
     } else {
         // Trailing blanks matter for a line ending in a backslash and a space ("ls \ " is a

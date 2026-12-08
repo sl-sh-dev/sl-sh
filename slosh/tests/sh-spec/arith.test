@@ -208,3 +208,29 @@ echo survived
 ## skip: dash bash
 ## stdout: survived
 ## stderr: nonempty
+
+#### runs of signs pair as bash does
+a=5
+echo $((---a)) $a $((+++a)) $((1---a)) $a
+## skip: dash
+## stdout: -4 4 5 -3 4
+
+#### a long chain of ?: is an error, not a crash
+x=''
+i=0
+while [ $i -lt 400 ]; do x="1 ? $x"; i=$((i + 1)); done
+x="${x}1"
+i=0
+while [ $i -lt 400 ]; do x="$x : 0"; i=$((i + 1)); done
+echo $((x))
+echo survived
+## skip: dash bash
+## stdout: survived
+## stderr: nonempty
+
+#### an expansion error in (( )) has no ((: in front
+x=
+{ (( ${x:?oops} )); } 2>&1 | grep -c '((:'
+## skip: dash
+## stdout: 0
+## status: 1

@@ -1029,26 +1029,24 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     WordPart::DQuoted(self.dquoted(false)?)
                 }
-                '\\' => {
-                    match self.peek_at(1) {
-                        Some('\n') => self.pos += 2,
-                        Some(next @ ('$' | '`' | '\\' | '"')) => {
-                            text.push(next);
-                            self.pos += 2;
-                        }
-                        // Kept, with the character after it (an escaped paren doesn't nest).
-                        Some(next) => {
-                            text.push('\\');
-                            text.push(next);
-                            self.pos += 2;
-                        }
-                        None => {
-                            text.push('\\');
-                            self.pos += 1;
-                        }
+                // As in "...": \$ \` \\ \" are the character; another backslash stays, with the
+                // character after it (an escaped paren doesn't nest).  Either is a Quoted part
+                // of its own, so Display can write it back.
+                '\\' => match self.peek_at(1) {
+                    Some('\n') => {
+                        self.pos += 2;
+                        continue;
                     }
-                    continue;
-                }
+                    Some(next @ ('$' | '`' | '\\' | '"')) => {
+                        self.pos += 2;
+                        WordPart::Quoted(next.to_string())
+                    }
+                    Some(next) => {
+                        self.pos += 2;
+                        WordPart::Quoted(format!("\\{next}"))
+                    }
+                    None => return Err(ParseError::Incomplete),
+                },
                 '$' => self.dollar(true)?,
                 '`' => self.backquote(true)?,
                 _ => {
@@ -1058,15 +1056,15 @@ impl<'a> Parser<'a> {
                 }
             };
             if !text.is_empty() {
-                parts.push(WordPart::Quoted(std::mem::take(&mut text)));
+                parts.push(WordPart::Lit(std::mem::take(&mut text)));
             }
             parts.push(part);
         };
         if !text.is_empty() {
-            parts.push(WordPart::Quoted(text));
+            parts.push(WordPart::Lit(text));
         }
         // Only blanks is an empty expression (`for (( ; ; ))` has no condition).
-        if let [WordPart::Quoted(text)] = parts.as_slice()
+        if let [WordPart::Lit(text)] = parts.as_slice()
             && text.trim().is_empty()
         {
             parts.clear();
@@ -1638,6 +1636,14 @@ mod tests {
         check("((x = 1)) >f", "((x = 1)) >f");
         check("((a) | b)", "( (a) | b)");
         check("( (a) )", "( (a))");
+        // Escapes inside an expression print back as they were.
+        check("echo $(( \\( 1 ))", "echo $(( \\( 1 ))");
+        check("echo $(( 1 \\) ))", "echo $(( 1 \\) ))");
+        check("echo $(( \\\\ \\$x \\\" ))", "echo $(( \\\\ \\$x \\\" ))");
+        check(
+            "for ((a; \\; ; )); do b; done",
+            "for ((a; \\; ;)); do b; done",
+        );
         check(
             "for ((i = 0; i < 3; i++)); do a; done",
             "for ((i = 0; i < 3; i++)); do a; done",

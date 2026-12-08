@@ -19,11 +19,23 @@ pub enum Completeness {
     Error(String),
 }
 
-/// If text is a complete shell command that starts with bash's `(( expression ))` and the
-/// expression is valid (bash reads `((` that way when the text up to the matching `))` is an
-/// expression, and as a subshell in a subshell otherwise): whether the expression is only a
-/// name.  Aliases are not substituted, and nothing is run.
-pub fn arith_command_start(text: &str) -> Option<bool> {
+/// What a command line that starts with bash's `(( expression ))` holds (see
+/// arith_command_start).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArithStart {
+    /// The expression is valid (checked, not run).
+    pub valid: bool,
+    /// The expression is one word with no blanks or parentheses (`((f))`, `((make-counter))`).
+    pub word: Option<String>,
+    /// The expression has parentheses of its own.
+    pub nested: bool,
+}
+
+/// If text is a complete shell command that starts with bash's `(( expression ))` (bash reads
+/// `((` that way when the text up to the matching `))` has no unmatched `)`, and as a
+/// subshell in a subshell otherwise): what the expression is like.  Aliases are not
+/// substituted, and nothing is run.
+pub fn arith_command_start(text: &str) -> Option<ArithStart> {
     let program = parse(text, &|_| None).ok()?;
     let ast::CommandKind::Arith(expr) = &program.0.first()?.and_or.first.commands[0].kind else {
         return None;
@@ -40,7 +52,20 @@ pub fn arith_command_start(text: &str) -> Option<bool> {
     }
     let mut text = String::new();
     shape(&expr.0, &mut text);
-    arith::check(&text)
+    let trimmed = text.trim();
+    let only_text = expr
+        .0
+        .iter()
+        .all(|part| matches!(part, ast::WordPart::Lit(_)));
+    let word = (only_text
+        && !trimmed.is_empty()
+        && !trimmed.contains(|ch: char| ch.is_whitespace() || ch == '(' || ch == ')'))
+    .then(|| trimmed.to_string());
+    Some(ArithStart {
+        valid: arith::check(&text),
+        word,
+        nested: text.contains('('),
+    })
 }
 
 /// Whether text is a complete shell command.  Aliases are not substituted.

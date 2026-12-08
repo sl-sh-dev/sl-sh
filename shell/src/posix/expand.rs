@@ -486,14 +486,22 @@ pub fn expand_text(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     Ok(fields.finish_text().0)
 }
 
-/// Expand and evaluate an arithmetic expression ($((...)), ((...))).
+/// Expand and evaluate an arithmetic expression ($((...))).
 pub fn eval_arith(expr: &Word, jobs: &mut Jobs) -> Result<i64, Error> {
-    let text = {
-        let mut fields = Fields::new(jobs, Mode::Text);
-        fields.parts(&expr.0, true)?;
-        fields.finish_text().0
-    };
-    super::arith::eval(&text, &mut ShellVars(jobs))
+    let text = expand_arith(expr, jobs)?;
+    arith_value(&text, jobs)
+}
+
+/// Expand an arithmetic expression: its parameters, command substitutions and quotes.
+pub fn expand_arith(expr: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+    let mut fields = Fields::new(jobs, Mode::Text);
+    fields.parts(&expr.0, true)?;
+    Ok(fields.finish_text().0)
+}
+
+/// Evaluate an expanded arithmetic expression.
+pub fn arith_value(text: &str, jobs: &mut Jobs) -> Result<i64, Error> {
+    super::arith::eval(text, &mut ShellVars(jobs))
 }
 
 /// The shell's variables, for arithmetic.

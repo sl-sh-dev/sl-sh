@@ -454,9 +454,24 @@ fn write_dquoted(f: &mut Formatter<'_>, parts: &[WordPart]) -> fmt::Result {
     Ok(())
 }
 
-/// An arithmetic expression: written as it was, as in "..." (a " in it was removed).
+/// An arithmetic expression, as it was written: its text (Lit) as it is, an escaped character
+/// (Quoted: `$`, `` ` ``, `\`, `"` alone, or a backslash and the character) with its backslash.
 fn write_arith(f: &mut Formatter<'_>, expr: &Word) -> fmt::Result {
-    write_dquoted(f, &expr.0)
+    for part in &expr.0 {
+        match part {
+            WordPart::Lit(text) => f.write_str(text)?,
+            WordPart::Quoted(text) if text.starts_with('\\') && text.chars().count() == 2 => {
+                f.write_str(text)?
+            }
+            WordPart::Quoted(text) => {
+                for ch in text.chars() {
+                    write!(f, "\\{ch}")?;
+                }
+            }
+            part => write!(f, "{part}")?,
+        }
+    }
+    Ok(())
 }
 
 fn single_quote(f: &mut Formatter<'_>, text: &str) -> fmt::Result {

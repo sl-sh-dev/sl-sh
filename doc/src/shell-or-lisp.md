@@ -12,10 +12,13 @@ as they do in sh or bash, while anything starting with `(` is Lisp.
   A form that uses a special form (`if`, `def`, `let`, `car`, `+`...) or a macro (`defn`,
   `when`...) anywhere is always Lisp: no shell command looks like that.
 - A line that starts with bash's arithmetic command, `(( expression ))`, is a **shell
-  command**: `((n > 3)) && echo big`. The text up to the matching `))` must be a valid
-  expression, so Lisp such as `((fn (x) (* x 2)) 21)` or `((fn () (prn "hi")))` is still
-  Lisp. When the expression is only a name, `((f))`, it is Lisp if it compiles as Lisp (`f`
-  is a Lisp function) and shell otherwise (`((verbose)) && ...`).
+  command**: `((n > 3)) && echo big`, and `((1 +))` (to show the arithmetic error). Two
+  kinds stay **Lisp**:
+  - one word that names a Lisp function and is no shell variable: `((make-counter))` calls
+    what `(make-counter)` returns, while `((verbose))` or `((max))` (with `max` set in the
+    shell) are arithmetic;
+  - text that is not valid arithmetic and has parentheses of its own, such as
+    `((fn () (prn "hi")))`. `((fn (x) (* x 2)) 21)` is no arithmetic command at all.
 
 ```
 λ > (prn (+ 1 2))           ; Lisp
