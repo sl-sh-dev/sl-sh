@@ -9,7 +9,7 @@ use std::ptr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use crate::jobs::{Job, JobStatus, Jobs, PidStatus};
+use crate::jobs::{Job, JobStatus, Jobs};
 pub use crate::platform::unix::umask::mode_t;
 use crate::platform::{FromFileDesc, Platform, RLimit, RLimitVals};
 use crate::signals::{note_interrupt, test_clear_sigint};
@@ -601,7 +601,7 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
     if stop_status.is_some() {
         return stop_status;
     }
-    job.pids().last().map(PidStatus::exit_status)
+    job.pids().last().map(|_| job.exit_status())
 }
 
 /// Wait for pid and record what happened to it in job.

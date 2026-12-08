@@ -2061,8 +2061,7 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             return 2;
         }
     };
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    std::process::exit(status);
+    crate::posix::exec::exit_shell(status, jobs);
 }
 
 /// The names of the shell's built-in commands (the ones run_builtin runs).

@@ -342,16 +342,70 @@ fn run_list(program: &Program, jobs: &mut Jobs) -> i32 {
 }
 
 fn run_and_or(and_or: &AndOr, jobs: &mut Jobs) -> i32 {
-    let mut status = run_pipeline(&and_or.first, jobs, false);
-    for (op, pipeline) in &and_or.rest {
+    // set -e is ignored for each pipeline but the last (POSIX 2.8.1).
+    let last = and_or.rest.len();
+    let run = |i: usize, pipeline: &Pipeline, jobs: &mut Jobs| {
+        if i < last {
+            return errexit_ignored(jobs, |jobs| run_pipeline(pipeline, jobs, false));
+        }
+        let status = run_pipeline(pipeline, jobs, false);
+        if errexit_applies(pipeline) {
+            errexit_check(status, jobs);
+        }
+        status
+    };
+    let mut status = run(0, &and_or.first, jobs);
+    for (i, (op, pipeline)) in and_or.rest.iter().enumerate() {
         if jobs.jump().is_some() {
             break;
         }
         if (*op == AndOrOp::And) == (status == 0) {
-            status = run_pipeline(pipeline, jobs, false);
+            status = run(i + 1, pipeline, jobs);
         }
     }
     status
+}
+
+/// Run f with set -e ignored: in a condition (if, while, until), a pipeline of an and-or list
+/// but the last, a `!` pipeline, and in all they run (functions called there too).
+fn errexit_ignored<T>(jobs: &mut Jobs, f: impl FnOnce(&mut Jobs) -> T) -> T {
+    jobs.ignore_errexit(true);
+    let result = f(jobs);
+    jobs.ignore_errexit(false);
+    result
+}
+
+/// Does set -e look at this pipeline's status?  Not a `!` pipeline's, and not a compound
+/// command's other than a subshell: it fails only for a command in it that failed where set -e
+/// is ignored (`{ false && true; }`), as the others end the shell themselves.
+fn errexit_applies(pipeline: &Pipeline) -> bool {
+    !pipeline.bang
+        && !matches!(
+            pipeline.commands.as_slice(),
+            [Command {
+                kind: CommandKind::Group(_)
+                    | CommandKind::If { .. }
+                    | CommandKind::Loop { .. }
+                    | CommandKind::For { .. }
+                    | CommandKind::ArithFor { .. }
+                    | CommandKind::Case { .. },
+                ..
+            }]
+        )
+}
+
+/// set -e: a command failed with status; exit with it, unless set -e is ignored here (or is
+/// off).  Not for a Ctrl-C or an error that is already ending things.
+fn errexit_check(status: i32, jobs: &mut Jobs) {
+    if status != 0 && jobs.errexit() && matches!(jobs.jump(), None | Some(Jump::Return(_))) {
+        exit_shell(status, jobs);
+    }
+}
+
+/// Exit the shell (exit, set -e) with status.
+pub fn exit_shell(status: i32, _jobs: &mut Jobs) -> ! {
+    let _ = io::stdout().flush();
+    std::process::exit(status);
 }
 
 /// Start program in the background for Lisp, connected to pipes: each (fd, pipe) puts the pipe
@@ -450,6 +504,9 @@ fn pipeline_text(pipeline: &Pipeline) -> String {
 }
 
 fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
+    if pipeline.bang && !background {
+        jobs.ignore_errexit(true);
+    }
     let status = if pipeline.commands.len() == 1 && !background {
         run_command(&pipeline.commands[0], jobs)
     } else {
@@ -472,6 +529,9 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
     // with status 130 does not.
     if !background && jobs.interactive() && crate::signals::take_interrupt() {
         jobs.set_jump(Some(Jump::Interrupt));
+    }
+    if pipeline.bang && !background {
+        jobs.ignore_errexit(false);
     }
     // A command stopped by an error (a script ends) is not made a success by !.
     let status = if pipeline.bang && !background && jobs.jump() != Some(Jump::Abort) {
@@ -752,7 +812,14 @@ fn run_compound_here(command: &Command, jobs: &mut Jobs) -> i32 {
     let mut saved = Vec::new();
     let status = match apply_redirects(&command.redirects, jobs, Some(&mut saved)) {
         Ok(()) => run_compound(&command.kind, jobs),
-        Err(err) => report(err),
+        Err(err) => {
+            // Not looked at by run_and_or for a compound command (errexit_applies), but this
+            // failure is the command's own.
+            let status = report(err);
+            restore_fds(std::mem::take(&mut saved));
+            errexit_check(status, jobs);
+            status
+        }
     };
     restore_fds(saved);
     status
@@ -786,7 +853,7 @@ fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
             otherwise,
         } => Ok(run_if(branches, otherwise.as_ref(), jobs)),
         CommandKind::Loop { until, cond, body } => Ok(run_loop(jobs, |jobs| {
-            let status = run_list(cond, jobs);
+            let status = errexit_ignored(jobs, |jobs| run_list(cond, jobs));
             if jobs.jump().is_none() && (status == 0) == *until {
                 return None;
             }
@@ -821,7 +888,7 @@ fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
 /// that of the body run, or 0 if none was.
 fn run_if(branches: &[(Program, Program)], otherwise: Option<&Program>, jobs: &mut Jobs) -> i32 {
     for (cond, body) in branches {
-        let status = run_list(cond, jobs);
+        let status = errexit_ignored(jobs, |jobs| run_list(cond, jobs));
         if jobs.jump().is_some() {
             return status;
         }

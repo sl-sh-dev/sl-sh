@@ -141,3 +141,94 @@ $SH +f -c 'echo /bi[n]'
 /*
 /bin
 /bin
+
+#### set -e exits when a command fails
+t() { printf 'set -e\n%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null; echo "[$?]"; }
+t 'false'
+t '(false)'
+t 'x=$(false)'
+t 'true && false'
+t 'for i in 1; do false; done'
+t 'if true; then false; fi'
+t 'f() { return 3; }; f'
+t 'eval false'
+t '(( 0 ))'
+t 'false & wait $!'
+t 'f() { false && true; }; f'
+t '{ echo in; } > /nonexist/x'
+## skip: dash
+## stdout:
+[1]
+[1]
+[1]
+[1]
+[1]
+[1]
+[3]
+[1]
+[1]
+[1]
+[1]
+[1]
+
+#### set -e is ignored in conditions, && and || lists and under !
+set -e
+false && true
+{ false && true; }
+{ false; } || true
+f() { false; echo in-f; }
+f || true
+if f; then :; fi
+while false; do :; done
+until false; do break; done
+! true
+! f
+false | true
+echo $(exit 2) done
+echo end
+## stdout:
+in-f
+in-f
+in-f
+done
+end
+
+#### set -e is inherited by $(...) and subshells
+printf 'set -e\nx=$(false; echo not)\necho "x=$x"\n' > e.sh
+$SH e.sh; echo "[$?]"
+printf 'set -e\n(false; echo not)\necho after\n' > e.sh
+$SH e.sh; echo "[$?]"
+## stdout:
+[1]
+[1]
+
+#### set +e turns it off
+set -e
+set +e
+false
+echo after
+## stdout: after
+
+#### set -o pipefail: a pipeline's status is its last failing command's
+set -o pipefail
+true | false | true; echo "st=$?"
+sh -c 'exit 3' | sh -c 'exit 2' | true; echo "st=$?"
+! false | true; echo "b=$?"
+x=$(false | true); echo "s=$?"
+false | true & wait $!; echo "w=$?"
+set +o pipefail
+false | true; echo "off=$?"
+## skip: dash
+## stdout:
+st=1
+st=2
+b=0
+s=1
+w=1
+off=0
+
+#### set -e with pipefail
+printf 'set -eo pipefail\nfalse | true\necho after\n' > e.sh
+$SH e.sh; echo "[$?]"
+## skip: dash
+## stdout: [1]

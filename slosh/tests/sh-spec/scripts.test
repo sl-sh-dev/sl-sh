@@ -145,12 +145,6 @@ after
 after
 after
 
-#### set with an option slosh doesn't support yet doesn't end a script
-printf 'set -e\necho after\n' > e.sh
-$SH e.sh 2>/dev/null
-## skip: bash dash
-## stdout: after
-
 #### an error in Lisp's sh doesn't end a Lisp script
 printf '(sh "readonly zz=1; zz=2")\n(prn "after")\n' > l
 $SH l 2>/dev/null

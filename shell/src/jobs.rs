@@ -86,6 +86,8 @@ pub struct Job {
     interactive: bool,
     background: bool,
     stealth: bool, // If true don't report when background job ends.
+    /// set -o pipefail when it started: its status is that of its last process that failed.
+    pipefail: bool,
 }
 
 impl Job {
@@ -101,6 +103,7 @@ impl Job {
             interactive,
             background: false,
             stealth: false,
+            pipefail: false,
         }
     }
 
@@ -189,9 +192,18 @@ impl Job {
     }
 
     /// The exit status of a finished job: the status of its last process, as sh does for a
-    /// pipeline.
+    /// pipeline; with pipefail, of its last process that failed (0 if none did).
     pub fn exit_status(&self) -> i32 {
-        self.pids.last().map(PidStatus::exit_status).unwrap_or(0)
+        if self.pipefail {
+            self.pids
+                .iter()
+                .rev()
+                .map(PidStatus::exit_status)
+                .find(|status| *status != 0)
+                .unwrap_or(0)
+        } else {
+            self.pids.last().map(PidStatus::exit_status).unwrap_or(0)
+        }
     }
 
     /// Reverse the list of pids in the job.
@@ -329,6 +341,9 @@ pub struct Jobs {
     options: Options,
     /// How many command substitutions this process is in (for set -x's prefix).
     substitutions: usize,
+    /// How many places that ignore set -e are running (a condition, ...; see
+    /// exec::errexit_ignored).
+    errexit_ignored: usize,
 }
 
 /// A variable's value before a function's `local` (or an assignment in front of a function
@@ -403,6 +418,7 @@ impl Jobs {
             aborted: false,
             options: Options::default(),
             substitutions: 0,
+            errexit_ignored: 0,
         }
     }
 
@@ -622,6 +638,20 @@ impl Jobs {
         self.jump = jump;
     }
 
+    /// Enter (true) or leave (false) a place where set -e is ignored.
+    pub fn ignore_errexit(&mut self, entering: bool) {
+        if entering {
+            self.errexit_ignored += 1;
+        } else {
+            self.errexit_ignored -= 1;
+        }
+    }
+
+    /// Does set -e make the shell exit when a command fails here?
+    pub fn errexit(&self) -> bool {
+        self.errexit_ignored == 0 && self.option(Opt::Errexit)
+    }
+
     /// Now in a command substitution (in its child).
     pub fn enter_substitution(&mut self) {
         self.substitutions += 1;
@@ -712,7 +742,9 @@ impl Jobs {
 
     /// Create a new job.  It has no job number until it goes on the jobs list (push_job).
     pub fn new_job(&mut self) -> Job {
-        Job::new(self.shell_pid, self.interactive)
+        let mut job = Job::new(self.shell_pid, self.interactive);
+        job.pipefail = self.option(Opt::Pipefail);
+        job
     }
 
     /// Put a job on the jobs list (a background or stopped job) and return its job number.  A

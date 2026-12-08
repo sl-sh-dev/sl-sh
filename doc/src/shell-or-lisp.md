@@ -176,9 +176,14 @@ Shell commands follow POSIX sh, with a few bash extensions:
   commands, `$-` for the letters on): `-a` (export what is set), `-C` (`>` doesn't overwrite
   a file, `>|` does), `-f` (no pathname expansion), `-n` (read, don't run; not at the
   prompt), `-u` (an unset parameter is an error, as `${x?}`), `-v` (write input as it is
-  read), `-x` (write each command after `$PS4`, as bash shows it). `-b`, `-h`, `-m`, `-o
-  ignoreeof`, `-o nolog` and `-o vi` are accepted and shown, and change nothing.
-- **Not yet:** `set -e`, `-o pipefail` and `trap`.
+  read), `-x` (write each command after `$PS4`, as bash shows it), `-e` (exit when a command
+  fails; not in a condition, a `&&` or `||` list but its last command, under `!`, or anything
+  run from those; a compound command other than `( )` only fails through its commands; `$(...)`
+  and subshells have it too, as bash), `-o pipefail` (a pipeline's status is that of its last
+  command that failed). `-e` applies to Lisp's `(sh ...)` too: a command failing there exits
+  slosh, as `exit` there does. `-b`, `-h`, `-m`, `-o ignoreeof`, `-o nolog` and `-o vi` are
+  accepted and shown, and change nothing.
+- **Not yet:** `trap`.
 
 ## Scripts, `-c` and piped input
 
