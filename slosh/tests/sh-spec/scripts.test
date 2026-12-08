@@ -221,3 +221,24 @@ $SH l 2>/dev/null
 in
 st1
 after
+
+#### a script's background jobs ignore SIGINT and read /dev/null
+cat > bg.sh <<'EOF'
+sh -c 'kill -INT $$; echo simple-survived' & wait
+( sh -c 'kill -INT $$; echo sub-survived' ) & wait
+{ sh -c 'kill -INT $$; echo brace-survived'; } & wait
+sh -c 'kill -INT $$; echo pipe-survived' | cat & wait
+( cat; echo "cat st=$?" ) & wait
+exec 3<&0
+cat <&3 & wait
+echo end
+EOF
+echo from-stdin | $SH bg.sh
+## stdout:
+simple-survived
+sub-survived
+brace-survived
+pipe-survived
+cat st=0
+from-stdin
+end
