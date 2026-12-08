@@ -75,7 +75,7 @@ flag
 #### a script without those is Lisp
 printf '(prn "lisp")\n' > l
 $SH l
-## skip: bash dash
+## skip: bash dash shell
 ## stdout: lisp
 
 #### a POSIX script doesn't load init.slosh
@@ -152,7 +152,7 @@ $SH e.sh 2>/dev/null || echo ended
 #### an error in Lisp's sh doesn't end a Lisp script
 printf '(sh "readonly zz=1; zz=2")\n(prn "after")\n' > l
 $SH l 2>/dev/null
-## skip: bash dash
+## skip: bash dash shell
 ## stdout: after
 
 #### $LINENO counts the script's lines
@@ -204,7 +204,7 @@ $SH l.sh 2>&1 >/dev/null | sed 's/: [^:]*$//'
 printf 'X_IN="$1 $#"\nf_in() { echo "f_in $X_IN"; }\nreturn 3\necho not reached\n' > src.sh
 printf '(prn "st" (sh-source "./src.sh" "a" "b"))\n(sh "f_in; echo args=$#")\n' > l
 $SH l
-## skip: bash dash
+## skip: bash dash shell
 ## stdout:
 st3
 f_in a 2
@@ -214,7 +214,7 @@ args=0
 printf 'echo in\necho ${x?}\necho not reached\n' > src.sh
 printf '(prn "st" (sh-source "./src.sh"))\n(prn "after")\n' > l
 $SH l 2>/dev/null
-## skip: bash dash
+## skip: bash dash shell
 ## stdout:
 in
 st1
@@ -358,7 +358,7 @@ a
 
 #### $LINENO in Lisp's sh is the line of the form
 printf 'echo a\n\n(do (sh "echo l3 $LINENO") nil)\n' | $SH
-## skip: bash dash
+## skip: bash dash shell
 ## stdout:
 a
 l3 3

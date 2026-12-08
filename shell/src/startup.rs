@@ -13,12 +13,17 @@ use std::path::Path;
 /// `$PATH` for a shell started without one (as dash: the usual places).
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Set up the environment a shell needs: `$PATH` if it is unset.  Exported, so the commands
-/// the shell runs get it too.  Call at startup, before any threads.
+/// Set up the environment a shell needs: `$PATH` if it is unset, and `$PWD` (an inherited one
+/// is kept if it names the current directory: it keeps symbolic links, as sh does).
+/// Exported, so the commands the shell runs get them too.  Call at startup, before any threads.
 pub fn init_env() {
     if env::var_os("PATH").is_none() {
         // Safety: at startup, before the shell starts threads.
         unsafe { env::set_var("PATH", DEFAULT_PATH) };
+    }
+    if let Some(dir) = crate::builtins::logical_pwd() {
+        // Safety: as above.
+        unsafe { env::set_var("PWD", dir) };
     }
     // $IFS from the environment is not used (as dash and bash; a script shouldn't split words
     // as its caller chose).

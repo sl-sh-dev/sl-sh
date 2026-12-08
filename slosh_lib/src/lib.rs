@@ -626,12 +626,7 @@ Example:
     unsafe {
         env::set_var("HOST", host);
     }
-    // Keep an inherited PWD that names the current directory (it keeps symbolic links), as sh does.
-    if let Some(dir) = shell::builtins::logical_pwd() {
-        unsafe {
-            env::set_var("PWD", dir);
-        }
-    }
+    // ($PWD is set up by shell::startup::init_env.)
     export_args(env);
 }
 

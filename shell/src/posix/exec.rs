@@ -52,6 +52,15 @@ pub fn run_text_last(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
 /// function, and what comes after an `exit` isn't read).  A syntax error (status 2) or an
 /// error that ends a script (POSIX 2.8.1) ends it.  Returns the exit status.
 pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
+    run_input(input, jobs, false)
+}
+
+/// run_script, for input that may be typed (sh -i reading stdin): when the shell is
+/// interactive an error doesn't end it (a syntax error skips the line it is on), and with
+/// prompts it writes $PS1 (or $PS2 for more of a command) to standard error before each read.
+/// input should then give one line a read (see crate::input::StdinInput).
+pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
+    let mut commands = 1;
     let mut bytes = Vec::new();
     let mut text = String::new();
     // Where in text what is not run yet starts, and its line.
@@ -73,9 +82,10 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
                     line += rest[..used].matches('\n').count();
                     at += used;
                     if !program.0.is_empty() {
+                        commands += 1;
                         status = run_program(&program, jobs);
                         jobs.reap_procs();
-                        if jobs.take_aborted() {
+                        if jobs.take_aborted() && !jobs.interactive() {
                             break;
                         }
                     }
@@ -86,11 +96,30 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
                 Err(err) => {
                     report(err);
                     status = 2;
-                    break;
+                    if !jobs.interactive() {
+                        break;
+                    }
+                    // Go on after the line the error is on.
+                    let skip = rest.find('\n').map_or(rest.len(), |end| end + 1);
+                    line += 1;
+                    at += skip;
+                    continue;
                 }
             }
         } else if eof {
             break;
+        }
+        if prompts && !eof {
+            let kind = if text[at..].trim().is_empty() {
+                crate::startup::PromptKind::Primary
+            } else {
+                crate::startup::PromptKind::Continuation
+            };
+            let prompt = crate::startup::prompt(kind, commands, jobs);
+            let _ = io::stdout().flush();
+            let mut err = io::stderr();
+            let _ = err.write_all(prompt.as_bytes());
+            let _ = err.flush();
         }
         text.drain(..at);
         at = 0;
@@ -108,6 +137,43 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
             }
         }
         decode(&mut bytes, &mut text, eof);
+    }
+    status
+}
+
+/// Run text that is all there (`sh -c`'s) as run_script runs a script, except that a program
+/// its last command runs replaces the shell (see run_program_last), as sh -c does.
+pub fn run_script_text(text: &str, jobs: &mut Jobs) -> i32 {
+    let mut rest = text;
+    let mut line = 1;
+    let mut status = 0;
+    while !rest.is_empty() {
+        match parse_window(rest, line, true, jobs) {
+            Ok(Some((_, 0))) | Ok(None) => break,
+            Ok(Some((program, used))) => {
+                if jobs.option(Opt::Verbose) {
+                    verbose(&rest[..used]);
+                }
+                line += rest[..used].matches('\n').count();
+                rest = &rest[used..];
+                if !program.0.is_empty() {
+                    status = if rest.trim().is_empty() {
+                        run_program_last(&program, jobs)
+                    } else {
+                        run_program(&program, jobs)
+                    };
+                    jobs.reap_procs();
+                    if jobs.take_aborted() {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                report(err);
+                status = 2;
+                break;
+            }
+        }
     }
     status
 }
