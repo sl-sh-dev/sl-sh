@@ -176,12 +176,15 @@ impl Platform for Sys {
                 }
             }
             reset_child_signals();
+            jobs.traps().enter_subshell();
             close_cloexec_fds(keep);
             // The shell's copy of the terminal was closed; a child has no job control.
             TERMINAL.store(libc::STDIN_FILENO, Ordering::Relaxed);
             jobs.set_interactive(false);
             jobs.set_no_tty();
             let status = child(jobs);
+            // A subshell that ends runs its EXIT trap.
+            let status = crate::traps::run_exit_trap(status, jobs);
             let _ = io::Write::flush(&mut io::stdout());
             unsafe { libc::_exit(status) };
         }
@@ -224,16 +227,19 @@ impl Platform for Sys {
 
     fn exec_shell(argv: &[OsString]) -> i32 {
         let mut old = Vec::new();
-        for sig in crate::signals::CHILD_SIGNALS {
+        let sigs = crate::signals::CHILD_SIGNALS
+            .iter()
+            .map(|sig| *sig as libc::c_int);
+        for sig in sigs.chain(crate::signals::trapped()) {
             let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
-            if unsafe { libc::sigaction(sig as libc::c_int, ptr::null(), &mut action) } == 0 {
+            if unsafe { libc::sigaction(sig, ptr::null(), &mut action) } == 0 {
                 old.push((sig, action));
             }
         }
         reset_child_signals();
         let status = Self::exec_argv(argv);
         for (sig, action) in old {
-            unsafe { libc::sigaction(sig as libc::c_int, &action, ptr::null_mut()) };
+            unsafe { libc::sigaction(sig, &action, ptr::null_mut()) };
         }
         status
     }
@@ -536,6 +542,12 @@ fn reset_child_signals() {
         };
         let _ = unsafe { signal::signal(sig, handler) };
     }
+    // The trapped ones too (their handler is the shell's).
+    for sig in crate::signals::trapped() {
+        if let Ok(sig) = Signal::try_from(sig) {
+            let _ = unsafe { signal::signal(sig, SigHandler::SigDfl) };
+        }
+    }
 }
 
 /// Wait for every process in the job to exit or stop.
@@ -570,6 +582,10 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
             // SIGINT interrupts waitpid (the handler is installed without SA_RESTART).  A
             // SIGINT that arrives between this check and the waitpid call is seen with the
             // next one.
+            // A trapped signal interrupts wait too (its trap runs after it).
+            if interruptible && crate::signals::pending_trap().is_some() {
+                return None;
+            }
             if test_clear_sigint() {
                 if interruptible {
                     return None;

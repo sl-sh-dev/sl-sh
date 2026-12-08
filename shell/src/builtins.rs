@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 /// Print an error from a builtin the way bash does: "slosh: cd: /x: No such file or directory".
-fn builtin_error(builtin: &str, msg: impl Display) {
+pub(crate) fn builtin_error(builtin: &str, msg: impl Display) {
     note_error();
     errln!("{}: {builtin}: {msg}", crate::msg_prefix());
 }
@@ -20,7 +20,7 @@ fn builtin_error(builtin: &str, msg: impl Display) {
 /// Print an error as builtin_error does, for one that doesn't end a script even from a special
 /// built-in (as bash: a count out of range, too many arguments; but not a count that isn't a
 /// number).
-fn builtin_warning(builtin: &str, msg: impl Display) {
+pub(crate) fn builtin_warning(builtin: &str, msg: impl Display) {
     errln!("{}: {builtin}: {msg}", crate::msg_prefix());
 }
 
@@ -765,6 +765,10 @@ fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 if crate::signals::test_clear_sigint() {
                     crate::signals::note_interrupt();
                     return 128 + libc::SIGINT;
+                }
+                // A trapped signal ends read, and its trap runs (after read).
+                if let Some(sig) = crate::signals::pending_trap() {
+                    return 128 + sig;
                 }
                 continue;
             }
@@ -1773,10 +1777,16 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 }
             }
             None => {
+                jobs.push_job(job);
+                // A trapped signal: wait returns 128 plus it, and its trap runs (after wait).
+                if let Some(sig) = crate::signals::pending_trap()
+                    && sig != libc::SIGINT
+                {
+                    return 128 + sig;
+                }
                 // Interrupted (SIGINT); the job keeps running, and the shell stops what it
                 // is running (a loop, the rest of the line).
                 crate::signals::note_interrupt();
-                jobs.push_job(job);
                 return 130;
             }
         }
@@ -1785,7 +1795,7 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 }
 
 /// Print the signal names for `kill -l`, as bash does (` 1) SIGHUP` in columns).
-fn print_signal_names() {
+pub(crate) fn print_signal_names() {
     let names = Sys::signal_names();
     for row in names.chunks(5) {
         let line: Vec<String> = row
@@ -1949,6 +1959,7 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         },
         "unset" => unset(args.collect(), jobs),
         "set" => set(args.collect(), jobs),
+        "trap" => crate::traps::trap(args.collect(), jobs),
         "readonly" => readonly(args.collect(), jobs),
         "read" => read(args.collect(), jobs),
         "getopts" => getopts(args.collect(), jobs),
@@ -2068,8 +2079,8 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 pub const BUILTIN_NAMES: &[&str] = &[
     ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "eval", "exec",
     "exit", "export", "false", "fg", "getopts", "jobs", "kill", "local", "read", "readonly",
-    "return", "set", "shift", "source", "test", "true", "type", "ulimit", "umask", "unalias",
-    "unset", "wait",
+    "return", "set", "shift", "source", "test", "trap", "true", "type", "ulimit", "umask",
+    "unalias", "unset", "wait",
 ];
 
 /// POSIX's special built-ins (2.14), which a function can't replace.

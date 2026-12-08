@@ -107,8 +107,8 @@ Shell commands follow POSIX sh, with a few bash extensions:
   backslash escapes only `$`, `` ` ``, `"`, `\` and newline, so `"\n"` is a backslash and an
   `n`. Use `$'\n'` for a newline (bash's `$'...'` escapes).
 - **Variables** expand when the command runs, so `x=1; echo $x` prints 1. `NAME=value cmd`
-  sets `NAME` only for `cmd`. `$?`, `$$`, `$!`, `$0`, `$#` and `${...}` (`:-`, `:=`, `:?`, `:+`,
-  `#`, `##`, `%`, `%%`, `${#x}`) work as in sh.
+  sets `NAME` only for `cmd`. `$?`, `$$`, `$!`, `$0`, `$#`, `$PPID` and `${...}` (`:-`, `:=`,
+  `:?`, `:+`, `#`, `##`, `%`, `%%`, `${#x}`) work as in sh.
 - **Unquoted `$x` and `$(...)`** are split into words (on `$IFS`) and globbed, as in sh. Quote
   them to keep the value as one word: `"$x"`.
 - **Redirections:** `<<` starts a here-document and `<<<` is a here string. `&>` and `&>>` send
@@ -183,7 +183,19 @@ Shell commands follow POSIX sh, with a few bash extensions:
   command that failed). `-e` applies to Lisp's `(sh ...)` too: a command failing there exits
   slosh, as `exit` there does. `-b`, `-h`, `-m`, `-o ignoreeof`, `-o nolog` and `-o vi` are
   accepted and shown, and change nothing.
-- **Not yet:** `trap`.
+- **`trap 'command' INT TERM ...`** runs command when the shell gets one of the signals (a
+  name, with or without `SIG`, in any case, or a number), and `trap 'command' EXIT` (or `0`)
+  when it exits: `exit`, `set -e`, the end of a script, `-c` text or piped input, a syntax
+  error that ends a script, Ctrl-D at the prompt, a Lisp script's end (not Lisp's own
+  `exit`). A subshell runs its own EXIT trap. `trap '' SIG` ignores the signal (in the
+  commands slosh starts too), `trap - SIG` (or `trap SIG`, or a number first) puts back what
+  it did before. `trap` lists the traps as commands (in `$(trap)`, the shell's, as bash),
+  `trap -p [SIG...]` too, and `trap -l` lists the signals. A command runs after the command
+  that was running when the signal came (a foreground program, at the prompt before the line
+  typed), with `$?` kept; `wait` and `read` are interrupted by it (status 128 plus the
+  signal). Subshells and the commands slosh starts get the signal's default action, as sh.
+  KILL and STOP can't be trapped (not an error); a signal ignored when a script started stays
+  ignored.
 
 ## Scripts, `-c` and piped input
 

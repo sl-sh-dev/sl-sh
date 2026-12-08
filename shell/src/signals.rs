@@ -16,6 +16,21 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// ignores.  The shell's own handlers and ignores are reset in its children.
 static KEEP_IGNORED: AtomicU64 = AtomicU64::new(0);
 
+/// Signals (a bit per number) that were ignored when the shell started: a non-interactive
+/// shell can't trap them (POSIX trap).
+static ENTRY_IGNORED: AtomicU64 = AtomicU64::new(0);
+
+/// Signals with a trap command: the shell's handler (trap_handle) is installed, and is reset in
+/// a child.
+static TRAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Trapped signals that came and whose command has not run yet (see traps::run_pending).
+static PENDING: AtomicU64 = AtomicU64::new(0);
+
+fn bit(sig: i32) -> u64 {
+    if (1..64).contains(&sig) { 1 << sig } else { 0 }
+}
+
 /// The signals reset (or kept ignored) in a new child process.
 pub const CHILD_SIGNALS: [Signal; 9] = [
     Signal::SIGINT,
@@ -33,8 +48,8 @@ pub const CHILD_SIGNALS: [Signal; 9] = [
 /// (as sh does).  Call first thing, before the shell sets up its own signals.  SIGPIPE is left
 /// out: the Rust runtime ignores it before main.
 pub fn save_startup_signals() {
-    for sig in CHILD_SIGNALS {
-        if sig == Signal::SIGPIPE {
+    for sig in Signal::iterator() {
+        if matches!(sig, Signal::SIGPIPE | Signal::SIGKILL | Signal::SIGSTOP) {
             continue;
         }
         let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
@@ -43,8 +58,90 @@ pub fn save_startup_signals() {
             && old.sa_sigaction == libc::SIG_IGN;
         if ignored {
             keep_ignored(sig);
+            ENTRY_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
         }
     }
+}
+
+/// Was sig ignored when the shell started?
+pub fn ignored_on_entry(sig: i32) -> bool {
+    ENTRY_IGNORED.load(Ordering::Relaxed) & bit(sig) != 0
+}
+
+/// Keep sig ignored in children (on), or not.  Only the record: see keep_ignored.
+pub fn set_kept_ignored(sig: i32, on: bool) {
+    if on {
+        KEEP_IGNORED.fetch_or(bit(sig), Ordering::Relaxed);
+    } else {
+        KEEP_IGNORED.fetch_and(!bit(sig), Ordering::Relaxed);
+    }
+}
+
+extern "C" fn trap_handle(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    PENDING.fetch_or(bit(sig), Ordering::Relaxed);
+    // Ctrl-C still stops what an interactive shell is running, as without the trap.
+    if sig == libc::SIGINT {
+        SIG_INT.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How sig is handled now.
+pub fn signal_action(sig: i32) -> libc::sigaction {
+    let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) };
+    old
+}
+
+/// Handle sig as action says (one from signal_action).
+pub fn set_signal_action(sig: i32, action: &libc::sigaction) {
+    unsafe { libc::sigaction(sig, action, std::ptr::null_mut()) };
+    TRAPPED.fetch_and(!bit(sig), Ordering::Relaxed);
+}
+
+/// Catch sig for a trap: it is recorded as pending (see run_pending).  Without SA_RESTART, so
+/// it interrupts a wait or a read.
+pub fn catch_signal(sig: i32) -> Result<(), nix::errno::Errno> {
+    let signal = Signal::try_from(sig)?;
+    let action = signal::SigAction::new(
+        SigHandler::SigAction(trap_handle),
+        signal::SaFlags::empty(),
+        signal::SigSet::empty(),
+    );
+    unsafe { sigaction(signal, &action) }?;
+    TRAPPED.fetch_or(bit(sig), Ordering::Relaxed);
+    Ok(())
+}
+
+/// Ignore sig (trap '' SIG).
+pub fn ignore_signal(sig: i32) -> Result<(), nix::errno::Errno> {
+    unsafe { signal::signal(Signal::try_from(sig)?, SigHandler::SigIgn) }?;
+    TRAPPED.fetch_and(!bit(sig), Ordering::Relaxed);
+    Ok(())
+}
+
+/// The signals that have a trap command (their handler is the shell's).
+pub fn trapped() -> impl Iterator<Item = i32> {
+    let mask = TRAPPED.load(Ordering::Relaxed);
+    (1..64).filter(move |sig| mask & bit(*sig) != 0)
+}
+
+/// In a new child: its handlers were reset, and the traps that came are the parent's.
+pub fn forget_traps() {
+    TRAPPED.store(0, Ordering::Relaxed);
+    PENDING.store(0, Ordering::Relaxed);
+}
+
+/// A trapped signal that came, if any (the lowest), without taking it.
+pub fn pending_trap() -> Option<i32> {
+    let mask = PENDING.load(Ordering::Relaxed);
+    (mask != 0).then(|| mask.trailing_zeros() as i32)
+}
+
+/// Take a trapped signal that came, if any (the lowest).
+pub fn take_pending_trap() -> Option<i32> {
+    let sig = pending_trap()?;
+    PENDING.fetch_and(!bit(sig), Ordering::Relaxed);
+    Some(sig)
 }
 
 /// Ignore sig in this process and keep it ignored in the commands it starts.

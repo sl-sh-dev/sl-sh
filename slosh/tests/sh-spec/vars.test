@@ -89,3 +89,13 @@ r=2
 echo not reached
 ## status: nonzero
 ## stderr: nonempty
+
+#### $PPID is the shell's parent, in a subshell too
+sh -c 'echo $PPID' > pp
+[ "$(cat pp)" = "$$" ] && echo child
+a=$PPID
+(echo "$PPID" > pp)
+[ "$(cat pp)" = "$a" ] && [ -n "$a" ] && echo same
+## stdout:
+child
+same

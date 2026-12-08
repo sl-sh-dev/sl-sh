@@ -1,0 +1,289 @@
+//! trap: commands run when the shell gets a signal or exits (POSIX 2.14 trap).
+//!
+//! A trapped signal's handler only records it (signals::catch_signal); its command runs at the
+//! next safe point: after a pipeline (exec::run_pipeline), at the prompt, or when it interrupts
+//! wait or read.  The EXIT trap runs when the shell exits (exit, set -e, the end of a script or
+//! -c, Ctrl-D) or a subshell ends.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+
+use nix::libc;
+
+use crate::builtins::{builtin_error, builtin_warning, sh_quote};
+use crate::jobs::Jobs;
+use crate::platform::{Platform, Sys};
+use crate::signals;
+
+/// The shell's traps, kept in Jobs.  0 is EXIT.
+#[derive(Default)]
+pub struct Traps {
+    /// The command for each trapped condition; "" is ignored.
+    actions: BTreeMap<i32, String>,
+    /// How each signal was handled before its first trap, and whether its children kept it
+    /// ignored: trap - puts that back.
+    saved: HashMap<i32, (libc::sigaction, bool)>,
+    /// In a subshell, the traps of the shell it came from: `trap` lists them until one is
+    /// changed, so `$(trap)` shows the shell's traps (as bash).
+    listing: Option<BTreeMap<i32, String>>,
+    /// A trap command is running (they don't nest).
+    running: bool,
+}
+
+impl Traps {
+    /// In a new subshell (a forked child): the traps with a command are reset (their handlers
+    /// were reset in the child), the ignored ones stay.
+    pub fn enter_subshell(&mut self) {
+        signals::forget_traps();
+        if self.actions.values().all(String::is_empty) {
+            return;
+        }
+        let all = self.actions.clone();
+        self.actions.retain(|_, action| action.is_empty());
+        self.listing = Some(all);
+        self.running = false;
+    }
+}
+
+/// What trap does with a condition.
+enum Action {
+    Reset,
+    Ignore,
+    Run(String),
+}
+
+/// The condition named by spec: EXIT or 0, or a signal (INT, SIGINT, int, 2).
+fn condition(spec: &str) -> Option<i32> {
+    if spec.eq_ignore_ascii_case("EXIT") || spec == "0" {
+        return Some(0);
+    }
+    Sys::signal_number(spec).filter(|sig| *sig > 0)
+}
+
+/// The name trap shows for a condition: EXIT, INT, ...
+fn condition_name(sig: i32) -> String {
+    if sig == 0 {
+        return "EXIT".into();
+    }
+    Sys::signal_names()
+        .into_iter()
+        .find(|(num, _)| *num == sig)
+        .map(|(_, name)| name)
+        .unwrap_or_else(|| sig.to_string())
+}
+
+/// trap [-lp] [[action] condition ...], as POSIX and bash: no operands lists the traps (as
+/// commands); an action of - (or none, with conditions only) resets each condition, '' ignores
+/// it, and a command runs when it happens.  -p lists (the conditions given), -l lists the
+/// signals.
+pub fn trap(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let mut rest = args.as_slice();
+    let mut print = false;
+    while let [opt, more @ ..] = rest {
+        match opt.as_str() {
+            "--" => {
+                rest = more;
+                break;
+            }
+            "-p" => print = true,
+            "-l" => {
+                crate::builtins::print_signal_names();
+                return 0;
+            }
+            opt if opt.len() > 1 && opt.starts_with('-') => {
+                builtin_error("trap", format!("{opt}: invalid option"));
+                errln!("trap: usage: trap [-lp] [[action] condition ...]");
+                return 2;
+            }
+            _ => break,
+        }
+        rest = more;
+    }
+    if print || rest.is_empty() {
+        return list(rest, jobs);
+    }
+    // A first operand that is a number (or the only operand) is a condition: reset them all.
+    let (action, conditions) = match rest {
+        [first, ..] if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) => {
+            (Action::Reset, rest)
+        }
+        [_] => (Action::Reset, rest),
+        [first, conditions @ ..] => (
+            match first.as_str() {
+                "-" => Action::Reset,
+                "" => Action::Ignore,
+                command => Action::Run(command.to_string()),
+            },
+            conditions,
+        ),
+        [] => unreachable!("no operands lists the traps"),
+    };
+    let mut status = 0;
+    for spec in conditions {
+        match condition(spec) {
+            Some(sig) => {
+                if let Err(err) = set(sig, &action, jobs) {
+                    builtin_warning("trap", format!("{spec}: {}", err.desc()));
+                    status = 1;
+                }
+            }
+            None => {
+                builtin_warning("trap", format!("{spec}: invalid signal specification"));
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+/// Print the traps (those of conditions, or all) as commands that set them again.
+fn list(conditions: &[String], jobs: &mut Jobs) -> i32 {
+    let traps = jobs.traps();
+    let actions = traps.listing.as_ref().unwrap_or(&traps.actions);
+    let mut status = 0;
+    let mut wanted = Vec::new();
+    for spec in conditions {
+        match condition(spec) {
+            Some(sig) => wanted.push(sig),
+            None => {
+                builtin_warning("trap", format!("{spec}: invalid signal specification"));
+                status = 1;
+            }
+        }
+    }
+    for (sig, action) in actions {
+        if conditions.is_empty() || wanted.contains(sig) {
+            outln!("trap -- {} {}", sh_quote(action), condition_name(*sig));
+        }
+    }
+    status
+}
+
+/// Set what happens for condition sig.
+fn set(sig: i32, action: &Action, jobs: &mut Jobs) -> Result<(), nix::errno::Errno> {
+    // KILL and STOP can't be caught or ignored; as sh, that is not an error.
+    if sig == libc::SIGKILL || sig == libc::SIGSTOP {
+        return Ok(());
+    }
+    let interactive = jobs.interactive();
+    let traps = jobs.traps();
+    traps.listing = None;
+    // Nor is a signal that was ignored when a non-interactive shell started: it stays ignored
+    // (POSIX), and is listed so (as bash).
+    if sig != 0 && !interactive && signals::ignored_on_entry(sig) {
+        if !matches!(action, Action::Reset) {
+            traps.actions.insert(sig, String::new());
+        }
+        return Ok(());
+    }
+    if sig == 0 {
+        match action {
+            Action::Reset => traps.actions.remove(&0),
+            Action::Ignore => traps.actions.insert(0, String::new()),
+            Action::Run(command) => traps.actions.insert(0, command.clone()),
+        };
+        return Ok(());
+    }
+    traps
+        .saved
+        .entry(sig)
+        .or_insert_with(|| (signals::signal_action(sig), signals_kept_ignored(sig)));
+    match action {
+        Action::Reset => {
+            if let Some((old, kept)) = traps.saved.remove(&sig) {
+                signals::set_signal_action(sig, &old);
+                signals::set_kept_ignored(sig, kept);
+            }
+            traps.actions.remove(&sig);
+        }
+        Action::Ignore => {
+            signals::ignore_signal(sig)?;
+            // Ignored in what it starts too, as sh.
+            signals::set_kept_ignored(sig, true);
+            traps.actions.insert(sig, String::new());
+        }
+        Action::Run(command) => {
+            signals::catch_signal(sig)?;
+            // A child gets the default action (exec resets a caught signal, and so does fork's
+            // child, see reset_child_signals).
+            signals::set_kept_ignored(sig, false);
+            traps.actions.insert(sig, command.clone());
+        }
+    }
+    Ok(())
+}
+
+fn signals_kept_ignored(sig: i32) -> bool {
+    nix::sys::signal::Signal::try_from(sig).is_ok_and(signals::kept_ignored)
+}
+
+/// Run the commands of the trapped signals that came, unless a trap command is running.
+pub fn run_pending(jobs: &mut Jobs) {
+    if jobs.traps().running {
+        return;
+    }
+    while let Some(sig) = signals::take_pending_trap() {
+        let Some(action) = jobs.traps().actions.get(&sig).cloned() else {
+            continue;
+        };
+        if !action.is_empty() {
+            run_action(&action, jobs);
+        }
+    }
+}
+
+/// Run a trap's command, as eval does.  $? is the same before and after it.  A break, continue
+/// or return in it (or an error that ends a script) acts where the shell was.
+fn run_action(action: &str, jobs: &mut Jobs) {
+    let status = jobs.last_status();
+    let jump = jobs.jump();
+    jobs.set_jump(None);
+    jobs.traps().running = true;
+    crate::posix::exec::eval_text(action, jobs);
+    jobs.traps().running = false;
+    if jobs.jump().is_none() {
+        jobs.set_jump(jump);
+    }
+    jobs.set_last_status(status);
+}
+
+/// The shell (or a subshell) is exiting with status: run the EXIT trap (once).  Returns the
+/// status to exit with (an exit in the trap exits with its own).
+pub fn run_exit_trap(status: i32, jobs: &mut Jobs) -> i32 {
+    let Some(action) = jobs.traps().actions.remove(&0) else {
+        return status;
+    };
+    if !action.is_empty() {
+        jobs.set_last_status(status);
+        jobs.set_jump(None);
+        jobs.traps().running = true;
+        crate::posix::exec::eval_text(&action, jobs);
+        jobs.traps().running = false;
+    }
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditions() {
+        assert_eq!(condition("EXIT"), Some(0));
+        assert_eq!(condition("exit"), Some(0));
+        assert_eq!(condition("0"), Some(0));
+        assert_eq!(condition("INT"), Some(libc::SIGINT));
+        assert_eq!(condition("SIGINT"), Some(libc::SIGINT));
+        assert_eq!(condition("int"), Some(libc::SIGINT));
+        assert_eq!(condition("15"), Some(libc::SIGTERM));
+        assert_eq!(condition("FOO"), None);
+        assert_eq!(condition(""), None);
+        assert_eq!(condition("-1"), None);
+        assert_eq!(condition_name(0), "EXIT");
+        assert_eq!(condition_name(libc::SIGUSR1), "USR1");
+    }
+}

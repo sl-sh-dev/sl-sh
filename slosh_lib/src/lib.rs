@@ -733,6 +733,8 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 }
             });
         }
+        // The shell is exiting: its EXIT trap.
+        status = SHELL_ENV.with(|jobs| shell::traps::run_exit_trap(status, &mut jobs.borrow_mut()));
     }
     status
 }
@@ -774,7 +776,10 @@ fn run_shell_tty() -> i32 {
     let mut next_line = 1;
     loop {
         SHELL_ENV.with(|jobs| {
-            jobs.borrow_mut().reap_procs();
+            let mut jobs = jobs.borrow_mut();
+            // Traps of signals that came while Lisp ran.
+            shell::traps::run_pending(&mut jobs);
+            jobs.reap_procs();
         });
         let prompt = ENV.with(|env| get_prompt(&mut env.borrow_mut()));
         let res = match con.read_line(Prompt::from(prompt), get_color_closure()) {
@@ -806,6 +811,8 @@ fn run_shell_tty() -> i32 {
             },
         };
 
+        // Traps of signals that came while the line was read (liner reads on after them).
+        SHELL_ENV.with(|jobs| shell::traps::run_pending(&mut jobs.borrow_mut()));
         // $LINENO counts the lines typed (as bash, empty ones too), from the line this one
         // starts on.
         let line = next_line;

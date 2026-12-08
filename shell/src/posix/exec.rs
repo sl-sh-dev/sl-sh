@@ -402,8 +402,9 @@ fn errexit_check(status: i32, jobs: &mut Jobs) {
     }
 }
 
-/// Exit the shell (exit, set -e) with status.
-pub fn exit_shell(status: i32, _jobs: &mut Jobs) -> ! {
+/// Exit the shell (exit, set -e) with status, after its EXIT trap.
+pub fn exit_shell(status: i32, jobs: &mut Jobs) -> ! {
+    let status = crate::traps::run_exit_trap(status, jobs);
     let _ = io::stdout().flush();
     std::process::exit(status);
 }
@@ -540,6 +541,10 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
         status
     };
     jobs.set_last_status(status);
+    // Run the traps of signals that came meanwhile, with $? this pipeline's status.
+    if crate::signals::pending_trap().is_some() {
+        crate::traps::run_pending(jobs);
+    }
     status
 }
 

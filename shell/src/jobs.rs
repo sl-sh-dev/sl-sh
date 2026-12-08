@@ -344,6 +344,7 @@ pub struct Jobs {
     /// How many places that ignore set -e are running (a condition, ...; see
     /// exec::errexit_ignored).
     errexit_ignored: usize,
+    traps: crate::traps::Traps,
 }
 
 /// A variable's value before a function's `local` (or an assignment in front of a function
@@ -399,7 +400,11 @@ impl Jobs {
             interactive,
             term_settings,
             alias: HashMap::new(),
-            local_vars: HashMap::new(),
+            // $PPID: the shell's parent (a subshell's is the same, as sh).
+            local_vars: HashMap::from([(
+                OsString::from("PPID"),
+                OsString::from(std::os::unix::process::parent_id().to_string()),
+            )]),
             last_background_pid: None,
             last_status: 0,
             arg0: crate::shell_name(),
@@ -419,6 +424,7 @@ impl Jobs {
             options: Options::default(),
             substitutions: 0,
             errexit_ignored: 0,
+            traps: Default::default(),
         }
     }
 
@@ -645,6 +651,11 @@ impl Jobs {
         } else {
             self.errexit_ignored -= 1;
         }
+    }
+
+    /// The shell's traps (see traps).
+    pub fn traps(&mut self) -> &mut crate::traps::Traps {
+        &mut self.traps
     }
 
     /// Does set -e make the shell exit when a command fails here?
