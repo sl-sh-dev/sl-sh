@@ -263,6 +263,28 @@ Example:
     );
     add_builtin(
         env,
+        "sh-source",
+        sh_source,
+        r#"Usage: (sh-source "file" arg ...)
+
+Runs a POSIX shell file in this shell, as the shell's . (source) does: its variables,
+functions, aliases and cd stay.  The args, if any, are its positional parameters ($1 ...)
+while it runs.  A file name without a / is looked for in $PATH, then the current directory.
+Returns the status of its last command.
+
+Section: shell
+
+Example:
+(def f (str (temp-dir) "/sh-source-test.sh"))
+(let (out (fopen f :create :truncate))
+  (fprn out "export SH_SOURCE_TEST=\"$1\"")
+  (fclose out))
+(test::assert-equal 0 (sh-source f "set"))
+(test::assert-equal "set" (env "SH_SOURCE_TEST"))
+"#,
+    );
+    add_builtin(
+        env,
         "input-mode",
         input_mode,
         r#"Usage: (input-mode text) -> :lisp or :posix
@@ -284,6 +306,21 @@ Example:
     intern_unset_env(env);
     intern_set_env(env);
     intern_get_env(env);
+}
+
+fn sh_source(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
+    let mut args = registers.iter().map(|reg| match reg {
+        Value::String(h) => vm.get_string(*h).to_string(),
+        Value::StringConst(i) => vm.get_interned(*i).to_string(),
+        _ => reg.display_value(vm),
+    });
+    let Some(file) = args.next() else {
+        return Err(VMError::new_compile("sh-source: needs a file"));
+    };
+    let args = args.collect();
+    let status =
+        SHELL_ENV.with(|jobs| shell::posix::exec::source(&file, args, &mut jobs.borrow_mut()));
+    Ok(status.into())
 }
 
 fn input_mode(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {

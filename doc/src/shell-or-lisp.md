@@ -206,3 +206,7 @@ Shell commands follow POSIX sh, with a few bash extensions:
   as sh runs one: one complete command at a time (a syntax error ends it after the commands
   before it), without `init.slosh`, with `$0` its name and its operands `$1` ...; a missing
   script is status 127. Lisp scripts load `init.slosh` first, as before.
+- **`(sh-source "file" arg ...)`** runs a POSIX shell file from Lisp in this shell, as `.`
+  does: its variables, functions, aliases and `cd` stay, and the args are `$1` ... while it
+  runs. It returns the status of its last command (a `return` in it ends it). An error that
+  would end a script ends only the file.

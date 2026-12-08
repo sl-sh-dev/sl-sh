@@ -201,3 +201,23 @@ printf '. ./inc.sh\n' > l.sh
 $SH l.sh 2>&1 >/dev/null | sed 's/: [^:]*$//'
 ## skip: dash
 ## stdout: ./inc.sh: line 2: nosuchsrc
+
+#### sh-source runs a shell file in this shell from Lisp
+printf 'X_IN="$1 $#"\nf_in() { echo "f_in $X_IN"; }\nreturn 3\necho not reached\n' > src.sh
+printf '(prn "st" (sh-source "./src.sh" "a" "b"))\n(sh "f_in; echo args=$#")\n' > l
+$SH l
+## skip: bash dash
+## stdout:
+st3
+f_in a 2
+args=0
+
+#### an error that ends a script ends only the sh-source file
+printf 'echo in\necho ${x?}\necho not reached\n' > src.sh
+printf '(prn "st" (sh-source "./src.sh"))\n(prn "after")\n' > l
+$SH l 2>/dev/null
+## skip: bash dash
+## stdout:
+in
+st1
+after

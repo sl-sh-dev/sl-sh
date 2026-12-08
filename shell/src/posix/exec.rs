@@ -96,6 +96,15 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
     status
 }
 
+/// `. file args` from outside the shell (Lisp's sh-source): as source_file, then a break,
+/// continue or error that reached the top ends there, as for run_program.
+pub fn source(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32 {
+    crate::stack::take_hit();
+    let status = source_file(name, args, jobs);
+    jobs.set_jump(None);
+    status
+}
+
 /// Run the text of a `.` file (see source_file).
 fn source_text(name: &str, text: &str, args: Vec<String>, jobs: &mut Jobs) -> i32 {
     let program = {
