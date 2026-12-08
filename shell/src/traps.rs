@@ -37,6 +37,11 @@ impl Traps {
         self.actions.values()
     }
 
+    /// Is a trap (a command, or ignoring) set for sig?
+    pub fn has_trap(&self, sig: i32) -> bool {
+        self.actions.contains_key(&sig)
+    }
+
     /// In a new subshell (a forked child): the traps with a command are reset (their handlers
     /// were reset in the child), the ignored ones stay.
     pub fn enter_subshell(&mut self) {
@@ -270,7 +275,12 @@ fn set(sig: i32, action: &Action, jobs: &mut Jobs) -> Result<(), nix::errno::Err
 fn interactive_own(sig: i32) -> bool {
     matches!(
         sig,
-        libc::SIGINT | libc::SIGQUIT | libc::SIGTERM | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU
+        libc::SIGINT
+            | libc::SIGQUIT
+            | libc::SIGTERM
+            | libc::SIGTSTP
+            | libc::SIGTTIN
+            | libc::SIGTTOU
     )
 }
 

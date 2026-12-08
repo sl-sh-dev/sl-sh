@@ -58,6 +58,12 @@ printf 'echo ${x?}\necho after\n' | $SH -i 2>/dev/null
 # dash exits (POSIX says an interactive shell doesn't).
 ## skip: dash
 
+#### -i with -c is interactive
+set -- $SH
+ln -s "$(command -v $1)" sh
+./sh -i -c 'case $- in *i*) echo yes ;; esac' 2>/dev/null
+## stdout: yes
+
 #### -i without a terminal: SIGTERM doesn't kill it
 printf 'kill -s TERM $$\necho alive\n' | $SH -i 2>/dev/null
 ## stdout: alive
@@ -132,3 +138,16 @@ x=$(sh -c 'echo $PPID')
 $SH -c 'while :; do umask; done' | head -1 >/dev/null
 echo done
 ## stdout: done
+
+#### set -m without a terminal turns no job control on
+$SH -c 'set -m; sleep 0.1 & fg >/dev/null 2>&1; echo $?; wait'
+## stdout: 1
+# bash and dash run fg without a terminal.
+## skip: bash dash
+
+#### -i -c writes no prompt
+set -- $SH
+ln -s "$(command -v $1)" sh
+PS1='P1 ' ./sh -i -c 'echo hi' 2>&1 | grep -c P1
+## status: 1
+## stdout: 0

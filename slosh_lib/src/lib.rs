@@ -672,21 +672,17 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             .script
             .as_deref()
             .and_then(|script| posix_script(script, config.mode, config.named_sh));
-        // Shell text (not the Lisp REPL or a Lisp script) dies of SIGPIPE, as sh: see
-        // default_sigpipe.
-        let lisp_repl = !posix_first
-            && config.command.is_none()
-            && config.script.is_none()
-            && Sys::is_tty(STDIN_FILENO);
-        let lisp_script = config.script.is_some() && posix.is_none();
-        if !lisp_repl && !lisp_script && mode != Some(ScriptMode::Lisp) {
+        // Shell text dies of SIGPIPE, as sh (see default_sigpipe): POSIX first, --posix and
+        // POSIX scripts.  Text that mixes Lisp and shell (-c, stdin) switches for each unit
+        // (exec_expr_or_run_command); Lisp keeps it ignored, to see a closed pipe as an error.
+        if mode == Some(ScriptMode::Posix) || matches!(posix, Some(Ok(_))) {
             shell::startup::default_sigpipe();
         }
         if config.command.is_none() && config.script.is_none() {
             // The REPL, or commands from stdin (-s, or stdin is not a terminal).  -s's
             // operands are the positional parameters.
             set_shell_args(shell::shell_name(), config.args.clone());
-            if !posix_first {
+            if mode != Some(ScriptMode::Posix) {
                 load_core_slosh();
             }
             if Sys::is_tty(STDIN_FILENO) {
@@ -705,15 +701,10 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             } else {
                 // Not interactive, so no startup file (as sh), unless -i: a script or another
                 // program feeding commands must not get init.slosh's output.  -i makes it
-                // interactive without a terminal: errors don't end it, Ctrl-C and SIGTERM
-                // don't kill it, and POSIX first the prompts go to stderr (as sh -i).
+                // interactive without a terminal (see interactive_without_terminal), and POSIX
+                // first the prompts go to stderr (as sh -i).
                 if config.interactive {
-                    SHELL_ENV.with(|jobs| {
-                        let mut jobs = jobs.borrow_mut();
-                        jobs.set_interactive(true);
-                        let job_control = jobs.option(shell::options::Opt::Monitor);
-                        shell::startup::interactive_signals(job_control);
-                    });
+                    interactive_without_terminal();
                 }
                 if posix_first {
                     SHELL_ENV.with(|jobs| {
@@ -736,6 +727,10 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             // Core Lisp but not init.slosh (as sh -c does not read a startup file), unless -i
             // (as bash -i -c reads .bashrc; editors run `$SHELL -i -l -c env` to get the user's
             // environment).  POSIX first, no Lisp: a login shell's profile, and $ENV with -i.
+            // -i makes it interactive, as sh -i -c ($- has i).
+            if config.interactive {
+                interactive_without_terminal();
+            }
             if posix_first {
                 SHELL_ENV.with(|jobs| {
                     shell::startup::read_startup_files(
@@ -745,7 +740,9 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                     )
                 });
             } else {
-                load_core_slosh();
+                if mode != Some(ScriptMode::Posix) {
+                    load_core_slosh();
+                }
                 if config.interactive {
                     load_sloshrc_inner();
                 }
@@ -815,6 +812,17 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
     status
 }
 
+/// -i without a terminal (stdin or -c): an interactive shell, as sh -i.  Errors don't end it,
+/// SIGINT, SIGTERM and SIGQUIT don't kill it, `$-` has i.  Job control only with -m.
+fn interactive_without_terminal() {
+    SHELL_ENV.with(|jobs| {
+        let mut jobs = jobs.borrow_mut();
+        jobs.set_interactive(true);
+        let job_control = jobs.option(shell::options::Opt::Monitor);
+        shell::startup::interactive_signals(job_control);
+    });
+}
+
 fn run_shell_tty() -> i32 {
     let mut con = Context::new();
     //con.set_completer(Box::new(FilenameCompleter::new(Some("."))));
@@ -856,6 +864,7 @@ fn run_shell_tty() -> i32 {
     let mut status = 0;
     let mut input_errors = 0;
     let mut next_line = 1;
+    let mut commands = 1;
     loop {
         SHELL_ENV.with(|jobs| {
             let mut jobs = jobs.borrow_mut();
@@ -872,7 +881,8 @@ fn run_shell_tty() -> i32 {
         });
         // POSIX first the prompt is $PS1 (sh's), else init.slosh's.
         let prompt = if posix_first {
-            let number = con.history.len() + 1;
+            // ! in $PS1: the number of this command (history may drop a repeated line).
+            let number = commands;
             SHELL_ENV.with(|jobs| {
                 shell::startup::prompt(
                     shell::startup::PromptKind::Primary,
@@ -936,6 +946,7 @@ fn run_shell_tty() -> i32 {
         }
 
         con.history.push(&res).expect("Failed to push history.");
+        commands += 1;
         shell::set_lineno(line);
         status = if posix_first {
             run_command(&res, false).0
@@ -952,6 +963,19 @@ fn run_shell_tty() -> i32 {
 /// a shell command that ends a script (see run_command).
 fn exec_expr_or_run_command(res: &str, status: i32, last: bool) -> (i32, bool) {
     let mode = ENV.with(|env| mode::classify(res, &mut env.borrow_mut()));
+    // Not at the prompt: SIGPIPE ends shell text, as sh, and is an error for Lisp (see
+    // run_slosh).
+    let script = !SHELL_ENV.with(|jobs| jobs.borrow().interactive());
+    if script {
+        SHELL_ENV.with(|jobs| {
+            let mut jobs = jobs.borrow_mut();
+            if matches!(mode, Mode::Lisp) {
+                shell::startup::ignore_sigpipe(&mut jobs);
+            } else {
+                shell::startup::shell_sigpipe(&mut jobs);
+            }
+        });
+    }
     match mode {
         Mode::Lisp => {
             // A Lisp error is status 1, otherwise the status of the last shell command stays.
@@ -1096,6 +1120,12 @@ trait ScriptSource: BufRead {
     /// Called before a unit runs: give back what was read past it (see StdinScript).
     fn sync(&mut self) {}
 
+    /// Is this input typed, or piped in (stdin, not -c's text)?  An interactive shell writes its
+    /// prompts before reading such input.
+    fn prompts(&self) -> bool {
+        false
+    }
+
     /// Is everything read (only blanks are left)?  Then the unit about to run is the last
     /// thing the shell does (see shell::posix::exec::run_program_last).  Only known for text
     /// that is all there (-c's).
@@ -1170,6 +1200,10 @@ impl BufRead for StdinScript {
 }
 
 impl ScriptSource for StdinScript {
+    fn prompts(&self) -> bool {
+        true
+    }
+
     fn sync(&mut self) {
         use std::io::{Seek, SeekFrom};
         let left = self.buf.len() - self.pos;
@@ -1201,7 +1235,7 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
     let mut next_line = 1;
     let mut unit_line = 1;
     let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
-    let prompts = interactive && POSIX_FIRST.get();
+    let prompts = interactive && POSIX_FIRST.get() && input.prompts();
     let mut commands = 1;
     shell::set_script_name(Some(name));
     loop {

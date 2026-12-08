@@ -43,7 +43,10 @@ extern "C" fn record_sigpipe() {
     any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     unsafe(link_section = ".init_array")
 )]
-#[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(
+    target_vendor = "apple",
+    unsafe(link_section = "__DATA,__mod_init_func")
+)]
 static RECORD_SIGPIPE: extern "C" fn() = record_sigpipe;
 
 /// Signals with a trap command: the shell's handler (trap_handle) is installed, and is reset in

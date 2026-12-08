@@ -37,7 +37,8 @@ impl Config {
     /// $PS1 and every line is a shell command (`(` is a subshell); -c and stdin are POSIX.  A
     /// script is POSIX unless its `#!` line or `.slosh` name says Lisp.
     pub fn posix_first(&self) -> bool {
-        self.named_sh || (self.mode == Some(ScriptMode::Posix) && self.script.is_none())
+        (self.named_sh && self.mode != Some(ScriptMode::Lisp))
+            || (self.mode == Some(ScriptMode::Posix) && self.script.is_none())
     }
 }
 
@@ -392,6 +393,11 @@ mod tests {
         assert!(!parse(&["slosh", "-c", "ls"]).unwrap().posix_first());
         assert!(!parse(&["-slosh"]).unwrap().posix_first());
         assert!(!parse(&["shell"]).unwrap().posix_first());
+        assert!(
+            !parse(&["sh", "--lisp", "-c", "(prn 1)"])
+                .unwrap()
+                .posix_first()
+        );
         let sh = |path, line| script_mode(path, line, None, true);
         assert_eq!(sh("s", ""), ScriptMode::Posix);
         assert_eq!(sh("s.slosh", ""), ScriptMode::Lisp);

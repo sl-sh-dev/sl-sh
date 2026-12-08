@@ -135,6 +135,22 @@ pub fn interactive_signals(job_control: bool) {
 /// 'while :; do umask; done' | head -1`) must stop.  The Rust runtime ignores it before main;
 /// this puts back the default, unless it was ignored when the shell started (see
 /// signals::save_startup_signals).
+/// Ignore SIGPIPE again (for Lisp code, which sees a closed pipe as an error), unless a trap
+/// set it; see default_sigpipe.
+pub fn ignore_sigpipe(jobs: &mut Jobs) {
+    if !jobs.traps().has_trap(libc::SIGPIPE) {
+        // Safety: setting a signal's action to ignore.
+        let _ = unsafe { signal::signal(Signal::SIGPIPE, SigHandler::SigIgn) };
+    }
+}
+
+/// default_sigpipe, unless a trap set SIGPIPE.
+pub fn shell_sigpipe(jobs: &mut Jobs) {
+    if !jobs.traps().has_trap(libc::SIGPIPE) {
+        default_sigpipe();
+    }
+}
+
 pub fn default_sigpipe() {
     if !signals::ignored_at_startup(libc::SIGPIPE) {
         // Safety: setting a signal's action to the default.

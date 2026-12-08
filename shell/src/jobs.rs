@@ -726,8 +726,9 @@ impl Jobs {
     /// Turn an option on or off (`set -e`, `set +e`).
     pub fn set_option(&mut self, opt: Opt, on: bool) {
         self.options.set(opt, on);
-        // set -m turns job control on (see job_control).
-        if opt == Opt::Monitor {
+        // set -m turns job control on or off, in a shell on a terminal (cap_term): elsewhere
+        // jobs taking the terminal would stop the shell (SIGTTOU).
+        if opt == Opt::Monitor && self.term_settings.is_some() {
             self.job_control = on;
         }
     }
