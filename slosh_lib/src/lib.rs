@@ -797,14 +797,16 @@ fn run_shell_tty() -> i32 {
             },
         };
 
+        // $LINENO counts the lines typed (as bash, empty ones too), from the line this one
+        // starts on.
+        let line = next_line;
+        next_line += res.lines().count().max(1);
         if res.is_empty() {
             continue;
         }
 
         con.history.push(&res).expect("Failed to push history.");
-        // $LINENO counts the lines typed (as bash), from the line this one starts on.
-        shell::set_lineno(next_line);
-        next_line += res.lines().count().max(1);
+        shell::set_lineno(line);
         status = exec_expr_or_run_command(&res, status).0;
     }
     status
@@ -905,7 +907,13 @@ fn posix_script(script: &str, flag: Option<ScriptMode>) -> Option<Result<File, i
             first_line.clear();
         }
     }
-    if shell::config::script_mode(script, first_line.trim_end(), flag) != ScriptMode::Posix {
+    // A directory is no script of either kind (126, as sh).
+    let is_dir = file
+        .as_ref()
+        .is_err_and(|err| err.kind() == ErrorKind::IsADirectory);
+    if !is_dir
+        && shell::config::script_mode(script, first_line.trim_end(), flag) != ScriptMode::Posix
+    {
         return None;
     }
     let file = match file {

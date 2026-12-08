@@ -34,7 +34,7 @@ pub type Aliases<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// Parse text as a complete shell program.  aliases gives the text of an alias (pass
 /// `&|_| None` for none).
 pub fn parse(text: &str, aliases: Aliases) -> Result<Program> {
-    parse_lines(text, aliases, 1, false).0
+    parse_lines(text, aliases, 1, false, &mut Vec::new()).0
 }
 
 /// parse, for text that starts on line first_line of its script, to run: each command gets its
@@ -43,11 +43,22 @@ pub fn parse(text: &str, aliases: Aliases) -> Result<Program> {
 /// ends).  The text is all there is, so as in sh its end ends a here-document, and a backslash
 /// at the end is itself.
 pub fn parse_at(text: &str, aliases: Aliases, first_line: usize) -> Result<Program> {
-    let (result, line) = parse_lines(text, aliases, first_line, true);
+    let mut warnings = Vec::new();
+    let (result, line) = parse_lines(text, aliases, first_line, true, &mut warnings);
     if result.is_err() {
         crate::set_lineno(line);
+    } else {
+        print_warnings(warnings);
     }
     result
+}
+
+/// Print the warnings of a parse that is run (not one that only checks if text is complete, or
+/// is done again with more text).
+fn print_warnings(warnings: Vec<String>) {
+    for warning in warnings {
+        errln!("{}: warning: {warning}", crate::msg_prefix());
+    }
 }
 
 /// parse_at for the first command line of text only (the and-or lists up to a newline, and the
@@ -75,16 +86,20 @@ pub fn parse_first(
     });
     if result.is_err() {
         crate::set_lineno(parser.error_line(&result));
+    } else {
+        print_warnings(parser.warnings);
     }
     result
 }
 
-/// parse_at, without making the line of an error the current one: returns it.
+/// parse_at, without making the line of an error the current one (it is returned) or printing
+/// warnings (they are added to warnings).
 fn parse_lines(
     text: &str,
     aliases: Aliases,
     first_line: usize,
     whole: bool,
+    warnings: &mut Vec<String>,
 ) -> (Result<Program>, usize) {
     let mut parser = Parser::new(text, aliases, first_line);
     parser.whole = whole;
@@ -93,6 +108,7 @@ fn parse_lines(
         Ok(program)
     });
     let line = parser.error_line(&result);
+    warnings.append(&mut parser.warnings);
     (result, line)
 }
 
@@ -135,6 +151,8 @@ struct Parser<'a> {
     one_line: bool,
     /// How many chars alias substitutions added (or took away, if negative).
     spliced: isize,
+    /// Warnings to print if what was parsed runs (see print_warnings).
+    warnings: Vec<String>,
     /// How many $(...) the parser is inside.
     depth: usize,
 }
@@ -187,6 +205,7 @@ impl<'a> Parser<'a> {
             whole: false,
             one_line: false,
             spliced: 0,
+            warnings: Vec::new(),
             depth: 0,
         }
     }
@@ -1215,11 +1234,12 @@ impl<'a> Parser<'a> {
     /// nothing consumed, if bash would read it as a subshell (an unmatched `)` before the
     /// `))`).
     fn try_arith(&mut self) -> Result<Option<Word>> {
-        let (start, pending, bodies, continued) = (
+        let (start, pending, bodies, continued, warnings) = (
             self.pos,
             self.pending.len(),
             self.bodies.len(),
             self.continued_at_end,
+            self.warnings.len(),
         );
         self.pos += 2;
         match self.arith_expr(false) {
@@ -1230,6 +1250,7 @@ impl<'a> Parser<'a> {
                 self.pending.truncate(pending);
                 self.bodies.truncate(bodies);
                 self.continued_at_end = continued;
+                self.warnings.truncate(warnings);
                 Ok(None)
             }
             Err(err) => Err(err),
@@ -1523,7 +1544,9 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         self.pos += 1;
-        let program = parse_at(&text, self.aliases, line).map_err(|err| match err {
+        // Its text is all there (the closing ` was found).
+        let (program, _) = parse_lines(&text, self.aliases, line, true, &mut self.warnings);
+        let program = program.map_err(|err| match err {
             ParseError::Incomplete => ParseError::Syntax("unexpected end of file in `...`".into()),
             err => err,
         })?;
@@ -1531,12 +1554,11 @@ impl<'a> Parser<'a> {
     }
 
     /// A here-document's body ended at the end of the text (see parse_at): as bash, say so.
-    fn heredoc_at_end(&self, heredoc: &PendingHereDoc) {
-        errln!(
-            "{}: warning: here-document delimited by end-of-file (wanted `{}')",
-            crate::msg_prefix(),
+    fn heredoc_at_end(&mut self, heredoc: &PendingHereDoc) {
+        self.warnings.push(format!(
+            "here-document delimited by end-of-file (wanted `{}')",
             heredoc.delimiter
-        );
+        ));
     }
 
     /// Read a here-document body (the lines after the newline, up to the delimiter line).

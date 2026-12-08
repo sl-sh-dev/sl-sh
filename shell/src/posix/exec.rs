@@ -45,14 +45,10 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
     loop {
         let rest = &text[at..];
         if !rest.is_empty() {
-            let parsed = {
-                let jobs = &*jobs;
-                parse_first(rest, &|name| jobs.get_alias(name), line, eof)
-            };
-            match parsed {
+            match parse_window(rest, line, eof, jobs) {
                 // (A line always takes some text; if not, stop rather than run it forever.)
-                Ok((_, 0)) => break,
-                Ok((program, used)) => {
+                Ok(Some((_, 0))) => break,
+                Ok(Some((program, used))) => {
                     line += rest[..used].matches('\n').count();
                     at += used;
                     if !program.0.is_empty() {
@@ -65,7 +61,7 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
                     continue;
                 }
                 // The line goes on in text not read yet.
-                Err(ParseError::Incomplete) if !eof => {}
+                Ok(None) => {}
                 Err(err) => {
                     report(err);
                     status = 2;
@@ -93,6 +89,36 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
         decode(&mut bytes, &mut text, eof);
     }
     status
+}
+
+/// Parse the first command line of rest (parse_first), which starts on line `line`, looking
+/// only at whole lines of it: as few as the command needs (a parse costs as much as the text it
+/// is given, so not all the rest each time), and never a line cut short where a read stopped
+/// (`echo a >` is an error, `echo a > file` isn't).  The lines looked at double while the
+/// command needs more.  None if it needs more than rest has and rest isn't all (eof).
+fn parse_window(
+    rest: &str,
+    line: usize,
+    eof: bool,
+    jobs: &Jobs,
+) -> Result<Option<(Program, usize)>, ParseError> {
+    let mut want = 1;
+    loop {
+        // Up to the first newline at or after want bytes (a char boundary: UTF-8 has no '\n'
+        // byte inside a char).
+        let end = match rest.as_bytes()[want - 1..].iter().position(|&b| b == b'\n') {
+            Some(at) => want + at,
+            None if eof => rest.len(),
+            None => return Ok(None),
+        };
+        let whole = eof && end == rest.len();
+        match parse_first(&rest[..end], &|name| jobs.get_alias(name), line, whole) {
+            Err(ParseError::Incomplete) if end < rest.len() => want = end * 2,
+            Err(ParseError::Incomplete) if !eof => return Ok(None),
+            result => return result.map(Some),
+        }
+        want = want.min(rest.len());
+    }
 }
 
 /// Move what bytes holds to text, as UTF-8 (a byte that isn't is U+FFFD, as sh doesn't stop
@@ -137,9 +163,8 @@ fn run_lines(text: &str, first_line: usize, jobs: &mut Jobs) -> Result<i32, Pars
     let mut rest = text;
     let mut line = first_line;
     while !rest.is_empty() {
-        let (program, used) = {
-            let jobs = &*jobs;
-            parse_first(rest, &|name| jobs.get_alias(name), line, true)?
+        let Some((program, used)) = parse_window(rest, line, true, jobs)? else {
+            break;
         };
         if !program.0.is_empty() {
             status = run_list(&program, jobs);

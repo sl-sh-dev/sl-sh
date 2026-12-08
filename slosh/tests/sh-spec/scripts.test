@@ -371,3 +371,43 @@ $SH long.sh | tail -2
 ## stdout:
 line 2999
 done
+
+#### a line cut where a read of the script stops is still one line
+{ printf '#'; head -c 65526 /dev/zero | tr '\0' x; printf '\necho a > o.txt; cat o.txt\n'; } > cut.sh
+$SH cut.sh
+{ printf '#'; head -c 65530 /dev/zero | tr '\0' x; printf '\nfinish() { echo F; }; finish\n'; } > cut.sh
+$SH cut.sh
+{ printf '#'; head -c 65524 /dev/zero | tr '\0' x; printf '\ncat <<EOF\nx\nEOFX\ny\nEOF\n'; } > cut.sh
+$SH cut.sh
+## stdout:
+a
+F
+x
+EOFX
+y
+
+#### a script from a pipe that pauses mid-line
+{ printf 'echo a >'; sleep 0.2; printf ' p.out\ncat p.out\n'; } | $SH --posix /dev/stdin
+## skip: dash
+## stdout: a
+
+#### too many arguments is status 2
+printf 'for i in 1; do continue 1 2; done\necho $?\nf() { return 1 2; }\nf\necho $?\n' > m.sh
+$SH m.sh 2>/dev/null
+## skip: dash
+## stdout:
+2
+2
+
+#### a directory is not a script, whatever its name
+mkdir -p dd
+$SH dd 2>/dev/null
+echo st=$?
+## skip: dash
+## stdout: st=126
+
+#### the end-of-file here-document warning is printed once
+printf 'echo `cat <<E\nx`' > w.sh
+$SH w.sh 2>&1 | grep -c warning
+## skip: dash
+## stdout: 1

@@ -1403,7 +1403,7 @@ fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         },
         _ => {
             builtin_warning("return", "too many arguments");
-            return 1;
+            return 2;
         }
     };
     jobs.set_jump(Some(crate::jobs::Jump::Return(status)));
@@ -1980,7 +1980,7 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         },
         _ => {
             builtin_warning(name, "too many arguments");
-            return 1;
+            return 2;
         }
     };
     let count = count.min(jobs.loop_depth());
@@ -2010,7 +2010,7 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         },
         _ => {
             builtin_warning("exit", "too many arguments");
-            return 1;
+            return 2;
         }
     };
     let _ = std::io::Write::flush(&mut std::io::stdout());
