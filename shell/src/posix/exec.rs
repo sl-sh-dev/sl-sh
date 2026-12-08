@@ -124,6 +124,9 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
     if jobs.interactive() {
         crate::signals::take_interrupt();
     }
+    // And a stack check that fired before (parsing text that was too deep, which isn't run;
+    // classifying a line): it is about that, not this.
+    crate::stack::take_hit();
     let status = run_list(program, jobs);
     jobs.set_jump(None);
     status
