@@ -139,8 +139,11 @@ fn set_limit(opt: char, value: &str, hard: bool, soft: bool) -> Result<(), Strin
         current: if set_soft { new } else { current.current },
         max: if set_hard { new } else { current.max },
     };
-    Sys::set_rlimit(*rlimit, vals)
-        .map_err(|err| format!("{desc}: cannot modify limit: {}", crate::error_reason(&err)))
+    let set = Sys::set_rlimit(*rlimit, vals);
+    if matches!(rlimit, RLimit::StackSize) {
+        crate::stack::forget_end();
+    }
+    set.map_err(|err| format!("{desc}: cannot modify limit: {}", crate::error_reason(&err)))
 }
 
 /// ulimit [-SHa] [-bcdefiklmnqrstuvxPRT] [limit], as in bash.

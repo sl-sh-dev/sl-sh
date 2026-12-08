@@ -5,17 +5,11 @@
 //! jobs::MAX_NESTING limits recursion.
 
 use crate::platform::{Platform, Sys};
-use nix::libc;
 use std::cell::Cell;
 
 /// Stop going deeper with less than this left: a debug build's frames are large, and the
 /// furthest apart two checks are (arithmetic between two shell levels) takes about this much.
 const RESERVE: usize = 512 * 1024;
-
-/// With an unlimited stack size the main thread's stack grows down to the next mapping, but
-/// the kernel keeps a guard gap (Linux: 1 MB by default) above that, which systems don't
-/// count when they give the stack's end: keep this much more.
-const UNLIMITED_GAP: usize = 1024 * 1024;
 
 /// The error for nesting that goes too deep.
 pub const TOO_DEEP: &str = "nesting too deep";
@@ -47,7 +41,7 @@ fn near_end() -> bool {
     let low = LOW.with(|cell| match cell.get() {
         Some(low) => low,
         None => {
-            let low = lowest_usable();
+            let low = Sys::stack_lowest_address();
             cell.set(Some(low));
             low
         }
@@ -60,19 +54,9 @@ fn near_end() -> bool {
     sp.saturating_sub(low) < RESERVE
 }
 
-/// The lowest stack address to count on (0 if unknown).
-fn lowest_usable() -> usize {
-    let low = Sys::stack_lowest_address();
-    if low == 0 {
-        return 0;
-    }
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let unlimited = unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) } == 0
-        && limit.rlim_cur == libc::RLIM_INFINITY;
-    if unlimited { low + UNLIMITED_GAP } else { low }
+/// Look the stack's end up again (the stack size limit changed: `ulimit -s`).
+pub fn forget_end() {
+    LOW.with(|cell| cell.set(None));
 }
 
 #[cfg(test)]

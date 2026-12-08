@@ -50,7 +50,46 @@ pub(super) fn lowest_address() -> usize {
         let mut size = 0;
         let found = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
         libc::pthread_attr_destroy(&mut attr);
-        if found { addr as usize } else { 0 }
+        if !found {
+            return 0;
+        }
+        let low = addr as usize;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(low) = main_thread_low(low, low + size) {
+            return low;
+        }
+        low
+    }
+}
+
+/// Linux's main thread: its stack grows on demand up to the stack size limit.  glibc's
+/// attributes count that, but with no limit they go down to the next mapping: keep above the
+/// guard gap the kernel leaves there (256 pages: up to 16 MB with 64 KB pages).  musl's give
+/// only what is mapped so far: use the top less the limit (unknown, 0, with no limit).  None
+/// for other threads (their attributes are right).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn main_thread_low(low: usize, top: usize) -> Option<usize> {
+    const GUARD_GAP: usize = 16 << 20;
+    unsafe {
+        if libc::gettid() != libc::getpid() {
+            return None;
+        }
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_STACK, &mut limit) != 0 {
+            return None;
+        }
+        let unlimited = limit.rlim_cur == libc::RLIM_INFINITY;
+        Some(if cfg!(target_env = "musl") {
+            if unlimited {
+                0
+            } else {
+                top.saturating_sub(limit.rlim_cur as usize)
+            }
+        } else if unlimited {
+            low + GUARD_GAP
+        } else {
+            low
+        })
     }
 }
 
