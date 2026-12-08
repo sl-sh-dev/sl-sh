@@ -412,11 +412,113 @@ impl Display for Redirect {
             write!(f, "{fd}")?;
         }
         match self.op {
-            // The body is not part of the command line.
+            // The body is not part of the command line (see function_text).  A body that is
+            // all quoted text came from a quoted delimiter.
+            RedirOp::HereDoc | RedirOp::HereDocTabs if heredoc_quoted(&self.target) => {
+                write!(f, "{}'EOF'", self.op.text())
+            }
             RedirOp::HereDoc | RedirOp::HereDocTabs => write!(f, "{}EOF", self.op.text()),
             _ => write!(f, "{}{}", self.op.text(), self.target),
         }
     }
+}
+
+/// Is a here-document's body literal text (its delimiter was quoted)?
+fn heredoc_quoted(body: &Word) -> bool {
+    !body.0.is_empty()
+        && body
+            .0
+            .iter()
+            .all(|part| matches!(part, WordPart::Quoted(_)))
+}
+
+/// A here-document's body as written between its lines: literal text as it is; in an unquoted
+/// one, `$`, `` ` `` and `\` that were quoted get their backslash back.
+fn heredoc_text(body: &Word) -> String {
+    let quoted = heredoc_quoted(body);
+    // An unquoted body is kept as one "..." part.
+    let parts = match body.0.as_slice() {
+        [WordPart::DQuoted(parts)] => parts.as_slice(),
+        parts => parts,
+    };
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            WordPart::Lit(lit) => text.push_str(lit),
+            WordPart::Quoted(lit) if quoted => text.push_str(lit),
+            WordPart::Quoted(lit) => {
+                for ch in lit.chars() {
+                    if matches!(ch, '$' | '`' | '\\') {
+                        text.push('\\');
+                    }
+                    text.push(ch);
+                }
+            }
+            part => text.push_str(&part.to_string()),
+        }
+    }
+    text
+}
+
+/// The here-document bodies of a command, in the order Display writes their `<<` (inner
+/// commands before the command's own redirections).  Those inside `$(...)` are left out.
+fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) {
+    fn program<'a>(program: &'a Program, out: &mut Vec<&'a Word>) {
+        for item in &program.0 {
+            let pipelines =
+                std::iter::once(&item.and_or.first).chain(item.and_or.rest.iter().map(|(_, p)| p));
+            for pipeline in pipelines {
+                for command in &pipeline.commands {
+                    heredoc_bodies(command, out);
+                }
+            }
+        }
+    }
+    match &command.kind {
+        CommandKind::Simple { .. } | CommandKind::Arith(_) => {}
+        CommandKind::Subshell(body) | CommandKind::Group(body) => program(body, out),
+        CommandKind::If {
+            branches,
+            otherwise,
+        } => {
+            for (cond, body) in branches {
+                program(cond, out);
+                program(body, out);
+            }
+            if let Some(body) = otherwise {
+                program(body, out);
+            }
+        }
+        CommandKind::Loop { cond, body, .. } => {
+            program(cond, out);
+            program(body, out);
+        }
+        CommandKind::For { body, .. } | CommandKind::ArithFor { body, .. } => program(body, out),
+        CommandKind::Case { arms, .. } => arms.iter().for_each(|arm| program(&arm.body, out)),
+        CommandKind::FuncDef { body, .. } => heredoc_bodies(body, out),
+    }
+    for redirect in &command.redirects {
+        if matches!(redirect.op, RedirOp::HereDoc | RedirOp::HereDocTabs) {
+            out.push(&redirect.target);
+        }
+    }
+}
+
+/// A function's definition as shell text that reads back (for `type`): the definition, then
+/// its here-document bodies on the lines after it.
+pub fn function_text(name: &str, body: &Command) -> String {
+    let mut text = format!("{name}() {body}");
+    let mut bodies = Vec::new();
+    heredoc_bodies(body, &mut bodies);
+    for body in bodies {
+        text.push('\n');
+        text.push_str(&heredoc_text(body));
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("EOF");
+    }
+    text
 }
 
 impl Display for Word {

@@ -235,6 +235,9 @@ impl<'a> Fields<'a> {
                     return Err(format!("${name}: cannot assign in this way"));
                 }
                 let value = expand_text(word, self.jobs)?;
+                if self.jobs.is_readonly(name.as_ref()) {
+                    return Err(format!("{name}: readonly variable"));
+                }
                 crate::builtins::set_var(self.jobs, name.into(), value.clone().into());
                 self.result(&value, quoted);
             }

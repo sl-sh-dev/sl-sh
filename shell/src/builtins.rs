@@ -257,6 +257,11 @@ fn normalize_logical(path: &Path) -> PathBuf {
 /// the physical directory.  `...` is a slosh extension for `../..` (each extra dot goes up one
 /// more directory).
 pub fn cd(args: Vec<OsString>) -> i32 {
+    cd_in(args, None)
+}
+
+/// cd, checking (in the shell) that PWD and OLDPWD are not readonly.
+fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>) -> i32 {
     let mut physical = false;
     let mut options_done = false;
     let mut dir: Option<OsString> = None;
@@ -333,18 +338,20 @@ pub fn cd(args: Vec<OsString>) -> i32 {
         return 1;
     }
     let new_pwd = new_pwd.or_else(|| env::current_dir().ok());
-    unsafe {
-        if let Some(old_pwd) = old_pwd {
-            env::set_var("OLDPWD", old_pwd);
-        }
-        if let Some(new_pwd) = &new_pwd {
-            env::set_var("PWD", new_pwd);
+    let mut status = 0;
+    for (name, value) in [("OLDPWD", old_pwd), ("PWD", new_pwd.clone())] {
+        if let Some(value) = value {
+            if jobs.is_none_or(|jobs| writable(jobs, OsStr::new(name))) {
+                unsafe { env::set_var(name, value) };
+            } else {
+                status = 1;
+            }
         }
     }
     if print_dir && let Some(new_pwd) = new_pwd {
         outln!("{}", new_pwd.display());
     }
-    0
+    status
 }
 
 /// If path start with HOME then replace with ~.
@@ -467,17 +474,18 @@ fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// unset [-v|-f] NAME..., as in sh.  -f (functions) is accepted, but there are no functions yet.
 fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
-    let mut functions = false;
+    // None: neither -v nor -f (a variable, else a function, as bash).
+    let mut functions = None;
     let mut options_done = false;
     for arg in args {
         if !options_done {
             match arg.to_str() {
                 Some("-v") => {
-                    functions = false;
+                    functions = Some(false);
                     continue;
                 }
                 Some("-f") => {
-                    functions = true;
+                    functions = Some(true);
                     continue;
                 }
                 Some("--") => {
@@ -492,9 +500,14 @@ fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 _ => options_done = true,
             }
         }
-        if functions {
-            jobs.remove_function(&arg.to_string_lossy());
-        } else if !arg.to_str().is_some_and(is_var_name) {
+        let name = arg.to_string_lossy();
+        let is_name = is_var_name(&name);
+        if functions == Some(true) {
+            jobs.remove_function(&name);
+        } else if !is_name && functions.is_none() && jobs.function(&name).is_some() {
+            // bash: a function named like git-clean.
+            jobs.remove_function(&name);
+        } else if !is_name {
             builtin_error(
                 "unset",
                 format!("`{}': not a valid identifier", arg.to_string_lossy()),
@@ -511,9 +524,13 @@ fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             unsafe {
                 env::remove_var(&arg);
             }
+            var_changed(jobs, &arg);
         } else {
-            // As bash: with no variable of that name, a function goes.
-            jobs.remove_function(&arg.to_string_lossy());
+            var_changed(jobs, &arg);
+            if functions.is_none() {
+                // As bash: with no variable of that name, a function goes.
+                jobs.remove_function(&name);
+            }
         }
     }
     status
@@ -617,7 +634,7 @@ fn readonly(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             status = 1;
             continue;
         }
-        jobs.set_readonly(name.to_os_string());
+        jobs.set_readonly(name.to_os_string(), true);
     }
     status
 }
@@ -807,6 +824,13 @@ fn split_read(line: &[(u8, bool)], ifs: &[u8], count: usize) -> Vec<Vec<u8>> {
 /// next argument's index.  Status 1 at the end of the options.  An optstring starting with `:`
 /// reports errors in name and OPTARG instead of on stderr.
 fn getopts(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    // Set when a variable can't be set (readonly): status 2, as bash and dash.
+    let failed = std::cell::Cell::new(false);
+    let status = getopts_inner(args, jobs, &failed);
+    if failed.get() { 2 } else { status }
+}
+
+fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<bool>) -> i32 {
     let args: Vec<String> = args
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -836,15 +860,22 @@ fn getopts(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let silent = optstring.starts_with(':');
     let mut optind = optind;
     let set = |jobs: &mut Jobs, var: &str, value: &str| {
-        set_var(jobs, var.into(), value.into());
+        if set_var(jobs, var.into(), value.into()) != 0 {
+            failed.set(true);
+        }
     };
     let unset = |jobs: &mut Jobs, var: &str| {
+        // A readonly OPTARG stays (bash says so, and getopts still succeeds).
+        if !writable(jobs, OsStr::new(var)) {
+            return;
+        }
         jobs.remove_local_var(OsStr::new(var));
         unsafe { env::remove_var(var) };
     };
     let finish = |jobs: &mut Jobs, optind: usize, char_at: usize| {
+        // OPTIND first: setting it starts getopts over (see var_changed).
+        set(jobs, "OPTIND", &optind.to_string());
         jobs.set_getopts_place((optind, char_at));
-        set_var(jobs, "OPTIND".into(), optind.to_string().into());
     };
     let word: Vec<char> = words
         .get(optind - 1)
@@ -866,7 +897,7 @@ fn getopts(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let Some(&opt) = word.get(char_at) else {
         // OPTIND was changed under us: start the next argument.
         finish(jobs, optind + 1, 0);
-        return getopts(args.iter().map(OsString::from).collect(), jobs);
+        return getopts_inner(args.iter().map(OsString::from).collect(), jobs, failed);
     };
     char_at += 1;
     if char_at >= word.len() {
@@ -930,6 +961,34 @@ pub(crate) fn save_var(jobs: &Jobs, name: &str) -> SavedVar {
             .get_local_var(OsStr::new(name))
             .map(OsStr::to_os_string),
         env: env::var_os(name),
+        readonly: jobs.is_readonly(OsStr::new(name)),
+        export_when_set: jobs.export_when_set(OsStr::new(name)),
+        getopts: (name == "OPTIND").then(|| jobs.getopts_place()),
+    }
+}
+
+/// Set a variable and export it (an assignment before a function call, so the commands the
+/// function runs see it, as in sh).
+pub(crate) fn set_exported(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
+    if !writable(jobs, &key) {
+        return 1;
+    }
+    if val.as_bytes().contains(&0) {
+        builtin_error(&key.to_string_lossy(), "a value can not contain a NUL byte");
+        return 1;
+    }
+    var_changed(jobs, &key);
+    jobs.remove_local_var(&key);
+    unsafe { env::set_var(key, val) };
+    0
+}
+
+/// A variable was set or unset: forget what depended on its old value.
+fn var_changed(jobs: &mut Jobs, name: &OsStr) {
+    jobs.set_export_when_set(name.to_os_string(), false);
+    if name == "OPTIND" {
+        // getopts starts over (at the start of an argument).
+        jobs.set_getopts_place((0, 0));
     }
 }
 
@@ -944,6 +1003,11 @@ pub(crate) fn restore_var(jobs: &mut Jobs, saved: SavedVar) {
     match saved.env {
         Some(value) => unsafe { env::set_var(&saved.name, value) },
         None => unsafe { env::remove_var(&saved.name) },
+    }
+    jobs.set_readonly(saved.name.clone(), saved.readonly);
+    jobs.set_export_when_set(saved.name.clone(), saved.export_when_set);
+    if let Some(place) = saved.getopts {
+        jobs.set_getopts_place(place);
     }
 }
 
@@ -968,6 +1032,8 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     };
     let first = first.to_string_lossy();
     let skip = match &*first {
+        // set - and set + alone change nothing.
+        "-" | "+" if args.len() == 1 => return 0,
         "--" | "-" => 1,
         opt if opt.len() > 1 && (opt.starts_with('-') || opt.starts_with('+')) => {
             builtin_error("set", format!("{opt}: options are not supported yet"));
@@ -987,8 +1053,12 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 fn shift(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let n = match args.as_slice() {
         [] => 1,
-        [arg] => match arg.to_string_lossy().parse::<usize>() {
-            Ok(n) => n,
+        [arg] => match arg.to_string_lossy().parse::<i64>() {
+            Ok(n) if n < 0 => {
+                builtin_error("shift", format!("{n}: shift count out of range"));
+                return 1;
+            }
+            Ok(n) => n as usize,
             Err(_) => {
                 builtin_error(
                     "shift",
@@ -1052,7 +1122,9 @@ fn find_command(name: &str, jobs: &Jobs, all: bool) -> Vec<Found> {
         found.push(Found::Keyword);
     }
     if let Some(body) = jobs.function(name) {
-        found.push(Found::Function(body.to_string()));
+        found.push(Found::Function(crate::posix::ast::function_text(
+            name, &body,
+        )));
     }
     if BUILTIN_NAMES.contains(&name) {
         found.push(Found::Builtin {
@@ -1113,7 +1185,7 @@ fn describe(name: &str, found: &Found, verbose: bool) {
         (Found::Alias(text), true) => outln!("{name} is aliased to `{text}'"),
         (Found::Alias(text), false) => outln!("alias {name}={}", sh_quote(text)),
         (Found::Keyword, true) => outln!("{name} is a shell keyword"),
-        (Found::Function(body), true) => outln!("{name} is a function\n{body}"),
+        (Found::Function(text), true) => outln!("{name} is a function\n{text}"),
         (Found::Builtin { special: true }, true) => outln!("{name} is a special shell builtin"),
         (Found::Builtin { .. }, true) => outln!("{name} is a shell builtin"),
         (Found::File(path), true) => outln!("{name} is {}", path.display()),
@@ -1298,8 +1370,12 @@ fn local(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 set_var(jobs, name.into(), value.into());
             }
             None => {
+                // An exported variable stays exported: unset now, exported when set.
+                let exported = env::var_os(name).is_some();
                 jobs.remove_local_var(OsStr::new(name));
                 unsafe { env::remove_var(name) };
+                var_changed(jobs, OsStr::new(name));
+                jobs.set_export_when_set(name.into(), exported);
             }
         }
     }
@@ -1319,7 +1395,10 @@ pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
         );
         return 1;
     }
-    if env::var_os(&key).is_some() {
+    let export = jobs.export_when_set(&key);
+    var_changed(jobs, &key);
+    if export || env::var_os(&key).is_some() {
+        jobs.remove_local_var(&key);
         unsafe {
             env::set_var(key, val);
         }
@@ -1732,7 +1811,7 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         "break" | "continue" => loop_jump(&name.to_string_lossy(), args.collect(), jobs),
         "return" => return_builtin(args.collect(), jobs),
         "local" => local(args.collect(), jobs),
-        "cd" => cd(args.collect()),
+        "cd" => cd_in(args.collect(), Some(jobs)),
         "fg" => fg(args.collect(), jobs),
         "bg" => bg(args.collect(), jobs),
         "jobs" => jobs_builtin(args.collect(), jobs),
@@ -1751,6 +1830,23 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         "readonly" => readonly(args.collect(), jobs),
         "read" => read(args.collect(), jobs),
         "getopts" => getopts(args.collect(), jobs),
+        // builtin name args: run the built-in even if a function has its name.
+        "builtin" => match args.next() {
+            None => 0,
+            Some(name)
+                if name != "builtin" && BUILTIN_NAMES.contains(&&*name.to_string_lossy()) =>
+            {
+                let argv: Vec<OsString> = std::iter::once(name).chain(args).collect();
+                run_builtin(&argv, jobs).unwrap_or(0)
+            }
+            Some(name) => {
+                builtin_error(
+                    "builtin",
+                    format!("{}: not a shell builtin", name.to_string_lossy()),
+                );
+                1
+            }
+        },
         "test" | "[" => {
             let args: Vec<OsString> = args.collect();
             crate::test_builtin::test(&name.to_string_lossy(), &args, jobs)
@@ -1845,10 +1941,10 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// The names of the shell's built-in commands (the ones run_builtin runs).
 pub const BUILTIN_NAMES: &[&str] = &[
-    ".", ":", "[", "alias", "bg", "break", "cd", "command", "continue", "eval", "exec", "exit",
-    "export", "false", "fg", "getopts", "jobs", "kill", "local", "read", "readonly", "return",
-    "set", "shift", "source", "test", "true", "type", "ulimit", "umask", "unalias", "unset",
-    "wait",
+    ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "eval", "exec",
+    "exit", "export", "false", "fg", "getopts", "jobs", "kill", "local", "read", "readonly",
+    "return", "set", "shift", "source", "test", "true", "type", "ulimit", "umask", "unalias",
+    "unset", "wait",
 ];
 
 /// POSIX's special built-ins (2.14), which a function can't replace.

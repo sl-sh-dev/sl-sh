@@ -60,6 +60,15 @@ fn shell_variable(name: &str) -> bool {
     crate::SHELL_ENV.with(|jobs| posix::expand::param_value(&jobs.borrow(), name).is_some())
 }
 
+/// True if name runs something in the shell: a shell function, a built-in or a program.
+fn shell_command(name: &str) -> bool {
+    shell::builtins::is_command(name)
+        || crate::SHELL_ENV.with(|jobs| {
+            jobs.try_borrow()
+                .is_ok_and(|jobs| jobs.function(name).is_some())
+        })
+}
+
 /// True if head (the first item of a list) names a special form or a macro.
 fn special_or_macro(env: &SloshVm, head: Value) -> bool {
     let (Value::Symbol(i) | Value::Special(i)) = head else {
@@ -262,7 +271,7 @@ pub fn input_complete(text: &str) -> bool {
         // A ; in a subshell or $(...) reads as a Lisp comment, so check the shell too.
         lisp_balanced(trimmed)
             || (posix::completeness(trimmed) == Completeness::Complete
-                && shell::builtins::is_command(first_word(trimmed)))
+                && shell_command(first_word(trimmed)))
             // A complete (( )) line (even an invalid one: running shows the error).
             || posix::arith_command_start(trimmed).is_some()
     } else {

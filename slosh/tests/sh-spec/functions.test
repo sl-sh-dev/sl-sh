@@ -181,3 +181,65 @@ unset() { echo no; }
 ## skip: dash
 ## status: nonzero
 ## stderr: nonempty
+
+#### deep recursion is an error that stops the command, not a crash
+f() { f; }
+f; echo not reached
+echo next command
+## skip: bash dash
+## stdout: next command
+## stderr: nonempty
+
+#### recursion within the limit
+f() { n=$((n + 1)); [ $n -lt 300 ] && f; }
+f
+echo $n
+## stdout: 300
+
+#### an assignment before a function call is exported to what it runs
+f() { sh -c 'echo env:$x'; }
+x=1 f
+echo "[$x]"
+## stdout:
+env:1
+[]
+
+#### readonly on a local variable goes with it
+x=1
+f() { local x=5; readonly x; }
+f
+x=3
+echo $x
+## stdout: 3
+
+#### local without a value keeps the export attribute
+export x=1
+f() { local x; x=3; sh -c 'echo ${x-unset}'; }
+f
+echo $x
+## skip: dash
+## stdout:
+3
+1
+
+#### type prints a function that reads back, here-documents too
+f() {
+  cat <<EOF
+hi $1
+EOF
+}
+type f | tail -n +2 > def.sh
+unset -f f
+. ./def.sh
+f there
+## skip: dash
+## stdout: hi there
+
+#### builtin runs the built-in under a function of the same name (bash)
+cd() { builtin cd "$@" && echo wrapped; }
+cd /
+pwd
+## skip: dash
+## stdout:
+wrapped
+/

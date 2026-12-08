@@ -312,6 +312,10 @@ pub struct Jobs {
     sourcing: usize,
     /// Variables made readonly.
     readonly: HashSet<OsString>,
+    /// Exported variables a `local` without a value unset: setting one exports it again.
+    export_when_set: HashSet<OsString>,
+    /// Function calls, `.`, `eval` and compound commands running (see MAX_NESTING).
+    nesting: usize,
     /// getopts' place: the OPTIND it last set and the char in that argument it is at (0 to
     /// start a new argument).
     getopts: (usize, usize),
@@ -324,7 +328,17 @@ pub struct SavedVar {
     pub name: OsString,
     pub local: Option<OsString>,
     pub env: Option<OsString>,
+    pub readonly: bool,
+    /// Waiting to be exported when set (see Jobs::export_when_set).
+    pub export_when_set: bool,
+    /// For OPTIND: getopts' place, which goes with it.
+    pub getopts: Option<(usize, usize)>,
 }
+
+/// How deeply function calls, `.`, `eval` and compound commands can nest, so deep recursion
+/// is an error and not a stack overflow (each level takes several stack frames; a debug build
+/// overflows the 8 MB main stack at about 2000).
+pub const MAX_NESTING: usize = 1000;
 
 /// A jump out of the commands being run: the rest of each list is skipped until a loop (for
 /// break and continue) or the top level takes it.
@@ -338,6 +352,8 @@ pub enum Jump {
     Interrupt,
     /// `return n`: leave the function (or `.` file) running, with status n.
     Return(i32),
+    /// An error that stops everything up to the top level (too deep nesting).
+    Abort,
 }
 
 impl Jobs {
@@ -370,6 +386,8 @@ impl Jobs {
             frames: Vec::new(),
             sourcing: 0,
             readonly: HashSet::new(),
+            export_when_set: HashSet::new(),
+            nesting: 0,
             getopts: (1, 0),
         }
     }
@@ -439,9 +457,46 @@ impl Jobs {
         self.readonly.contains(name)
     }
 
-    /// Make a variable readonly.
-    pub fn set_readonly(&mut self, name: OsString) {
-        self.readonly.insert(name);
+    /// Make a variable readonly (or not, when a function's local one goes).
+    pub fn set_readonly(&mut self, name: OsString, readonly: bool) {
+        if readonly {
+            self.readonly.insert(name);
+        } else {
+            self.readonly.remove(&name);
+        }
+    }
+
+    /// Mark (or unmark) a variable to be exported the next time it is set.
+    pub fn set_export_when_set(&mut self, name: OsString, export: bool) {
+        if export {
+            self.export_when_set.insert(name);
+        } else {
+            self.export_when_set.remove(&name);
+        }
+    }
+
+    /// Is the variable waiting to be exported when set?
+    pub fn export_when_set(&self, name: &OsStr) -> bool {
+        self.export_when_set.contains(name)
+    }
+
+    /// Go one level deeper (see MAX_NESTING): false (after an error message) if that is too
+    /// deep.  Each true must be matched by leave().
+    pub fn enter(&mut self, what: &str) -> bool {
+        if self.nesting >= MAX_NESTING {
+            errln!(
+                "{}: {what}: maximum nesting level exceeded ({MAX_NESTING})",
+                crate::shell_name()
+            );
+            self.jump = Some(Jump::Abort);
+            return false;
+        }
+        self.nesting += 1;
+        true
+    }
+
+    pub fn leave(&mut self) {
+        self.nesting = self.nesting.saturating_sub(1);
     }
 
     /// The readonly variables, sorted.
@@ -855,13 +910,13 @@ impl Jobs {
         }
     }
 
-    /// Set a local var into key.
-    /// Will overwrite an existing value.
     /// The shell (unexported) variables.
     pub fn local_vars(&self) -> impl Iterator<Item = (&OsString, &OsString)> {
         self.local_vars.iter()
     }
 
+    /// Set a local var into key.
+    /// Will overwrite an existing value.
     pub fn set_local_var(&mut self, key: OsString, val: OsString) {
         self.local_vars.insert(key, val);
     }

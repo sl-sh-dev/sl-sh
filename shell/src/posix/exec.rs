@@ -36,7 +36,12 @@ pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
         parse(text, &|name| jobs.get_alias(name))
     };
     match program {
-        Ok(program) => run_list(&program, jobs),
+        Ok(_) if !jobs.enter("eval") => 1,
+        Ok(program) => {
+            let status = run_list(&program, jobs);
+            jobs.leave();
+            status
+        }
         Err(err) => {
             report(err);
             2
@@ -74,10 +79,14 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
             return 2;
         }
     };
+    if !jobs.enter(name) {
+        return 1;
+    }
     let old_args = (!args.is_empty()).then(|| jobs.replace_positional(args));
     jobs.set_sourcing(true);
     let mut status = run_list(&program, jobs);
     jobs.set_sourcing(false);
+    jobs.leave();
     // Functions called in the file take their own returns: this one is the file's.
     if let Some(Jump::Return(n)) = jobs.jump() {
         jobs.set_jump(None);
@@ -378,7 +387,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     } else if let Some(function) = jobs.function(&name).filter(|_| !no_functions) {
         call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::BUILTIN_NAMES.contains(&&*name) {
-        run_builtin_here(argv, assigns, &command.redirects, jobs)
+        run_builtin_here(argv, assigns, &command.redirects, jobs, no_functions)
     } else {
         fork_and_wait(command, jobs, |jobs| {
             exec_simple(argv, assigns, &command.redirects, jobs, no_functions)
@@ -420,21 +429,6 @@ fn exec_builtin(
         Some(first) if first == "--" => &args[1..],
         _ => args,
     };
-    for assign in assigns {
-        let value = match expand_text(&assign.value, jobs) {
-            Ok(value) => value,
-            Err(err) => return expansion_failed(err, jobs),
-        };
-        if args.is_empty() {
-            if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
-                return 1;
-            }
-        } else if builtins::writable(jobs, assign.name.as_ref()) {
-            unsafe { env::set_var(&assign.name, value) };
-        } else {
-            return 1;
-        }
-    }
     // The shell's own fds (the line editor's terminal, saved copies, files Lisp opened) are
     // close-on-exec; fds the user opened (exec 3>file) and inherited ones are not.  Replacing
     // or closing one of the shell's for good would break it (Enter would read a closed fd).
@@ -445,17 +439,39 @@ fn exec_builtin(
             return report(format!("exec: {fd}: file descriptor in use by the shell"));
         }
     }
-    if let Err(err) = apply_redirects(redirects, jobs, None) {
-        return report(err);
+    for assign in assigns {
+        let value = match expand_text(&assign.value, jobs) {
+            Ok(value) => value,
+            Err(err) => return expansion_failed(err, jobs),
+        };
+        let set = if args.is_empty() {
+            builtins::set_var(jobs, assign.name.clone().into(), value.into())
+        } else {
+            builtins::set_exported(jobs, assign.name.clone().into(), value.into())
+        };
+        if set != 0 {
+            return 1;
+        }
     }
     if args.is_empty() {
-        return jobs.take_subst_status().unwrap_or(0);
+        // The redirections stay.
+        return match apply_redirects(redirects, jobs, None) {
+            Ok(()) => jobs.take_subst_status().unwrap_or(0),
+            Err(err) => report(err),
+        };
+    }
+    // For the command; undone if it can't be run (an interactive shell goes on).
+    let mut saved = Vec::new();
+    if let Err(err) = apply_redirects(redirects, jobs, Some(&mut saved)) {
+        restore_fds(saved);
+        return report(err);
     }
     let _ = io::stdout().flush();
     let status = Sys::exec_shell(args);
     if !jobs.interactive() {
         std::process::exit(status);
     }
+    restore_fds(saved);
     status
 }
 
@@ -501,6 +517,27 @@ fn run_compound_here(command: &Command, jobs: &mut Jobs) -> i32 {
 
 /// Run the commands of a compound command (2.9.4), without its redirections.
 fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
+    let what = match kind {
+        CommandKind::Subshell(_) => "(",
+        CommandKind::Group(_) => "{",
+        CommandKind::If { .. } => "if",
+        CommandKind::Loop { until: true, .. } => "until",
+        CommandKind::Loop { .. } => "while",
+        CommandKind::For { .. } | CommandKind::ArithFor { .. } => "for",
+        CommandKind::Case { .. } => "case",
+        _ => "",
+    };
+    if !what.is_empty() && !jobs.enter(what) {
+        return 1;
+    }
+    let status = run_compound_kind(kind, jobs);
+    if !what.is_empty() {
+        jobs.leave();
+    }
+    status
+}
+
+fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
     let result = match kind {
         CommandKind::Simple { .. } => unreachable!("not a compound command"),
         CommandKind::Subshell(program) | CommandKind::Group(program) => Ok(run_list(program, jobs)),
@@ -569,7 +606,7 @@ fn run_loop(jobs: &mut Jobs, mut pass: impl FnMut(&mut Jobs) -> Option<i32>) -> 
                 break;
             }
             Some(Jump::Continue(_)) => jobs.set_jump(None),
-            Some(Jump::Interrupt | Jump::Return(_)) => break,
+            Some(Jump::Interrupt | Jump::Return(_) | Jump::Abort) => break,
         }
     }
     jobs.set_in_loop(false);
@@ -595,13 +632,16 @@ fn run_for(
         None => jobs.positional().iter().map(OsString::from).collect(),
     };
     let mut values = values.into_iter();
-    Ok(run_loop(jobs, |jobs| {
+    let mut failed = false;
+    let status = run_loop(jobs, |jobs| {
         let value = values.next()?;
         if builtins::set_var(jobs, name.into(), value) != 0 {
+            failed = true;
             return None;
         }
         Some(run_list(body, jobs))
-    }))
+    });
+    Ok(if failed { 1 } else { status })
 }
 
 /// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
@@ -631,7 +671,7 @@ fn call_function(
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
             old_vars.push(builtins::save_var(jobs, &assign.name));
-            if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
+            if builtins::set_exported(jobs, assign.name.clone().into(), value.into()) != 0 {
                 return Ok(false);
             }
         }
@@ -640,6 +680,7 @@ fn call_function(
     };
     let status = match set_up(jobs) {
         Ok(false) => 1,
+        Ok(true) if !jobs.enter(&argv[0].to_string_lossy()) => 1,
         Ok(true) => {
             let args = argv[1..]
                 .iter()
@@ -659,6 +700,7 @@ fn call_function(
             }
             jobs.replace_loop_depth(old_loops);
             jobs.replace_positional(old_args);
+            jobs.leave();
             status
         }
         Err(err) => expansion_failed(err, jobs),
@@ -793,8 +835,11 @@ fn run_builtin_here(
     assigns: &[Assign],
     redirects: &[Redirect],
     jobs: &mut Jobs,
+    after_command: bool,
 ) -> i32 {
-    let special = builtins::POSIX_SPECIAL_BUILTINS.contains(&&*argv[0].to_string_lossy());
+    // `command` takes a special built-in's special properties away (POSIX 2.14).
+    let special =
+        !after_command && builtins::POSIX_SPECIAL_BUILTINS.contains(&&*argv[0].to_string_lossy());
     let mut old_env = Vec::new();
     let mut saved = Vec::new();
     let mut run = |jobs: &mut Jobs| {

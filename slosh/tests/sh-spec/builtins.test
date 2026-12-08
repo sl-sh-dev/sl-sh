@@ -589,3 +589,64 @@ not
 2
 2
 2
+
+#### test: ! applies to the next term with five or more arguments
+[ ! -f / -o -d / ]; echo $?
+[ ! -e /no/such -a -e /no/such2 ]; echo $?
+## stdout:
+0
+1
+
+#### getopts starts over when OPTIND is set, even to the same value
+getopts ab o -ab
+OPTIND=1
+getopts xy o -xy
+echo $o
+## stdout: x
+
+#### a local OPTIND in a function keeps the caller's place
+set -- -ab
+getopts ab o; echo $o
+f() { local OPTIND=1 o; getopts c o -c; echo f$o; }
+f
+getopts ab o; echo $o
+## skip: dash
+## stdout:
+a
+fc
+b
+
+#### command takes a special built-in's special properties away
+x=1 command :
+echo ${x-unset}
+## stdout: unset
+
+#### unset -v leaves functions alone; unset removes a function with any name (bash)
+f() { echo one; }
+unset -v f
+f
+git-clean() { echo gc; }
+unset git-clean
+git-clean 2>/dev/null || echo gone
+## skip: dash
+## stdout:
+one
+gone
+
+#### set - and set + alone keep the parameters
+set -- a b
+set -
+echo $# $1
+set +
+echo $#
+## stdout:
+2 a
+2
+
+#### a readonly variable as a for variable or in ${x:=}
+readonly x=1
+for x in a; do echo in; done
+echo st=$?
+## skip: bash dash
+## stdout: st=1
+## stderr: nonempty

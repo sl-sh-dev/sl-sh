@@ -140,7 +140,10 @@ Shell commands follow POSIX sh, with a few bash extensions:
   arguments as `$1`...; `return [n]` leaves it and `local x[=value]` makes a variable local
   to the call (without a value it starts unset, as in bash). `break` in a function doesn't
   leave a loop in the caller. `unset -f name` removes one. A POSIX special built-in
-  (`exit`, `set`, `eval`...) can't be redefined, as in bash's POSIX mode.
+  (`exit`, `set`, `eval`...) can't be redefined, as in bash's POSIX mode. `builtin cd`
+  runs the built-in from a function named `cd`. Function calls, `.`, `eval` and compound
+  commands can nest 1000 deep: deeper (endless recursion) is an error that stops the
+  command, where bash crashes.
 - **Script built-ins:** `set -- args` (and `set args`) sets the positional parameters, and
   `set` alone lists the variables; `shift [n]`; `eval`; `. file [args]` and `source`
   (a name without `/` is looked for on `PATH`, then in the current directory; `return`

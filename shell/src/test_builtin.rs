@@ -66,12 +66,15 @@ fn eval(args: &[&OsStr], jobs: &Jobs) -> Result<bool> {
         [a, op, b] if binary_op(op) => binary(a, op, b),
         [a, op, b] if is(op, "-a") => Ok(!a.is_empty() && !b.is_empty()),
         [a, op, b] if is(op, "-o") => Ok(!a.is_empty() || !b.is_empty()),
-        [bang, rest @ ..] if is(bang, "!") => eval(rest, jobs).map(|value| !value),
+        // Three and four arguments: a leading ! negates the rest (POSIX); five or more go to
+        // the parser, where ! binds only to the next term.
+        [bang, a, b] if is(bang, "!") => eval(&[a, b], jobs).map(|value| !value),
         [open, arg, close] if is(open, "(") && is(close, ")") => Ok(!arg.is_empty()),
         [_, op, _] => Err(format!(
             "{}: binary operator expected",
             op.to_string_lossy()
         )),
+        [bang, a, b, c] if is(bang, "!") => eval(&[a, b, c], jobs).map(|value| !value),
         [open, a, b, close] if is(open, "(") && is(close, ")") => eval(&[a, b], jobs),
         _ => {
             let mut parser = Parser { args, pos: 0, jobs };
@@ -287,6 +290,10 @@ mod tests {
         assert_eq!(run(&["!", "(", "a", "=", "b", ")", "-a", "x"]), 0);
         assert_eq!(run(&["a", "b", "c", "d", "e"]), 2);
         assert_eq!(run(&["(", "a", "=", "a", "-a", "b"]), 2);
+        // ! binds to the next term only.
+        assert_eq!(run(&["!", "-f", "/", "-o", "-d", "/"]), 0);
+        assert_eq!(run(&["!", "-e", "/no/such", "-a", "-e", "/no/such2"]), 1);
+        assert_eq!(run(&["!", "(", "x", ")", "-o", "x"]), 0);
     }
 
     #[test]
