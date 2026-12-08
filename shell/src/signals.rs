@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use nix::{
     libc,
@@ -100,6 +100,61 @@ pub fn save_startup_signals() {
             ENTRY_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
             STARTUP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
         }
+    }
+    forward_sent_faults();
+}
+
+/// The handlers the Rust runtime set for SIGSEGV and SIGBUS (to report a stack overflow), by
+/// index in FAULT_SIGNALS; 0 if none.
+static FAULT_HANDLERS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+const FAULT_SIGNALS: [libc::c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
+
+/// The Rust runtime catches SIGSEGV and SIGBUS (to report a stack overflow), so `kill -s SEGV
+/// $$` would do nothing: put a handler in front of its handler that then gives the signal its
+/// default action, as any program gets.
+fn forward_sent_faults() {
+    for (i, &sig) in FAULT_SIGNALS.iter().enumerate() {
+        let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } != 0
+            || old.sa_sigaction == libc::SIG_DFL
+            || old.sa_sigaction == libc::SIG_IGN
+            || old.sa_flags & libc::SA_SIGINFO == 0
+        {
+            continue;
+        }
+        FAULT_HANDLERS[i].store(old.sa_sigaction, Ordering::Relaxed);
+        let mut new = old;
+        new.sa_sigaction = forward_fault as *const () as usize;
+        // Safety: new is a valid action whose handler only uses async-signal-safe calls.
+        unsafe { libc::sigaction(sig, &new, std::ptr::null_mut()) };
+    }
+}
+
+/// Run the runtime's handler: for a stack overflow it reports it and aborts; otherwise it
+/// puts the default action back and returns.  Then raise the signal: one sent by a process
+/// (which wouldn't come again) ends the shell as it would any program, and a real fault ends
+/// it the same way (the signal is blocked here, so it comes as the handler returns).
+extern "C" fn forward_fault(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    context: *mut libc::c_void,
+) {
+    let handler = FAULT_SIGNALS
+        .iter()
+        .position(|&fault_sig| fault_sig == sig)
+        .map_or(0, |i| FAULT_HANDLERS[i].load(Ordering::Relaxed));
+    if handler != 0 {
+        // Safety: it was installed as an SA_SIGINFO handler (checked in forward_sent_faults).
+        let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+            unsafe { std::mem::transmute(handler) };
+        handler(sig, info, context);
+    }
+    // Safety: sigaction and raise are async-signal-safe.
+    unsafe {
+        let mut default = std::mem::zeroed::<libc::sigaction>();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigaction(sig, &default, std::ptr::null_mut());
+        libc::raise(sig);
     }
 }
 

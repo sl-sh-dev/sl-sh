@@ -430,6 +430,10 @@ impl Platform for Sys {
     fn set_umask(umask: mode_t) -> Result<(), Error> {
         umask::set_umask(umask)
     }
+
+    fn umask_symbolic(mask: mode_t) -> String {
+        umask::symbolic(mask)
+    }
 }
 
 /// Process ID for the target platform.

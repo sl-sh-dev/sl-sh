@@ -699,14 +699,18 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     // A command that is only assignments and redirections exits with the status of its last
     // command substitution ($(false) alone is 1).
     jobs.take_subst_status();
-    let argv = match expand_words(words, jobs) {
+    let argv = match expand_command_words(words, jobs) {
         Ok(argv) => argv,
         Err(err) => return expansion_failed(err, jobs),
     };
     if interrupted(jobs) {
         return 128 + libc::SIGINT;
     }
-    let (skip, no_functions) = command_prefix(&argv);
+    // command is a regular built-in: a function can replace it.
+    let (skip, no_functions) = match argv.first() {
+        Some(name) if name == "command" && jobs.function("command").is_some() => (0, false),
+        _ => command_prefix(&argv),
+    };
     let words = &argv[..];
     let argv = &argv[skip..];
     let Some(name) = argv.first() else {
@@ -740,6 +744,31 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
             })
         }
     }
+}
+
+/// A simple command's words expanded into its arguments.  After a declaration utility (export,
+/// readonly, local; also after `command`), an argument written NAME=value is expanded as an
+/// assignment's value is: not split or globbed (POSIX 2.9.1.1).
+fn expand_command_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, String> {
+    let declaration = words
+        .iter()
+        .find(|word| word.as_literal() != Some("command"))
+        .and_then(Word::as_literal)
+        .is_some_and(|name| matches!(name, "export" | "readonly" | "local"));
+    if !declaration {
+        return expand_words(words, jobs);
+    }
+    let mut argv = Vec::new();
+    for word in words {
+        match super::parse::assignment(word) {
+            Some(assign) => {
+                let value = expand_text(&assign.value, jobs)?;
+                argv.push(format!("{}={value}", assign.name).into());
+            }
+            None => argv.extend(expand_words(std::slice::from_ref(word), jobs)?),
+        }
+    }
+    Ok(argv)
 }
 
 /// The words of a `command name args` prefix (`command -p` too): how many to skip to reach

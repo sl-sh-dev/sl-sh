@@ -33,11 +33,14 @@ pub enum Opt {
     Pipefail,
     /// -o vi (accepted: the line editor always uses vi keys).
     Vi,
+    /// -o emacs (accepted, no effect; turns -o vi off, as the other way around).
+    Emacs,
 }
 
 /// Each option, its letter (if it has one) and its -o name, in `set -o`'s order.
 const OPTIONS: &[(Opt, Option<char>, &str)] = &[
     (Opt::Allexport, Some('a'), "allexport"),
+    (Opt::Emacs, None, "emacs"),
     (Opt::Errexit, Some('e'), "errexit"),
     (Opt::Hashall, Some('h'), "hashall"),
     (Opt::Ignoreeof, None, "ignoreeof"),

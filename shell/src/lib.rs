@@ -22,6 +22,7 @@ pub mod jobs;
 pub mod options;
 pub mod platform;
 pub mod posix;
+mod printf;
 pub mod run;
 pub mod signals;
 pub mod stack;

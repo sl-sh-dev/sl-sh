@@ -114,6 +114,8 @@ pub trait Platform {
     fn get_and_clear_umask() -> mode_t;
     /// Set current umask to umask.
     fn set_umask(umask: mode_t) -> Result<(), io::Error>;
+    /// The mask as `umask -S` writes it: the permissions it allows (`u=rwx,g=rx,o=rx`).
+    fn umask_symbolic(umask: mode_t) -> String;
     /// Convert mode to the octal string umask format.
     fn to_octal_string(mode: mode_t) -> Result<String, io::Error> {
         let mut octal = format!("{:o}", mode);

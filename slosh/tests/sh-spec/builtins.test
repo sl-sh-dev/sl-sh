@@ -788,3 +788,182 @@ st=1
 printf 'alias 3=:\n3\\\n>/dev/null echo out\n' > al.sh
 $SH al.sh
 ## stdout: out
+
+#### umask: octal, symbolic, -S
+umask 022; umask
+umask -S
+umask u=rwx,g=rx,o=; umask
+umask g+w; umask
+umask a-x; umask -S
+umask 0777; umask o+r,u=rw; umask -S
+## stdout:
+0022
+u=rwx,g=rx,o=rx
+0027
+0007
+u=rw,g=rw,o=
+u=rw,g=,o=r
+
+#### umask: a bad mode is an error
+umask 022
+umask 9 2>/dev/null; [ $? -ne 0 ] && echo failed
+umask u+q 2>/dev/null; [ $? -ne 0 ] && echo failed
+umask
+## stdout:
+failed
+failed
+0022
+
+#### cd: CDPATH, -, and an empty operand
+mkdir -p base/sub other
+CDPATH=$PWD/base
+cd sub >/dev/null; echo "${PWD##*/}"
+cd "$OLDPWD"
+cd - >/dev/null; echo "${PWD##*/}"
+cd '' 2>/dev/null; echo "st=$?"
+# dash's cd '' goes to $HOME.
+## skip: dash
+## stdout:
+sub
+sub
+st=1
+
+#### cd: .. after a name that isn't a directory
+mkdir d; : > d/f
+cd d/f/.. 2>/dev/null; echo "st=$?"
+cd d/../d; echo "${PWD##*/}"
+# dash removes d/f/.. as text.
+## skip: dash
+## stdout:
+st=1
+d
+
+#### pwd -L and -P
+mkdir real
+ln -s real link
+cd link
+pwd -L | sed 's|.*/||'
+pwd -P | sed 's|.*/||'
+cd -P .; echo "${PWD##*/}"
+## stdout:
+link
+real
+real
+
+#### times writes two lines
+times | wc -l | tr -d ' '
+## stdout: 2
+
+#### hash remembers programs; -r and $PATH forget them
+hash cat; hash | grep -c cat
+hash -r; hash | wc -l | tr -d ' '
+hash cat; PATH=$PATH; hash | wc -l | tr -d ' '
+hash no_such_command_here 2>/dev/null; echo "st=$?"
+## stdout:
+1
+0
+0
+st=1
+
+#### export, readonly and local values are not split or globbed
+: > f1; : > f2
+a="x  *  y"
+export A=$a; echo "[$A]"
+readonly R=$a; echo "[$R]"
+f() { local L=$a; echo "[$L]"; }; f
+command export C=$a; echo "[$C]"
+## stdout:
+[x  *  y]
+[x  *  y]
+[x  *  y]
+[x  *  y]
+
+#### a function named command replaces the built-in
+command() { echo "function: $*"; }
+command echo hi
+## stdout: function: echo hi
+
+#### kill -s SEGV ends the shell
+printf 'kill -s SEGV $$\necho survived\n' > k.sh
+$SH k.sh; echo "st=$?"
+## stdout: st=139
+
+#### kill -l 0 is EXIT
+kill -l 0
+# dash has no EXIT here.
+## skip: dash
+## stdout: EXIT
+
+#### set - turns -x and -v off
+set -x; set -; echo "[$-]" | tr -d 'hBimc'
+## stdout: []
+
+#### set -o emacs and vi are accepted, one at a time
+set -o emacs; set -o | grep -E '^(emacs|vi) ' | tr -s ' \t' ' '
+set -o vi; set -o | grep -E '^(emacs|vi) ' | tr -s ' \t' ' '
+# dash names the options differently.
+## skip: dash bash
+## stdout:
+emacs on
+vi off
+emacs off
+vi on
+
+#### return outside a function is status 2
+printf 'return\necho "st=$?"\n' > r.sh
+$SH r.sh 2>/dev/null; echo "exit=$?"
+# dash returns from the script.
+## skip: dash
+## stdout: exit=2
+
+#### echo does escapes and takes only -n
+echo 'a\tb' | od -c | head -n 1 | tr -s ' ' | sed 's/ *$//'
+echo -n x; echo y
+echo -e z
+echo 'p\cq' r; echo after
+# bash's echo does no escapes without -e.
+## skip: bash
+## stdout:
+0000000 a \t b \n
+xy
+-e z
+pafter
+
+#### printf conversions
+printf '%s|%5.2f|%-4d|%x|%o|%c\n' a 3.14159 7 255 8 hello
+printf '%s %s\n' 1 2 3
+printf '%b|%d\n' 'x\ty' "'A"
+printf '%*d|\n' 4 7
+printf '\101\n'
+## stdout:
+a| 3.14|7   |ff|10|h
+1 2
+3 
+x	y|65
+   7|
+A
+
+#### printf bad numbers and conversions
+printf '%d\n' 12abc 2>/dev/null; echo "st=$?"
+printf '%d\n' abc 2>/dev/null; echo "st=$?"
+printf '%q\n' x 2>/dev/null; echo "st=$?"
+## skip: bash
+## stdout:
+12
+st=1
+0
+st=1
+st=2
+
+#### echo and printf are built-ins
+command -v echo; command -v printf
+## stdout:
+echo
+printf
+
+#### echo to a closed stdout is an error
+echo hi >&- 2>/dev/null; echo "st=$?"
+printf x >&- 2>/dev/null; echo "st=$?"
+## stdout:
+st=1
+st=1
