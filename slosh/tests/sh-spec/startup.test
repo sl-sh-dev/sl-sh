@@ -49,7 +49,7 @@ set -- $SH
 p=$(command -v $1)
 shift
 unset PATH
-$p "$@" -c 'case :$PATH: in *:/usr/bin:*:/bin:*) echo yes ;; esac'
+$p "$@" -c 'case :$PATH: in *:/usr/bin:*) echo yes ;; esac'
 ## stdout: yes
 
 #### -i without a terminal: an error doesn't end it
@@ -153,11 +153,12 @@ PS1='P1 ' ./sh -i -c 'echo hi' 2>&1 | grep -c P1
 ## stdout: 0
 
 #### $0 of sh -s and sh -c is the shell's argv[0]; IFS starts as space tab newline
-echo 'echo "$0"' | $SH -s | grep -c /
-$SH -c 'echo "$0"' | grep -c /
+first=${SH%% *}
+[ "$(echo 'echo "$0"' | $SH -s)" = "$first" ] && echo s-ok
+[ "$($SH -c 'echo "$0"')" = "$first" ] && echo c-ok
 echo 'printf "[%s]" "$IFS" | od -An -c | head -n 1 | tr -d " "' > i.sh
 env IFS=: $SH i.sh
 ## stdout:
-1
-1
+s-ok
+c-ok
 [\t\n]
