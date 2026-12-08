@@ -14,9 +14,11 @@ as they do in sh or bash, while anything starting with `(` is Lisp.
 - A line that starts with bash's arithmetic command, `(( expression ))`, is a **shell
   command**: `((n > 3)) && echo big`, and `((1 +))` (to show the arithmetic error). Two
   kinds stay **Lisp**:
-  - one word that names a Lisp function and is no shell variable: `((make-counter))` calls
-    what `(make-counter)` returns, while `((verbose))` or `((max))` (with `max` set in the
-    shell) are arithmetic;
+  - a line that is only `((f))` or `((f args))`, where `f` names a Lisp function and is no
+    shell variable: `((make-counter))` calls what `(make-counter)` returns, and so does
+    `((make-adder 5))`. With arguments the text must also not be valid arithmetic
+    (`((f + 1))` is arithmetic). `((verbose))`, `((max))` (with `max` set in the shell) and
+    `((f)) && echo yes` are arithmetic;
   - text that is not valid arithmetic and has parentheses of its own, such as
     `((fn () (prn "hi")))`. `((fn (x) (* x 2)) 21)` is no arithmetic command at all.
 

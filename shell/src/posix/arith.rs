@@ -37,9 +37,9 @@ pub fn check(text: &str) -> bool {
 
 /// How deep expressions can nest (parentheses, unary operators, and variables whose values are
 /// expressions, together), so x=y, y=x or a very deep expression is an error and not a stack
-/// overflow.  bash allows 1024; each level here takes many stack frames (128 fits a 2 MB
-/// thread in a debug build).
-const MAX_DEPTH: usize = 128;
+/// overflow.  bash allows 1024; each level here takes several stack frames (256 fits a 2 MB
+/// thread in a debug build, 512 doesn't: see the deep_but_allowed test).
+const MAX_DEPTH: usize = 256;
 
 fn eval_depth(text: &str, vars: &mut dyn Vars, depth: usize) -> Result<i64, String> {
     let tokens = tokenize(text)?;
@@ -248,10 +248,7 @@ impl<'a> Parser<'a> {
         let value = self.comma(run)?;
         match self.tokens.get(self.pos) {
             None => Ok(value.value),
-            Some((Token::Bad, _)) => {
-                Err(self.error("arithmetic syntax error: invalid arithmetic operator"))
-            }
-            _ => Err(self.error("arithmetic syntax error in expression")),
+            _ => Err(self.error_after_operand("arithmetic syntax error in expression")),
         }
     }
 
@@ -262,15 +259,25 @@ impl<'a> Parser<'a> {
             .map_or(self.text.chars().count(), |(_, offset)| *offset)
     }
 
-    /// An error at the current token (the last one at the end of the expression).  An
-    /// assignment operator where the parser stopped means its left side was no variable.
+    /// An error at the current token (the last one at the end of the expression).
     fn error(&self, what: &str) -> String {
-        let what = match self.peek_op() {
-            Some(op) if is_assignment(op) => "attempted assignment to non-variable",
-            _ => what,
-        };
         let i = self.pos.min(self.tokens.len().saturating_sub(1));
         error_at(self.text, what, self.offset(i))
+    }
+
+    /// An error where an operator should follow a complete operand.  As in bash, a bad
+    /// character there is an invalid operator, and an assignment operator means the operand
+    /// before it was no variable.
+    fn error_after_operand(&self, what: &str) -> String {
+        match self.tokens.get(self.pos) {
+            Some((Token::Bad, _)) => {
+                self.error("arithmetic syntax error: invalid arithmetic operator")
+            }
+            Some((Token::Op(op), _)) if is_assignment(op) => {
+                self.error("attempted assignment to non-variable")
+            }
+            _ => self.error(what),
+        }
     }
 
     fn peek_op(&self) -> Option<&'static str> {
@@ -304,8 +311,8 @@ impl<'a> Parser<'a> {
         if !run {
             return Ok(0);
         }
-        let value = self.vars.get(name).unwrap_or_default();
-        let value = value.trim();
+        let text = self.vars.get(name).unwrap_or_default();
+        let value = text.trim();
         // A constant, with at most one sign; anything else is an expression (--3 is 3).
         let (negative, digits) = match value.strip_prefix('-') {
             Some(rest) => (true, rest),
@@ -322,7 +329,8 @@ impl<'a> Parser<'a> {
             })?;
             return Ok(if negative { n.wrapping_neg() } else { n });
         }
-        eval_depth(value, self.vars, self.depth + 1)
+        // Untrimmed, for bash's error token; whole() -> assignment() counts the level.
+        eval_depth(&text, self.vars, self.depth)
     }
 
     fn assign(&mut self, name: &str, value: i64, run: bool) -> Result<(), String> {
@@ -383,7 +391,10 @@ impl<'a> Parser<'a> {
         let yes = cond.value != 0;
         let a = self.comma(run && yes)?;
         if !self.eat(":") {
-            return Err(self.error("`:' expected for conditional expression"));
+            return Err(self.error_after_operand("`:' expected for conditional expression"));
+        }
+        if self.pos >= self.tokens.len() {
+            return Err(self.error("expression expected"));
         }
         self.deeper()?;
         let b = self.conditional(run && !yes)?;
@@ -391,12 +402,17 @@ impl<'a> Parser<'a> {
         Ok(Value::num(if yes { a.value } else { b.value }))
     }
 
-    fn binary_level(&mut self, level: usize, run: bool) -> Result<Value, String> {
-        if level == LEVELS.len() {
-            return self.power(run);
-        }
-        let mut left = self.binary_level(level + 1, run)?;
-        while let Some(op) = self.peek_op().filter(|op| LEVELS[level].contains(op)) {
+    /// Binary operators from LEVELS\[min_level\] up (precedence climbing: one call per
+    /// operator, not per level, to keep the stack small for deep nesting).  Left to right.
+    fn binary_level(&mut self, min_level: usize, run: bool) -> Result<Value, String> {
+        let mut left = self.power(run)?;
+        while let Some((op, level)) = self.peek_op().and_then(|op| {
+            LEVELS
+                .iter()
+                .position(|ops| ops.contains(&op))
+                .filter(|level| *level >= min_level)
+                .map(|level| (op, level))
+        }) {
             self.pos += 1;
             // && and || don't evaluate the right side when the left decides.
             let right_run = match op {
@@ -527,7 +543,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let value = self.comma(run)?;
                 if !self.eat(")") {
-                    return Err(self.error("missing `)'"));
+                    return Err(self.error_after_operand("missing `)'"));
                 }
                 Ok(Value::num(value.value))
             }
@@ -717,6 +733,43 @@ mod tests {
             message("1 ? : 4"),
             "1 ? : 4: expression expected (error token is \": 4\")"
         );
+        // An assignment operator where an operand should be is a missing operand; after a
+        // complete one it is an assignment to a non-variable.
+        for text in [
+            "a === b",
+            "1 + = 2",
+            "= 2",
+            "*= 2",
+            "! = 3",
+            "1 , = 3",
+            "1 ? = : 2",
+        ] {
+            assert!(message(text).contains("operand expected"), "{text:?}");
+        }
+        for text in ["1 = 2", "(1 = 2)", "a + b = 2", "a++ = 2", "1 ? 2 : 3 = 4"] {
+            assert!(
+                message(text).contains("assignment to non-variable"),
+                "{text:?}"
+            );
+        }
+        // A bad character after an operand is an invalid operator, wherever it is.
+        for text in ["( 1 @ )", "1 ? 2 @ : 3", "1 @ 2"] {
+            assert!(
+                message(text).contains("invalid arithmetic operator"),
+                "{text:?}"
+            );
+        }
+        assert!(message("1 + @").contains("operand expected"));
+        assert_eq!(
+            message("1 ? 2 :"),
+            "1 ? 2 :: expression expected (error token is \":\")"
+        );
+        // A variable's expression keeps its trailing blanks in the message.
+        let mut vars: HashMap<String, String> = [("x".into(), "1 + ".into())].into();
+        assert_eq!(
+            eval("x", &mut vars).unwrap_err(),
+            "1 + : arithmetic syntax error: operand expected (error token is \"+ \")"
+        );
         // Too deep: an error, not a stack overflow.
         let deep = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
         assert!(message(&deep).contains("recursion level exceeded"));
@@ -733,6 +786,37 @@ mod tests {
         // A long flat expression is fine.
         assert_eq!(calc(&format!("1{}", " + 1".repeat(10000))), 10001);
         assert!(message("loop").contains("recursion level exceeded"));
+    }
+
+    /// Nesting up to the limit works (no stack overflow in a 2 MB test thread), for each way
+    /// to nest.  The top level counts one.
+    #[test]
+    fn deep_but_allowed() {
+        let n = MAX_DEPTH - 1;
+        assert_eq!(calc(&format!("{}1{}", "(".repeat(n), ")".repeat(n))), 1);
+        assert_eq!(
+            calc(&format!(
+                "{}1{}",
+                "1 ? (".repeat(n / 2),
+                "):0".repeat(n / 2)
+            )),
+            1
+        );
+        assert_eq!(
+            calc(&format!("{}1{}", "-(-(".repeat(n / 4), "))".repeat(n / 4))),
+            1
+        );
+        assert_eq!(calc(&format!("{}1", "0 ? 0 : ".repeat(n))), 1);
+        assert_eq!(calc(&format!("{}1", "1 ** ".repeat(n))), 1);
+        assert_eq!(calc(&format!("{}1", "! ".repeat((n - 1) & !1))), 1);
+        // A chain of variables, each naming the next: one level each.
+        let mut vars: HashMap<String, String> = (1..n)
+            .map(|i| (format!("v{i}"), format!("v{}", i - 1)))
+            .collect();
+        vars.insert("v0".into(), "1".into());
+        assert_eq!(eval(&format!("v{}", n - 1), &mut vars), Ok(1));
+        vars.insert("v0".into(), "v0".into());
+        assert!(eval("v0", &mut vars).is_err());
     }
 
     #[test]

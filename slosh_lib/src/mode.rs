@@ -6,8 +6,9 @@
 //!   as a shell command, so a pasted subshell like `(cd dir && make)` works.
 //! - A line that starts with bash's arithmetic command, `(( expression ))`, is a shell
 //!   command (`((n > 3)) && echo big`, and `((1 +))`, to show the error), unless:
-//!   - the expression is one word naming a Lisp function that is no shell variable: `((f))`
-//!     calls what `(f)` returns (`((make-counter))`);
+//!   - the line is only `((f))`, or `((f args))` that is not valid arithmetic, where `f`
+//!     names a Lisp function that is no shell variable: it calls what `(f ...)` returns
+//!     (`((make-counter))`, `((make-adder 5))`);
 //!   - the expression is not valid arithmetic and has parentheses of its own: Lisp like
 //!     `((fn () 1))` is then checked as Lisp, as any other `(` line.
 //!
@@ -41,12 +42,12 @@ pub fn starts_as_lisp(text: &str) -> bool {
     text.trim_start().starts_with('(')
 }
 
-/// True if name is a global Lisp function (a lambda or closure, not a builtin or special form).
-fn lisp_function(env: &SloshVm, name: &str) -> bool {
-    let Some(slot) = env
-        .get_if_interned(name)
-        .and_then(|i| env.global_intern_slot(i))
-    else {
+/// True if name is a global Lisp function (a lambda or closure, not a builtin or special form),
+/// found as the compiler would find the symbol (namespaces and imports).
+fn lisp_function(env: &mut SloshVm, name: &str) -> bool {
+    // Interned first: a short name imported from a namespace is only resolved for a symbol.
+    let symbol = env.intern(name);
+    let Some(slot) = env.global_intern_slot(symbol) else {
         return false;
     };
     let global = env.get_global(slot);
@@ -137,15 +138,23 @@ pub fn classify(text: &str, env: &mut SloshVm) -> Mode {
     }
     if let Some(arith) = posix::arith_command_start(text.trim()) {
         let shell = Mode::Posix { lisp_error: None };
-        match &arith.word {
-            // ((f)) calls what Lisp's (f) returns when f is a Lisp function (and no shell
-            // variable): otherwise it is shell arithmetic (((verbose)), ((max))).
-            Some(word) if lisp_function(env, word) && !shell_variable(word) => return Mode::Lisp,
-            Some(_) => return shell,
-            // ((fn () ...)) is Lisp: not valid arithmetic, with parentheses inside.  Other
-            // invalid arithmetic (((1 +))) is shell, to show the error.
-            None if arith.valid || !arith.nested => return shell,
-            None => {}
+        // ((f)) and ((f args)) call what Lisp's (f ...) returns when f is a Lisp function (and
+        // no shell variable) and the line is only that: otherwise ((f)) is shell arithmetic
+        // (((verbose)), ((max)) && echo big).  With arguments it must also be invalid as
+        // arithmetic (((f + 1)) is shell).
+        let lisp_call = arith.alone
+            && (arith.single || !arith.valid)
+            && arith
+                .word
+                .as_deref()
+                .is_some_and(|word| lisp_function(env, word) && !shell_variable(word));
+        if lisp_call {
+            return Mode::Lisp;
+        }
+        // ((fn () ...)) is Lisp: not valid arithmetic, with parentheses inside.  Other
+        // invalid arithmetic (((1 +))) is shell, to show the error.
+        if arith.valid || !arith.nested {
+            return shell;
         }
     }
     match check_lisp(text, env) {
