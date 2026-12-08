@@ -90,7 +90,6 @@ f2
 #### for loop over positional parameters
 set -- p q
 for x; do echo $x; done
-## slosh-fails: Phase 4: set --
 ## stdout:
 p
 q

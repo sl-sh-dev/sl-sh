@@ -95,7 +95,7 @@ fn is_name_char(ch: char) -> bool {
 
 /// The reserved words (2.4), recognized only where a command starts (and `in` and `do` where
 /// for and case expect them).
-const RESERVED: [&str; 16] = [
+pub(crate) const RESERVED: [&str; 16] = [
     "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "while", "until",
     "for", "in", "function",
 ];

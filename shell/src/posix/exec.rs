@@ -18,11 +18,6 @@ use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::rc::Rc;
 
-/// Special built-ins (2.14): assignments before them stay set.
-const SPECIAL_BUILTINS: &[&str] = &[
-    ":", "break", "continue", "exit", "export", "local", "return", "unset",
-];
-
 /// Parse text (substituting aliases) and run it.  Returns the exit status, or the syntax error
 /// (nothing is run then).
 pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
@@ -31,6 +26,67 @@ pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
         parse(text, &|name| jobs.get_alias(name))?
     };
     Ok(run_program(&program, jobs))
+}
+
+/// eval: parse text and run it as part of what is running, so a break, continue or return in
+/// it acts on the loop or function around the eval.  A syntax error is status 2, as in bash.
+pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
+    let program = {
+        let jobs = &*jobs;
+        parse(text, &|name| jobs.get_alias(name))
+    };
+    match program {
+        Ok(program) => run_list(&program, jobs),
+        Err(err) => {
+            report(err);
+            2
+        }
+    }
+}
+
+/// `. file [args]`: run a file's commands in this shell.  A name without a `/` is looked for
+/// in $PATH, then (as bash does outside POSIX mode) in the current directory.  args, if any,
+/// are the positional parameters while it runs.  `return` leaves the file.
+pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32 {
+    let path = if name.contains('/') {
+        Some(std::path::PathBuf::from(name))
+    } else {
+        env::var_os("PATH")
+            .iter()
+            .flat_map(env::split_paths)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .or_else(|| std::path::Path::new(name).is_file().then(|| name.into()))
+    };
+    let text = match path.map(std::fs::read_to_string) {
+        Some(Ok(text)) => text,
+        Some(Err(err)) => return report(format!("{name}: {err}")),
+        None => return report(format!(".: {name}: file not found")),
+    };
+    let program = {
+        let jobs = &*jobs;
+        parse(&text, &|name| jobs.get_alias(name))
+    };
+    let program = match program {
+        Ok(program) => program,
+        Err(err) => {
+            report(format!("{name}: {err}"));
+            return 2;
+        }
+    };
+    let old_args = (!args.is_empty()).then(|| jobs.replace_positional(args));
+    jobs.set_sourcing(true);
+    let mut status = run_list(&program, jobs);
+    jobs.set_sourcing(false);
+    // Functions called in the file take their own returns: this one is the file's.
+    if let Some(Jump::Return(n)) = jobs.jump() {
+        jobs.set_jump(None);
+        status = n;
+    }
+    if let Some(old_args) = old_args {
+        jobs.replace_positional(old_args);
+    }
+    status
 }
 
 /// Parse text and run it with its standard output captured (as $(...) does).
@@ -311,19 +367,94 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     if interrupted(jobs) {
         return 128 + libc::SIGINT;
     }
+    let (skip, no_functions) = command_prefix(&argv);
+    let argv = &argv[skip..];
     let Some(name) = argv.first() else {
         return assign_only(assigns, &command.redirects, jobs);
     };
     let name = name.to_string_lossy();
-    if let Some(function) = jobs.function(&name) {
-        call_function(&function, &argv, assigns, &command.redirects, jobs)
+    if name == "exec" {
+        exec_builtin(&argv[1..], assigns, &command.redirects, jobs)
+    } else if let Some(function) = jobs.function(&name).filter(|_| !no_functions) {
+        call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::BUILTIN_NAMES.contains(&&*name) {
-        run_builtin_here(&argv, assigns, &command.redirects, jobs)
+        run_builtin_here(argv, assigns, &command.redirects, jobs)
     } else {
         fork_and_wait(command, jobs, |jobs| {
-            exec_simple(&argv, assigns, &command.redirects, jobs)
+            exec_simple(argv, assigns, &command.redirects, jobs, no_functions)
         })
     }
+}
+
+/// The words of a `command name args` prefix (`command -p` too): how many to skip to reach
+/// name, and whether there were any (then name is not looked for as a function).  `command
+/// -v` and `-V` are left alone: they are the built-in that prints what name is.
+fn command_prefix(argv: &[OsString]) -> (usize, bool) {
+    let mut skip = 0;
+    while argv.get(skip).is_some_and(|word| word == "command") {
+        let mut at = skip + 1;
+        while argv.get(at).is_some_and(|word| word == "-p") {
+            at += 1;
+        }
+        if argv.get(at).is_some_and(|word| word == "--") {
+            at += 1;
+        }
+        match argv.get(at) {
+            Some(word) if !word.to_string_lossy().starts_with('-') || word == "-" => skip = at,
+            _ => break,
+        }
+    }
+    (skip, skip > 0)
+}
+
+/// exec [command args]: with a command, replace the shell with it (the assignments are
+/// exported to it); a non-interactive shell exits if that fails.  Without one, the
+/// redirections stay for the rest of the shell (and the assignments set shell variables).
+fn exec_builtin(
+    args: &[OsString],
+    assigns: &[Assign],
+    redirects: &[Redirect],
+    jobs: &mut Jobs,
+) -> i32 {
+    let args = match args.first() {
+        Some(first) if first == "--" => &args[1..],
+        _ => args,
+    };
+    for assign in assigns {
+        let value = match expand_text(&assign.value, jobs) {
+            Ok(value) => value,
+            Err(err) => return expansion_failed(err, jobs),
+        };
+        if args.is_empty() {
+            if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
+                return 1;
+            }
+        } else {
+            unsafe { env::set_var(&assign.name, value) };
+        }
+    }
+    // The shell's own fds (the line editor's terminal, saved copies, files Lisp opened) are
+    // close-on-exec; fds the user opened (exec 3>file) and inherited ones are not.  Replacing
+    // or closing one of the shell's for good would break it (Enter would read a closed fd).
+    for redirect in redirects {
+        let fd = redirect.fd.unwrap_or(redirect.op.default_fd());
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd > 2 && flags != -1 && flags & libc::FD_CLOEXEC != 0 {
+            return report(format!("exec: {fd}: file descriptor in use by the shell"));
+        }
+    }
+    if let Err(err) = apply_redirects(redirects, jobs, None) {
+        return report(err);
+    }
+    if args.is_empty() {
+        return jobs.take_subst_status().unwrap_or(0);
+    }
+    let _ = io::stdout().flush();
+    let status = Sys::exec_shell(args);
+    if !jobs.interactive() {
+        std::process::exit(status);
+    }
+    status
 }
 
 fn fork_and_wait(command: &Command, jobs: &mut Jobs, child: impl FnMut(&mut Jobs) -> i32) -> i32 {
@@ -344,7 +475,7 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
         CommandKind::Simple { assigns, words } => {
             jobs.take_subst_status();
             match expand_words(words, jobs) {
-                Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs),
+                Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs, false),
                 Err(err) => report(err),
             }
         }
@@ -612,6 +743,7 @@ fn exec_simple(
     assigns: &[Assign],
     redirects: &[Redirect],
     jobs: &mut Jobs,
+    mut no_functions: bool,
 ) -> i32 {
     for assign in assigns {
         match expand_text(&assign.value, jobs) {
@@ -622,10 +754,23 @@ fn exec_simple(
     if let Err(err) = apply_redirects(redirects, jobs, None) {
         return report(err);
     }
+    let (skip, prefixed) = command_prefix(argv);
+    no_functions |= prefixed;
+    let mut argv = &argv[skip..];
+    if argv.first().is_some_and(|name| name == "exec") {
+        argv = &argv[1..];
+        if argv.first().is_some_and(|word| word == "--") {
+            argv = &argv[1..];
+        }
+        return Sys::exec_argv(argv);
+    }
     if argv.is_empty() {
         return jobs.take_subst_status().unwrap_or(0);
     }
-    if let Some(function) = jobs.function(&argv[0].to_string_lossy()) {
+    if let Some(function) = jobs
+        .function(&argv[0].to_string_lossy())
+        .filter(|_| !no_functions)
+    {
         return call_function(&function, argv, &[], &[], jobs);
     }
     if let Some(status) = run_builtin(argv, jobs) {
@@ -642,7 +787,7 @@ fn run_builtin_here(
     redirects: &[Redirect],
     jobs: &mut Jobs,
 ) -> i32 {
-    let special = SPECIAL_BUILTINS.contains(&&*argv[0].to_string_lossy());
+    let special = builtins::POSIX_SPECIAL_BUILTINS.contains(&&*argv[0].to_string_lossy());
     let mut old_env = Vec::new();
     let mut saved = Vec::new();
     let mut run = |jobs: &mut Jobs| {

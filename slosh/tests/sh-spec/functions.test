@@ -26,7 +26,6 @@ set -- outer
 f() { echo $1; }
 f inner
 echo $1
-## slosh-fails: Phase 4: set --
 ## stdout:
 inner
 outer
@@ -104,13 +103,6 @@ f() { false; return; }
 f
 echo $?
 ## stdout: 1
-
-#### return outside a function is an error
-return 3
-echo st=$?
-## skip: dash bash
-## stdout: st=1
-## stderr: nonempty
 
 #### break in a function doesn't leave the caller's loop
 f() { break; }

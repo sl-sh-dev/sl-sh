@@ -824,6 +824,11 @@ impl Jobs {
 
     /// Set a local var into key.
     /// Will overwrite an existing value.
+    /// The shell (unexported) variables.
+    pub fn local_vars(&self) -> impl Iterator<Item = (&OsString, &OsString)> {
+        self.local_vars.iter()
+    }
+
     pub fn set_local_var(&mut self, key: OsString, val: OsString) {
         self.local_vars.insert(key, val);
     }

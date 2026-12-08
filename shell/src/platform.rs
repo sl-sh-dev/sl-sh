@@ -50,6 +50,10 @@ pub trait Platform {
     /// if that fails, after printing the error as sh does, with the status to exit with: 127
     /// if it was not found, 126 if it could not be run.
     fn exec_argv(argv: &[OsString]) -> i32;
+    /// The exec built-in: replace the shell itself with argv\[0\], with the signals its
+    /// children get.  Only returns if that fails (as exec_argv), with the shell's signals as
+    /// they were.
+    fn exec_shell(argv: &[OsString]) -> i32;
     /// Close the fds marked close-on-exec (in a forked child, as exec would).  The shell's
     /// private fds (saved copies, the Lisp side of `sh` pipes, files Lisp opened) are all
     /// close-on-exec, so a child that runs shell code without exec (a subshell, a pipeline's

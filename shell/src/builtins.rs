@@ -567,6 +567,293 @@ pub(crate) fn restore_var(jobs: &mut Jobs, saved: SavedVar) {
     }
 }
 
+/// set: with no arguments, print the shell variables (and environment variables) so they can
+/// be read back.  `set [--] args` replaces the positional parameters.  Options (`-e`, `-o
+/// pipefail` ...) are not supported yet.
+fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let Some(first) = args.first() else {
+        let mut vars: Vec<(String, String)> = env::vars_os()
+            .chain(jobs.local_vars().map(|(k, v)| (k.clone(), v.clone())))
+            .map(|(name, val)| {
+                let name = name.to_string_lossy().into_owned();
+                (name, val.to_string_lossy().into_owned())
+            })
+            .filter(|(name, _)| is_var_name(name))
+            .collect();
+        vars.sort();
+        for (name, val) in vars {
+            outln!("{name}={}", sh_quote(&val));
+        }
+        return 0;
+    };
+    let first = first.to_string_lossy();
+    let skip = match &*first {
+        "--" | "-" => 1,
+        opt if opt.len() > 1 && (opt.starts_with('-') || opt.starts_with('+')) => {
+            builtin_error("set", format!("{opt}: options are not supported yet"));
+            return 2;
+        }
+        _ => 0,
+    };
+    let positional = args[skip..]
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    jobs.replace_positional(positional);
+    0
+}
+
+/// shift [n]: drop the first n positional parameters (1 without n).
+fn shift(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let n = match args.as_slice() {
+        [] => 1,
+        [arg] => match arg.to_string_lossy().parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                builtin_error(
+                    "shift",
+                    format!("{}: numeric argument required", arg.to_string_lossy()),
+                );
+                return 2;
+            }
+        },
+        _ => {
+            builtin_error("shift", "too many arguments");
+            return 2;
+        }
+    };
+    let mut positional = jobs.replace_positional(Vec::new());
+    if n > positional.len() {
+        builtin_error("shift", format!("{n}: shift count out of range"));
+        jobs.replace_positional(positional);
+        return 1;
+    }
+    positional.drain(..n);
+    jobs.replace_positional(positional);
+    0
+}
+
+/// `. file [args]` and `source file [args]`: run a file's commands in this shell.
+fn dot(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut args = args
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned());
+    if let Some(first) = args.next() {
+        let file = if first == "--" {
+            args.next()
+        } else {
+            Some(first)
+        };
+        if let Some(file) = file {
+            return crate::posix::exec::source_file(&file, args.collect(), jobs);
+        }
+    }
+    builtin_error(name, "filename argument required");
+    errln!("{name}: usage: {name} filename [arguments]");
+    2
+}
+
+/// What a command name runs, in the order the shell looks (an alias first when typed).
+enum Found {
+    Alias(String),
+    Keyword,
+    Function(String),
+    Builtin { special: bool },
+    File(PathBuf),
+}
+
+/// Every way name could run, in the order the shell looks (all: not just the first).
+fn find_command(name: &str, jobs: &Jobs, all: bool) -> Vec<Found> {
+    let mut found = Vec::new();
+    if let Some(text) = jobs.get_alias(name) {
+        found.push(Found::Alias(text));
+    }
+    if crate::posix::parse::RESERVED.contains(&name) || name == "!" {
+        found.push(Found::Keyword);
+    }
+    if let Some(body) = jobs.function(name) {
+        found.push(Found::Function(body.to_string()));
+    }
+    if BUILTIN_NAMES.contains(&name) {
+        found.push(Found::Builtin {
+            special: POSIX_SPECIAL_BUILTINS.contains(&name),
+        });
+    }
+    if all || found.is_empty() {
+        found.extend(find_files(name, all).into_iter().map(Found::File));
+    }
+    if !all {
+        found.truncate(1);
+    }
+    found
+}
+
+/// The executable files name runs (with a `/`, itself; else the first, or all, on $PATH).
+fn find_files(name: &str, all: bool) -> Vec<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &Path| {
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if name.is_empty() {
+        return Vec::new();
+    }
+    if name.contains('/') {
+        let path = PathBuf::from(name);
+        return if executable(&path) {
+            vec![path]
+        } else {
+            Vec::new()
+        };
+    }
+    let path = env::var_os("PATH");
+    let mut files = path
+        .iter()
+        .flat_map(env::split_paths)
+        .map(|dir| {
+            // An empty $PATH entry is the current directory.
+            let dir = if dir.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                dir
+            };
+            dir.join(name)
+        })
+        .filter(|path| executable(path));
+    if all {
+        files.collect()
+    } else {
+        files.next().into_iter().collect()
+    }
+}
+
+/// Print what name is, as bash's type (verbose) or command -v (short).
+fn describe(name: &str, found: &Found, verbose: bool) {
+    match (found, verbose) {
+        (Found::Alias(text), true) => outln!("{name} is aliased to `{text}'"),
+        (Found::Alias(text), false) => outln!("alias {name}={}", sh_quote(text)),
+        (Found::Keyword, true) => outln!("{name} is a shell keyword"),
+        (Found::Function(body), true) => outln!("{name} is a function\n{body}"),
+        (Found::Builtin { special: true }, true) => outln!("{name} is a special shell builtin"),
+        (Found::Builtin { .. }, true) => outln!("{name} is a shell builtin"),
+        (Found::File(path), true) => outln!("{name} is {}", path.display()),
+        (Found::File(path), false) => outln!("{}", path.display()),
+        (_, false) => outln!("{name}"),
+    }
+}
+
+/// command -v name... or -V name... (the shell runs `command name args` itself, skipping
+/// functions): print what each name runs.  Status 1 if one isn't found.
+fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut verbose = None;
+    let mut names = args.iter().map(|arg| arg.to_string_lossy()).peekable();
+    while let Some(opt) = names
+        .peek()
+        .filter(|arg| arg.starts_with('-') && arg.len() > 1)
+    {
+        if opt == "--" {
+            names.next();
+            break;
+        }
+        for ch in opt.chars().skip(1) {
+            match ch {
+                'p' => {}
+                'v' => verbose = Some(false),
+                'V' => verbose = Some(true),
+                _ => {
+                    builtin_error("command", format!("-{ch}: invalid option"));
+                    errln!("command: usage: command [-pVv] command [arg ...]");
+                    return 2;
+                }
+            }
+        }
+        names.next();
+    }
+    let Some(verbose) = verbose else {
+        // `command` alone (the shell ran any command that followed).
+        return 0;
+    };
+    let mut status = 0;
+    for name in names {
+        match find_command(&name, jobs, false).first() {
+            Some(found) => describe(&name, found, verbose),
+            None => {
+                if verbose {
+                    builtin_error("command", format!("{name}: not found"));
+                }
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+/// type [-afptP] name...: what each name runs (bash's type).
+fn type_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let (mut all, mut kind_only, mut path_only, mut force_path) = (false, false, false, false);
+    let mut names = args.iter().map(|arg| arg.to_string_lossy()).peekable();
+    while let Some(opt) = names
+        .peek()
+        .filter(|arg| arg.starts_with('-') && arg.len() > 1)
+    {
+        if opt == "--" {
+            names.next();
+            break;
+        }
+        for ch in opt.chars().skip(1) {
+            match ch {
+                'a' => all = true,
+                't' => kind_only = true,
+                'p' => path_only = true,
+                'P' => force_path = true,
+                'f' => {}
+                _ => {
+                    builtin_error("type", format!("-{ch}: invalid option"));
+                    errln!("type: usage: type [-afptP] name [name ...]");
+                    return 2;
+                }
+            }
+        }
+        names.next();
+    }
+    let mut status = 0;
+    for name in names {
+        let found = if force_path {
+            find_files(&name, all)
+                .into_iter()
+                .map(Found::File)
+                .collect()
+        } else {
+            find_command(&name, jobs, all)
+        };
+        if found.is_empty() {
+            if !kind_only && !path_only && !force_path {
+                builtin_error("type", format!("{name}: not found"));
+            }
+            status = 1;
+        }
+        for found in &found {
+            if kind_only {
+                let kind = match found {
+                    Found::Alias(_) => "alias",
+                    Found::Keyword => "keyword",
+                    Found::Function(_) => "function",
+                    Found::Builtin { .. } => "builtin",
+                    Found::File(_) => "file",
+                };
+                outln!("{kind}");
+            } else if path_only || force_path {
+                if let Found::File(path) = found {
+                    outln!("{}", path.display());
+                }
+            } else {
+                describe(&name, found, true);
+            }
+        }
+    }
+    status
+}
+
 /// return [n]: leave the function (or `.` file) running, with status n (the last command's
 /// status without n).
 fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
@@ -1072,6 +1359,25 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
             }
         },
         "unset" => unset(args.collect(), jobs),
+        "set" => set(args.collect(), jobs),
+        "shift" => shift(args.collect(), jobs),
+        "eval" => {
+            let words: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+            crate::posix::exec::eval_text(&words.join(" "), jobs)
+        }
+        "." | "source" => dot(&name.to_string_lossy(), args.collect(), jobs),
+        "command" => command(args.collect(), jobs),
+        "type" => type_builtin(args.collect(), jobs),
+        // The shell's own exec is done before built-ins run (it needs the redirections and
+        // assignments); here it is a pipeline's or subshell's.
+        "exec" => {
+            let args: Vec<OsString> = args.skip_while(|arg| arg == "--").collect();
+            if args.is_empty() {
+                0
+            } else {
+                Sys::exec_shell(&args)
+            }
+        }
         "alias" => alias(args.collect(), jobs),
         "unalias" => unalias(args.collect(), jobs),
         "ulimit" => ulimit(args.collect()),
@@ -1144,8 +1450,9 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// The names of the shell's built-in commands (the ones run_builtin runs).
 pub const BUILTIN_NAMES: &[&str] = &[
-    ":", "alias", "bg", "break", "cd", "continue", "exit", "export", "false", "fg", "jobs", "kill",
-    "local", "return", "true", "ulimit", "umask", "unalias", "unset", "wait",
+    ".", ":", "alias", "bg", "break", "cd", "command", "continue", "eval", "exec", "exit",
+    "export", "false", "fg", "jobs", "kill", "local", "return", "set", "shift", "source", "true",
+    "type", "ulimit", "umask", "unalias", "unset", "wait",
 ];
 
 /// POSIX's special built-ins (2.14), which a function can't replace.
@@ -1157,21 +1464,7 @@ pub const POSIX_SPECIAL_BUILTINS: &[&str] = &[
 /// True if name would run something as a command: a built-in, a path to an executable file,
 /// or an executable file in a $PATH directory.  (Aliases are not checked.)
 pub fn is_command(name: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |path: &std::path::Path| {
-        path.metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    };
-    if name.is_empty() {
-        false
-    } else if BUILTIN_NAMES.contains(&name) {
-        true
-    } else if name.contains('/') {
-        executable(std::path::Path::new(name))
-    } else {
-        env::var_os("PATH")
-            .is_some_and(|paths| env::split_paths(&paths).any(|dir| executable(&dir.join(name))))
-    }
+    BUILTIN_NAMES.contains(&name) || !find_files(name, false).is_empty()
 }
 
 /// Takes a PathBuf, if it contains ~ then replaces it with HOME and returns the new PathBuf, else

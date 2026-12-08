@@ -135,7 +135,21 @@ Shell commands follow POSIX sh, with a few bash extensions:
   octal constants (`0x1f`, `010`). bash's extras work too: `++`, `--`, `**`, `,`, `base#n`,
   a variable holding an expression, the `((...))` command (status 0 if the value is not 0)
   and the `for ((i = 0; i < n; i++))` loop.
-- **Not yet:** functions.
+- **Functions:** `name() { ...; }` (any compound command as the body, with redirections
+  after it), and bash's `function name { ...; }`. A function runs in the shell with its
+  arguments as `$1`...; `return [n]` leaves it and `local x[=value]` makes a variable local
+  to the call (without a value it starts unset, as in bash). `break` in a function doesn't
+  leave a loop in the caller. `unset -f name` removes one. A POSIX special built-in
+  (`exit`, `set`, `eval`...) can't be redefined, as in bash's POSIX mode.
+- **Script built-ins:** `set -- args` (and `set args`) sets the positional parameters, and
+  `set` alone lists the variables; `shift [n]`; `eval`; `. file [args]` and `source`
+  (a name without `/` is looked for on `PATH`, then in the current directory; `return`
+  leaves the file); `exec` (with a command it replaces the shell, without one its
+  redirections stay; the fds the shell itself uses, such as the line editor's terminal,
+  can't be replaced); `command name` (skips functions), `command -v`/`-V`, and `type`
+  (`-a`, `-t`, `-p`, `-P`).
+- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...), `read`, `readonly`, `getopts`,
+  and `test`/`[` as a built-in.
 
 ## Scripts, `-c` and piped input
 

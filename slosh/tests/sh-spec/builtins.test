@@ -137,7 +137,6 @@ read x < /dev/null
 #### set positional parameters
 set -- a b c
 echo $# $2
-## slosh-fails: Phase 4: set --
 ## stdout: 3 b
 
 #### shift
@@ -146,7 +145,6 @@ shift
 echo $@
 shift 2
 echo $#
-## slosh-fails: Phase 4: set -- and shift
 ## stdout:
 b c
 0
@@ -154,21 +152,18 @@ b c
 #### eval
 cmd='echo evaluated'
 eval $cmd
-## slosh-fails: Phase 4: eval
 ## stdout: evaluated
 
 #### eval with variables
 x=y
 eval "$x=value"
 echo $y
-## slosh-fails: Phase 4: eval
 ## stdout: value
 
 #### dot runs a file in this shell
 echo 'sourced=yes' > f.sh
 . ./f.sh
 echo $sourced
-## slosh-fails: Phase 4: . (source)
 ## stdout: yes
 
 #### colon does nothing and succeeds
@@ -213,7 +208,7 @@ type cd > /dev/null && echo found
 #### return outside a function is an error
 return 1
 echo not reached
-## slosh-fails: Phase 4: return
+## slosh-fails: Phase 5: a special built-in's error exits the shell
 ## status: nonzero
 
 #### wait with no jobs
@@ -302,3 +297,139 @@ echo abc | up
 alias run='env ' greet='echo hello'
 run greet
 ## stdout: hello
+
+#### set lists variables so they read back
+x='a b'
+set | grep '^x='
+## stdout: x='a b'
+
+#### shift out of range fails and keeps the parameters
+set -- a
+shift 3
+echo st=$? $#
+## skip: dash
+## stdout: st=1 1
+## stderr: nonempty
+
+#### set inside a function changes only its parameters
+f() { set -- x y; echo $#; }
+set -- 1
+f
+echo $1
+## stdout:
+2
+1
+
+#### eval runs in the shell: break and return act on what is around it
+for i in 1 2 3; do eval 'if [ $i = 2 ]; then break; fi'; echo $i; done
+f() { eval 'return 5'; echo no; }
+f
+echo $?
+## stdout:
+1
+5
+
+#### eval with no arguments
+false
+eval
+echo $?
+## stdout: 0
+
+#### dot with arguments, and return in the file
+printf 'echo in=$1 n=$#\nreturn 4\necho no\n' > f.sh
+set -- outer
+. ./f.sh a b
+echo st=$? $1
+## skip: dash
+## stdout:
+in=a n=2
+st=4 outer
+
+#### dot without a file is an error
+.
+## skip: dash
+## status: nonzero
+## stderr: nonempty
+
+#### source is dot (bash)
+echo 'y=sourced' > f.sh
+source ./f.sh
+echo $y
+## skip: dash
+## stdout: sourced
+
+#### a function defined in a dot file stays
+echo 'g() { echo from-g; }' > f.sh
+. ./f.sh
+g
+## stdout: from-g
+
+#### command skips functions
+f() { echo func; }
+command f 2>/dev/null
+echo st=$?
+echo() { :; }
+command echo still
+## stdout:
+st=127
+still
+
+#### command -v
+alias ll='ls -l'
+f() { :; }
+command -v cd
+command -v ll
+command -v f
+command -v if
+command -v nosuchcmd_xyz || echo missing
+## stdout:
+cd
+alias ll='ls -l'
+f
+if
+missing
+
+#### type tells what a name is
+f() { :; }
+type -t cd f if sh
+type cd
+type exit
+type nosuchcmd_xyz 2>/dev/null
+echo st=$?
+## skip: dash
+## stdout:
+builtin
+function
+keyword
+file
+cd is a shell builtin
+exit is a special shell builtin
+st=1
+
+#### exec replaces the shell
+exec echo replaced
+echo not reached
+## stdout: replaced
+
+#### exec with only redirections keeps them
+exec 3>out
+echo to3 >&3
+exec 3>&-
+cat out
+## stdout: to3
+
+#### exec of a missing command exits a script
+exec nosuchcmd_xyz 2>/dev/null
+echo not reached
+## status: 127
+
+#### exec in a subshell and a pipe
+(exec echo in-sub)
+echo a | exec cat
+## stdout:
+in-sub
+a
+
+#### exec exports its assignments
+x=1 exec sh -c 'echo x=$x'
+## stdout: x=1

@@ -71,7 +71,7 @@ echo $?
 #### a syntax error in eval exits the shell
 eval 'echo )' 2>/dev/null
 echo not reached
-## slosh-fails: Phase 4: eval
+## slosh-fails: Phase 5: a special built-in's error exits the shell
 ## status: 2
 
 #### not found then the rest of the line still runs
