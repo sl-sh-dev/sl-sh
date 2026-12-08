@@ -62,6 +62,9 @@ thread_local! {
     /// POSIX-first mode (see shell::config::Config::posix_first): the prompt is $PS1 and every
     /// line typed is a shell command.
     static POSIX_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Lisp has run in this process: its open files (buffered) must be closed by the VM, so
+    // the last command can't replace the process (see run_command's last).
+    static LISP_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -675,7 +678,12 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         // Shell text dies of SIGPIPE, as sh (see default_sigpipe): POSIX first, --posix and
         // POSIX scripts.  Text that mixes Lisp and shell (-c, stdin) switches for each unit
         // (exec_expr_or_run_command); Lisp keeps it ignored, to see a closed pipe as an error.
-        if mode == Some(ScriptMode::Posix) || matches!(posix, Some(Ok(_))) {
+        // A script operand decides for itself (sh file.slosh runs Lisp).
+        let shell_text = match &config.script {
+            Some(_) => matches!(posix, Some(Ok(_))),
+            None => mode == Some(ScriptMode::Posix),
+        };
+        if shell_text {
             shell::startup::default_sigpipe();
         }
         if config.command.is_none() && config.script.is_none() {
@@ -978,6 +986,7 @@ fn exec_expr_or_run_command(res: &str, status: i32, last: bool) -> (i32, bool) {
     }
     match mode {
         Mode::Lisp => {
+            LISP_RAN.set(true);
             // A Lisp error is status 1, otherwise the status of the last shell command stays.
             if ENV.with(|env| exec_expression(res.to_string(), &mut env.borrow_mut())) {
                 (status, false)
@@ -987,7 +996,7 @@ fn exec_expr_or_run_command(res: &str, status: i32, last: bool) -> (i32, bool) {
         }
         Mode::Posix { .. } if mode::only_comments(res) => (status, false),
         Mode::Posix { lisp_error } => {
-            let (status, syntax_error) = run_command(res, last);
+            let (status, syntax_error) = run_command(res, last && !LISP_RAN.get());
             if status == 127
                 && let Some(err) = lisp_error
             {
@@ -1340,6 +1349,7 @@ fn run_unit(unit: &str, status: i32, mode: Option<ScriptMode>, last: bool) -> (i
         None => exec_expr_or_run_command(unit, status, last),
         Some(ScriptMode::Posix) => run_command(unit, last),
         Some(ScriptMode::Lisp) => {
+            LISP_RAN.set(true);
             if ENV.with(|env| exec_expression(unit.to_string(), &mut env.borrow_mut())) {
                 (status, false)
             } else {
