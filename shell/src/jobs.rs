@@ -320,6 +320,8 @@ pub struct Jobs {
     /// getopts' place: the OPTIND it last set and the char in that argument it is at (0 to
     /// start a new argument).
     getopts: (usize, usize),
+    /// The last program run (run_program) was stopped by Jump::Abort (see take_aborted).
+    aborted: bool,
 }
 
 /// A variable's value before a function's `local` (or an assignment in front of a function
@@ -390,6 +392,7 @@ impl Jobs {
             export_when_set: HashSet::new(),
             nesting: 0,
             getopts: (1, 0),
+            aborted: false,
         }
     }
 
@@ -597,6 +600,16 @@ impl Jobs {
     /// Start a jump (or clear it with None).
     pub fn set_jump(&mut self, jump: Option<Jump>) {
         self.jump = jump;
+    }
+
+    /// Was the last program run stopped by an error that ends a script (Jump::Abort: an
+    /// expansion or assignment error, a special built-in's error, nesting too deep)?  Clears it.
+    pub fn take_aborted(&mut self) -> bool {
+        std::mem::take(&mut self.aborted)
+    }
+
+    pub(crate) fn set_aborted(&mut self) {
+        self.aborted = true;
     }
 
     /// The shell's pid (`$$`, the same in a subshell).

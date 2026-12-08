@@ -804,7 +804,7 @@ fn run_shell_tty() -> i32 {
 /// Run some input as Lisp or as a shell command, as mode::classify decides.  Returns the
 /// status of the shell command; for Lisp, 1 on an error, otherwise status unchanged.
 /// Run res as Lisp or a shell command (mode::classify).  Returns the status, and true if it was
-/// a shell command with a syntax error (which ends a script, as in sh).
+/// a shell command that ends a script (see run_command).
 fn exec_expr_or_run_command(res: &str, status: i32) -> (i32, bool) {
     let mode = ENV.with(|env| mode::classify(res, &mut env.borrow_mut()));
     match mode {
@@ -833,18 +833,21 @@ fn exec_expr_or_run_command(res: &str, status: i32) -> (i32, bool) {
     }
 }
 
-/// Run a shell command.  Returns its status, and true if it had a syntax error (status 2).
+/// Run a shell command.  Returns its status, and true if a script should end there: a syntax
+/// error (status 2), or an error that ends a non-interactive shell (POSIX 2.8.1: an expansion
+/// or assignment error, a special built-in's error; see Jobs::take_aborted).
 fn run_command(res: &str) -> (i32, bool) {
-    let (status, syntax_error) =
-        SHELL_ENV.with(
-            |jobs| match shell::run::run_one_command(res, &mut jobs.borrow_mut()) {
-                Ok(status) => (status, false),
-                Err(err) => {
-                    eprintln!("{}: {err}", shell::shell_name());
-                    (2, err.kind() == ErrorKind::InvalidInput)
-                }
-            },
-        );
+    let (status, syntax_error) = SHELL_ENV.with(|jobs| {
+        let mut jobs = jobs.borrow_mut();
+        jobs.take_aborted();
+        match shell::run::run_one_command(res, &mut jobs) {
+            Ok(status) => (status, jobs.take_aborted()),
+            Err(err) => {
+                eprintln!("{}: {err}", shell::shell_name());
+                (2, err.kind() == ErrorKind::InvalidInput)
+            }
+        }
+    });
     ENV.with(|env| {
         let mut env = env.borrow_mut();
         env.set_named_global("*last-status*", status.into());
@@ -1024,7 +1027,7 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>) -> i32 {
         if !unit.trim().is_empty() {
             let syntax_error;
             (status, syntax_error) = run_unit(unit.trim_end_matches(['\n', '\r']), status, mode);
-            // As in sh, a syntax error ends a script.
+            // As in sh, a syntax error or an error such as ${x?} ends a script.
             if syntax_error {
                 unit.clear();
                 break;

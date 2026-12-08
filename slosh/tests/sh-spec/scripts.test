@@ -89,3 +89,70 @@ $SH ./s
 printf '(echo sub)\n' | $SH --posix
 ## skip: bash dash
 ## stdout: sub
+
+#### errors that end a script (POSIX 2.8.1)
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'echo ${x?}'
+t 'echo $((1/0))'
+t 'readonly r=1; r=2'
+t 'readonly r=1
+r=2 :'
+t 'export 1x=2'
+t 'unset -Z'
+t '. ./nosuch'
+t "eval 'if'"
+t 'return 1'
+t ': < nosuch'
+## stdout:
+ended
+ended
+ended
+ended
+ended
+ended
+ended
+ended
+ended
+ended
+
+#### errors that don't end a script
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'nosuchcmd'
+t 'cat < nosuch'
+t '{ echo in; } < nosuch'
+t 'cd /nosuch'
+t 'command export 1x=2'
+t '( echo ${x?} ) || echo "sub failed"'
+t 'y=$(echo ${x?})'
+## stdout:
+after
+after
+after
+after
+after
+sub failed
+after
+after
+
+#### shift past the end and (( )) errors don't end a script (bash)
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'shift 3'
+t '((1 +))'
+t 'readonly r=1; r=2 true'
+## skip: dash
+## stdout:
+after
+after
+after
+
+#### set with an option slosh doesn't support yet doesn't end a script
+printf 'set -e\necho after\n' > e.sh
+$SH e.sh 2>/dev/null
+## skip: bash dash
+## stdout: after
+
+#### an error in Lisp's sh doesn't end a Lisp script
+printf '(sh "readonly zz=1; zz=2")\n(prn "after")\n' > l
+$SH l 2>/dev/null
+## skip: bash dash
+## stdout: after

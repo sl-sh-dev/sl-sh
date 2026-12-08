@@ -13,7 +13,24 @@ use std::rc::Rc;
 
 /// Print an error from a builtin the way bash does: "slosh: cd: /x: No such file or directory".
 fn builtin_error(builtin: &str, msg: impl Display) {
+    note_error();
     errln!("{}: {builtin}: {msg}", crate::shell_name());
+}
+
+thread_local! {
+    /// A built-in reported an error (see note_error).
+    static ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A built-in failed with an error, not just a false status: for a special built-in that ends a
+/// script (see exec::run_builtin_here).
+pub(crate) fn note_error() {
+    ERROR.with(|error| error.set(true));
+}
+
+/// Did a built-in report an error since the last call?
+pub(crate) fn take_error() -> bool {
+    ERROR.with(|error| error.replace(false))
 }
 
 /// True if name is a valid sh variable name: a letter or underscore followed by letters, digits
@@ -593,6 +610,7 @@ fn umask(mask_str: Option<OsString>) -> i32 {
 /// False (after saying so) if the variable is readonly.
 pub(crate) fn writable(jobs: &Jobs, name: &OsStr) -> bool {
     if jobs.is_readonly(name) {
+        note_error();
         errln!(
             "{}: {}: readonly variable",
             crate::shell_name(),
@@ -1065,7 +1083,15 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         "+" if args.get(1).is_some_and(|arg| arg == "--") => 2,
         "--" | "-" | "+" => 1,
         opt if opt.len() > 1 && (opt.starts_with('-') || opt.starts_with('+')) => {
-            builtin_error("set", format!("{opt}: options are not supported yet"));
+            // sh's options aren't done yet: say so, without ending a script that sets them.
+            if opt[1..].chars().all(|ch| "abCefhmnuvxo".contains(ch)) {
+                errln!(
+                    "{}: set: {opt}: options are not supported yet",
+                    crate::shell_name()
+                );
+            } else {
+                builtin_error("set", format!("{opt}: invalid option"));
+            }
             return 2;
         }
         _ => 0,

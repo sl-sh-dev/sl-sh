@@ -481,8 +481,22 @@ fn brace_range(items: &[Item]) -> Option<Vec<String>> {
     )
 }
 
+/// An expansion error (`${x?}`, a bad arithmetic expression ...) stops the command, and ends a
+/// script (POSIX 2.8.1).  An error inside `$(...)` stops only its child.
+fn stop_on_error<T>(result: Result<T, Error>, jobs: &mut Jobs) -> Result<T, Error> {
+    if result.is_err() {
+        jobs.set_jump(Some(crate::jobs::Jump::Abort));
+    }
+    result
+}
+
 /// Expand words into the command's arguments (fields).
 pub fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Error> {
+    let result = expand_words_here(words, jobs);
+    stop_on_error(result, jobs)
+}
+
+fn expand_words_here(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Error> {
     let mut fields = Fields::new(jobs, Mode::Fields);
     for pieces in words.iter().flat_map(brace_expand) {
         for piece in pieces {
@@ -503,6 +517,11 @@ pub fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Er
 /// Expand a word to one string, without field splitting or globbing (an assignment's value, a
 /// here-document body).
 pub fn expand_text(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+    let result = expand_text_here(word, jobs);
+    stop_on_error(result, jobs)
+}
+
+fn expand_text_here(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     let mut fields = Fields::new(jobs, Mode::Text);
     fields.parts(&word.0, false)?;
     Ok(fields.finish_text().0)
@@ -516,13 +535,25 @@ pub fn eval_arith(expr: &Word, jobs: &mut Jobs) -> Result<i64, Error> {
 
 /// Expand an arithmetic expression: its parameters, command substitutions and quotes.
 pub fn expand_arith(expr: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+    let result = expand_arith_here(expr, jobs);
+    stop_on_error(result, jobs)
+}
+
+fn expand_arith_here(expr: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     let mut fields = Fields::new(jobs, Mode::Text);
     fields.parts(&expr.0, true)?;
     Ok(fields.finish_text().0)
 }
 
-/// Evaluate an expanded arithmetic expression.
+/// Evaluate an expanded arithmetic expression ($((...)): an error stops the command).
 pub fn arith_value(text: &str, jobs: &mut Jobs) -> Result<i64, Error> {
+    let result = arith_status(text, jobs);
+    stop_on_error(result, jobs)
+}
+
+/// Evaluate an expanded arithmetic expression for `(( ))` and `for (( ))`, where an error is
+/// only a failed command (as bash), not one that stops it.
+pub fn arith_status(text: &str, jobs: &mut Jobs) -> Result<i64, Error> {
     super::arith::eval(text, &mut ShellVars(jobs))
 }
 
@@ -547,6 +578,11 @@ impl super::arith::Vars for ShellVars<'_> {
 
 /// Expand a word as a glob pattern (for ${x#pattern}): quoted characters match themselves.
 pub fn expand_pattern(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+    let result = expand_pattern_here(word, jobs);
+    stop_on_error(result, jobs)
+}
+
+fn expand_pattern_here(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     let mut fields = Fields::new(jobs, Mode::Pattern);
     fields.parts(&word.0, false)?;
     Ok(fields.finish_text().1)

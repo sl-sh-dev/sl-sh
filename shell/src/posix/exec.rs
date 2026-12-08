@@ -3,7 +3,7 @@
 
 use super::ast::*;
 use super::expand::{
-    arith_value, expand_arith, expand_pattern, expand_target, expand_text, expand_words,
+    arith_status, expand_arith, expand_pattern, expand_target, expand_text, expand_words,
 };
 use super::parse::{ParseError, parse};
 use crate::builtins::{self, run_builtin};
@@ -44,6 +44,7 @@ pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
         }
         Err(err) => {
             report(err);
+            builtins::note_error();
             abort_if_deep(jobs);
             2
         }
@@ -74,8 +75,14 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
     };
     let text = match path.map(std::fs::read_to_string) {
         Some(Ok(text)) => text,
-        Some(Err(err)) => return report(format!("{name}: {err}")),
-        None => return report(format!(".: {name}: file not found")),
+        Some(Err(err)) => {
+            builtins::note_error();
+            return report(format!("{name}: {err}"));
+        }
+        None => {
+            builtins::note_error();
+            return report(format!(".: {name}: file not found"));
+        }
     };
     let program = {
         let jobs = &*jobs;
@@ -85,6 +92,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
         Ok(program) => program,
         Err(err) => {
             report(format!("{name}: {err}"));
+            builtins::note_error();
             abort_if_deep(jobs);
             return 2;
         }
@@ -128,6 +136,9 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
     // classifying a line): it is about that, not this.
     crate::stack::take_hit();
     let status = run_list(program, jobs);
+    if jobs.jump() == Some(Jump::Abort) {
+        jobs.set_aborted();
+    }
     jobs.set_jump(None);
     status
 }
@@ -758,7 +769,7 @@ fn arith_command(expr: &Word, jobs: &mut Jobs) -> Result<Option<i64>, String> {
     if interrupted(jobs) {
         return Ok(None);
     }
-    arith_value(&text?, jobs)
+    arith_status(&text?, jobs)
         .map(Some)
         .map_err(|err| format!("((: {err}"))
 }
@@ -876,10 +887,12 @@ fn run_builtin_here(
     after_command: bool,
 ) -> i32 {
     // `command` takes a special built-in's special properties away (POSIX 2.14).
-    let special =
-        !after_command && builtins::POSIX_SPECIAL_BUILTINS.contains(&&*argv[0].to_string_lossy());
+    let name = argv[0].to_string_lossy();
+    let special = !after_command && builtins::POSIX_SPECIAL_BUILTINS.contains(&&*name);
     let mut old_vars = Vec::new();
     let mut saved = Vec::new();
+    let mut assign_failed = false;
+    builtins::take_error();
     let mut run = |jobs: &mut Jobs| {
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
@@ -893,13 +906,22 @@ fn run_builtin_here(
                 builtins::set_exported(jobs, assign.name.clone().into(), value.into())
             };
             if set != 0 {
+                assign_failed = true;
                 return Ok(1);
             }
         }
         apply_redirects(redirects, jobs, Some(&mut saved))?;
         Ok::<i32, String>(run_builtin(argv, jobs).unwrap_or(127))
     };
-    let status = run(jobs).unwrap_or_else(report);
+    let result = run(jobs);
+    // A special built-in's error (an assignment, a redirection or the built-in itself) ends a
+    // script (POSIX 2.8.1; an assignment error stops the command at the prompt too, as bash).
+    // A redirection error always counts; NONFATAL_SPECIAL's own errors don't.
+    let failed = result.is_err() || (builtins::take_error() && !NONFATAL_SPECIAL.contains(&&*name));
+    if special && (assign_failed || (failed && !jobs.interactive())) {
+        jobs.set_jump(Some(Jump::Abort));
+    }
+    let status = result.unwrap_or_else(report);
     restore_fds(saved);
     // x=1 local x=2: the local stays (as in bash and dash), not the variable from before.
     let declares = argv[0] == "local";
@@ -915,6 +937,9 @@ fn run_builtin_here(
     status
 }
 
+/// Special built-ins whose errors don't end a script (as bash: shift past the end, a bad trap).
+const NONFATAL_SPECIAL: &[&str] = &[":", "break", "continue", "shift", "times", "trap"];
+
 /// Assignments and redirections with no command: the assignments set shell variables, the
 /// redirections are done (creating files) and undone.  The status is that of the last command
 /// substitution, or 0.
@@ -923,6 +948,8 @@ fn assign_only(assigns: &[Assign], redirects: &[Redirect], jobs: &mut Jobs) -> i
         match expand_text(&assign.value, jobs) {
             Ok(value) => {
                 if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
+                    // An assignment error stops the command (and a script, POSIX 2.8.1).
+                    jobs.set_jump(Some(Jump::Abort));
                     return 1;
                 }
             }

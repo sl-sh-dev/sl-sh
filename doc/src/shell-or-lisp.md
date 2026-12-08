@@ -154,9 +154,17 @@ Shell commands follow POSIX sh, with a few bash extensions:
 - **`read [-r] [-p prompt] [-d delim] [-u fd] [name...]`** splits a line on `$IFS` as sh
   (the last name gets the rest; `REPLY` without names). `readonly`, `getopts`, and `test`/`[`
   are built-ins too (`test` has bash's `==`, `<`, `>`, `-nt`, `-ot`, `-ef` and `-v`).
-- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...), `trap`, and an error in a
-  special built-in or an assignment (such as to a readonly variable) exiting a script:
-  for now the command fails with status 1 and the script goes on.
+- **Errors that end a script** (POSIX 2.8.1, as bash): an expansion error (`${x?}`,
+  `$((1/0))`), an assignment to a readonly variable (alone or before a special built-in), and
+  a special built-in's error (`export 1x`, a missing `.` file, a syntax error in `eval`,
+  `return` outside a function, a redirection error on one). They end a script, `-c` text or
+  piped input, or a subshell or `$(...)` (only that). At the prompt, an expansion or
+  assignment error stops the rest of the line and a special built-in's error doesn't. These
+  don't end anything: a command that isn't found, a redirection error on another command,
+  `cd` failing, errors under `command`, `shift` past the end, and arithmetic errors in
+  `(( ))`. A Lisp `(sh ...)` call only fails.
+- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...: `set -e` says so but doesn't end
+  a script) and `trap`.
 
 ## Scripts, `-c` and piped input
 

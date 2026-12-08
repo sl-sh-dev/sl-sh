@@ -182,9 +182,9 @@ unset() { echo no; }
 ## status: nonzero
 ## stderr: nonempty
 
-#### deep recursion is an error that stops the command, not a crash
+#### deep recursion is an error that ends the (sub)shell, not a crash
 f() { f; }
-f; echo not reached
+(f; echo not reached)
 echo next command
 ## skip: bash dash
 ## stdout: next command
@@ -247,7 +247,7 @@ wrapped
 #### deep nesting in the text is an error, not a crash
 o=; c=; i=0
 while [ $i -lt 3000 ]; do o="$o{ "; c="$c; }"; i=$((i + 1)); done
-eval "${o}echo ok$c"
+out=$(eval "${o}echo ok$c")
 echo st=$?
 ## skip: bash dash
 ## stdout: st=2
@@ -255,7 +255,7 @@ echo st=$?
 
 #### recursion that fails deep down doesn't loop forever
 f() { while true; do x=$((1 + 2)); f; break; done; }
-f
+(f)
 echo next
 ## skip: bash dash
 ## stdout: next
