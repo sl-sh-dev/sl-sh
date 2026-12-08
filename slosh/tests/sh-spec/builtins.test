@@ -650,3 +650,41 @@ echo st=$?
 ## skip: bash dash
 ## stdout: st=1
 ## stderr: nonempty
+
+#### an assignment before a regular built-in leaves the variable as it was
+y=2
+y=1 read y <<EOF
+5
+EOF
+echo $y
+y=1 command eval y=5
+echo $y
+## stdout:
+2
+2
+
+#### export OPTIND=1 starts getopts over
+getopts ab o -ab
+export OPTIND=1
+getopts ab o -ab
+echo $o
+## stdout: a
+
+#### set + args
+set + y
+echo "$# $*"
+## stdout: 1 y
+
+#### builtin as a prefix (bash)
+builtin command echo hi
+builtin builtin cd /
+pwd
+## skip: dash
+## stdout:
+hi
+/
+
+#### command exec keeps no assignments
+x=2 command exec
+echo ${x-unset}
+## stdout: unset

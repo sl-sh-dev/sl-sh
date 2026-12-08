@@ -335,10 +335,10 @@ pub struct SavedVar {
     pub getopts: Option<(usize, usize)>,
 }
 
-/// How deeply function calls, `.`, `eval` and compound commands can nest, so deep recursion
-/// is an error and not a stack overflow (each level takes several stack frames; a debug build
-/// overflows the 8 MB main stack at about 2000).
-pub const MAX_NESTING: usize = 1000;
+/// How deeply function calls, `.` and `eval` can nest (bash's FUNCNEST default is unlimited;
+/// dash allows about this many).  Before that, running low on stack (see crate::stack) is an
+/// error too, so deep recursion never overflows the stack.
+pub const MAX_NESTING: usize = 10_000;
 
 /// A jump out of the commands being run: the rest of each list is skipped until a loop (for
 /// break and continue) or the top level takes it.
@@ -483,6 +483,9 @@ impl Jobs {
     /// Go one level deeper (see MAX_NESTING): false (after an error message) if that is too
     /// deep.  Each true must be matched by leave().
     pub fn enter(&mut self, what: &str) -> bool {
+        if !self.check_stack(what) {
+            return false;
+        }
         if self.nesting >= MAX_NESTING {
             errln!(
                 "{}: {what}: maximum nesting level exceeded ({MAX_NESTING})",
@@ -492,6 +495,16 @@ impl Jobs {
             return false;
         }
         self.nesting += 1;
+        true
+    }
+
+    /// False (after an error message, stopping what runs) if the stack is nearly used up.
+    pub fn check_stack(&mut self, what: &str) -> bool {
+        if crate::stack::low() {
+            errln!("{}: {what}: nesting too deep", crate::shell_name());
+            self.jump = Some(Jump::Abort);
+            return false;
+        }
         true
     }
 
@@ -513,6 +526,13 @@ impl Jobs {
 
     pub fn set_getopts_place(&mut self, place: (usize, usize)) {
         self.getopts = place;
+    }
+
+    /// Did the innermost function call make the variable local?
+    pub fn is_local(&self, name: &OsStr) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|frame| frame.iter().any(|var| var.name == name))
     }
 
     /// How many `.` files are running.

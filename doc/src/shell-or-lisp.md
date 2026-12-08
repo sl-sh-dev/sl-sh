@@ -141,9 +141,9 @@ Shell commands follow POSIX sh, with a few bash extensions:
   to the call (without a value it starts unset, as in bash). `break` in a function doesn't
   leave a loop in the caller. `unset -f name` removes one. A POSIX special built-in
   (`exit`, `set`, `eval`...) can't be redefined, as in bash's POSIX mode. `builtin cd`
-  runs the built-in from a function named `cd`. Function calls, `.`, `eval` and compound
-  commands can nest 1000 deep: deeper (endless recursion) is an error that stops the
-  command, where bash crashes.
+  runs the built-in from a function named `cd`. Recursion goes as deep as the stack allows
+  (thousands of calls): past that, or 10000 calls, it is an error that stops the command,
+  where bash crashes. Text nested too deep to parse is a syntax error.
 - **Script built-ins:** `set -- args` (and `set args`) sets the positional parameters, and
   `set` alone lists the variables; `shift [n]`; `eval`; `. file [args]` and `source`
   (a name without `/` is looked for on `PATH`, then in the current directory; `return`

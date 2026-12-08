@@ -415,9 +415,11 @@ impl Display for Redirect {
             // The body is not part of the command line (see function_text).  A body that is
             // all quoted text came from a quoted delimiter.
             RedirOp::HereDoc | RedirOp::HereDocTabs if heredoc_quoted(&self.target) => {
-                write!(f, "{}'EOF'", self.op.text())
+                write!(f, "{}'{}'", self.op.text(), heredoc_delimiter(&self.target))
             }
-            RedirOp::HereDoc | RedirOp::HereDocTabs => write!(f, "{}EOF", self.op.text()),
+            RedirOp::HereDoc | RedirOp::HereDocTabs => {
+                write!(f, "{}{}", self.op.text(), heredoc_delimiter(&self.target))
+            }
             _ => write!(f, "{}{}", self.op.text(), self.target),
         }
     }
@@ -460,20 +462,50 @@ fn heredoc_text(body: &Word) -> String {
     text
 }
 
-/// The here-document bodies of a command, in the order Display writes their `<<` (inner
-/// commands before the command's own redirections).  Those inside `$(...)` are left out.
-fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) {
-    fn program<'a>(program: &'a Program, out: &mut Vec<&'a Word>) {
-        for item in &program.0 {
-            let pipelines =
-                std::iter::once(&item.and_or.first).chain(item.and_or.rest.iter().map(|(_, p)| p));
-            for pipeline in pipelines {
-                for command in &pipeline.commands {
-                    heredoc_bodies(command, out);
-                }
+/// The here-document bodies of a program's commands, in order (see heredoc_bodies).
+fn program_heredoc_bodies<'a>(program: &'a Program, out: &mut Vec<&'a Word>) {
+    for item in &program.0 {
+        let pipelines =
+            std::iter::once(&item.and_or.first).chain(item.and_or.rest.iter().map(|(_, p)| p));
+        for pipeline in pipelines {
+            for command in &pipeline.commands {
+                heredoc_bodies(command, out);
             }
         }
     }
+}
+
+/// A delimiter for a here-document that no line of its body is: EOF, else EOF1, EOF2...
+fn heredoc_delimiter(body: &Word) -> String {
+    let text = heredoc_text(body);
+    let mut delimiter = "EOF".to_string();
+    let mut n = 0;
+    while text.lines().any(|line| line == delimiter) {
+        n += 1;
+        delimiter = format!("EOF{n}");
+    }
+    delimiter
+}
+
+/// The lines that follow a command line with these here-documents: each body and its
+/// delimiter (each line after a newline).
+fn heredoc_lines(bodies: &[&Word]) -> String {
+    let mut text = String::new();
+    for body in bodies {
+        text.push('\n');
+        text.push_str(&heredoc_text(body));
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&heredoc_delimiter(body));
+    }
+    text
+}
+
+/// The here-document bodies of a command, in the order Display writes their `<<` (inner
+/// commands before the command's own redirections).  Those inside `$(...)` are left out.
+fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) {
+    let program = program_heredoc_bodies;
     match &command.kind {
         CommandKind::Simple { .. } | CommandKind::Arith(_) => {}
         CommandKind::Subshell(body) | CommandKind::Group(body) => program(body, out),
@@ -507,18 +539,9 @@ fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) {
 /// A function's definition as shell text that reads back (for `type`): the definition, then
 /// its here-document bodies on the lines after it.
 pub fn function_text(name: &str, body: &Command) -> String {
-    let mut text = format!("{name}() {body}");
     let mut bodies = Vec::new();
     heredoc_bodies(body, &mut bodies);
-    for body in bodies {
-        text.push('\n');
-        text.push_str(&heredoc_text(body));
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str("EOF");
-    }
-    text
+    format!("{name}() {body}{}", heredoc_lines(&bodies))
 }
 
 impl Display for Word {
@@ -610,7 +633,14 @@ impl Display for WordPart {
                 // $( (sub)) needs the space, or it would be read as $((...)).
                 let text = program.to_string();
                 let space = if text.starts_with('(') { " " } else { "" };
-                write!(f, "$({space}{text})")
+                // Its here-documents' bodies go inside, before the ).
+                let mut bodies = Vec::new();
+                program_heredoc_bodies(program, &mut bodies);
+                if bodies.is_empty() {
+                    write!(f, "$({space}{text})")
+                } else {
+                    write!(f, "$({space}{text}{}\n)", heredoc_lines(&bodies))
+                }
             }
             WordPart::Arith(expr) => {
                 f.write_str("$((")?;

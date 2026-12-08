@@ -243,3 +243,54 @@ pwd
 ## stdout:
 wrapped
 /
+
+#### deep nesting in the text is an error, not a crash
+o=; c=; i=0
+while [ $i -lt 3000 ]; do o="$o{ "; c="$c; }"; i=$((i + 1)); done
+eval "${o}echo ok$c"
+echo st=$?
+## skip: bash dash
+## stdout: st=2
+## stderr: nonempty
+
+#### recursion that fails deep down doesn't loop forever
+f() { while true; do x=$((1 + 2)); f; break; done; }
+f
+echo next
+## skip: bash dash
+## stdout: next
+## stderr: nonempty
+
+#### a second local keeps the export attribute
+export x=1
+f() { local x; local x; x=6; sh -c 'echo ${x-unset}'; }
+f
+## skip: dash
+## stdout: 6
+
+#### unset of an unset local leaves a function of that name
+x() { echo fn; }
+f() { local x; unset x; }
+f
+x
+## stdout: fn
+
+#### type of a function with a here-document in $(...) and a line EOF reads back
+f() {
+  x=$(cat <<EOF
+inner
+EOF
+)
+  cat <<END
+$x
+EOF
+END
+}
+def=$(type f | tail -n +2)
+unset -f f
+eval "$def"
+f
+## skip: dash
+## stdout:
+inner
+EOF

@@ -44,8 +44,17 @@ pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
         }
         Err(err) => {
             report(err);
+            abort_if_deep(jobs);
             2
         }
+    }
+}
+
+/// After an error, stop everything if the stack is nearly used up (the error was too deep
+/// nesting): a loop around it would only fail again.
+fn abort_if_deep(jobs: &mut Jobs) {
+    if crate::stack::low() {
+        jobs.set_jump(Some(Jump::Abort));
     }
 }
 
@@ -76,6 +85,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
         Ok(program) => program,
         Err(err) => {
             report(format!("{name}: {err}"));
+            abort_if_deep(jobs);
             return 2;
         }
     };
@@ -383,7 +393,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     };
     let name = name.to_string_lossy();
     if name == "exec" {
-        exec_builtin(&argv[1..], assigns, &command.redirects, jobs)
+        exec_builtin(&argv[1..], assigns, &command.redirects, jobs, no_functions)
     } else if let Some(function) = jobs.function(&name).filter(|_| !no_functions) {
         call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::BUILTIN_NAMES.contains(&&*name) {
@@ -400,16 +410,32 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
 /// -v` and `-V` are left alone: they are the built-in that prints what name is.
 fn command_prefix(argv: &[OsString]) -> (usize, bool) {
     let mut skip = 0;
-    while argv.get(skip).is_some_and(|word| word == "command") {
-        let mut at = skip + 1;
-        while argv.get(at).is_some_and(|word| word == "-p") {
-            at += 1;
-        }
-        if argv.get(at).is_some_and(|word| word == "--") {
-            at += 1;
-        }
-        match argv.get(at) {
-            Some(word) if !word.to_string_lossy().starts_with('-') || word == "-" => skip = at,
+    loop {
+        match argv.get(skip) {
+            Some(word) if word == "command" => {
+                let mut at = skip + 1;
+                while argv.get(at).is_some_and(|word| word == "-p") {
+                    at += 1;
+                }
+                if argv.get(at).is_some_and(|word| word == "--") {
+                    at += 1;
+                }
+                match argv.get(at) {
+                    Some(word) if !word.to_string_lossy().starts_with('-') || word == "-" => {
+                        skip = at
+                    }
+                    _ => break,
+                }
+            }
+            // builtin name: as command, for a built-in (the builtin built-in reports others).
+            Some(word)
+                if word == "builtin"
+                    && argv.get(skip + 1).is_some_and(|name| {
+                        builtins::BUILTIN_NAMES.contains(&&*name.to_string_lossy())
+                    }) =>
+            {
+                skip += 1
+            }
             _ => break,
         }
     }
@@ -424,6 +450,7 @@ fn exec_builtin(
     assigns: &[Assign],
     redirects: &[Redirect],
     jobs: &mut Jobs,
+    after_command: bool,
 ) -> i32 {
     let args = match args.first() {
         Some(first) if first == "--" => &args[1..],
@@ -444,6 +471,10 @@ fn exec_builtin(
             Ok(value) => value,
             Err(err) => return expansion_failed(err, jobs),
         };
+        if args.is_empty() && after_command {
+            // command exec: no special built-in, so the assignments don't stay.
+            continue;
+        }
         let set = if args.is_empty() {
             builtins::set_var(jobs, assign.name.clone().into(), value.into())
         } else {
@@ -527,14 +558,11 @@ fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
         CommandKind::Case { .. } => "case",
         _ => "",
     };
-    if !what.is_empty() && !jobs.enter(what) {
+    // Compound commands nest only as deep as the parser allows, but each level takes stack.
+    if !what.is_empty() && !jobs.check_stack(what) {
         return 1;
     }
-    let status = run_compound_kind(kind, jobs);
-    if !what.is_empty() {
-        jobs.leave();
-    }
-    status
+    run_compound_kind(kind, jobs)
 }
 
 fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
@@ -840,20 +868,21 @@ fn run_builtin_here(
     // `command` takes a special built-in's special properties away (POSIX 2.14).
     let special =
         !after_command && builtins::POSIX_SPECIAL_BUILTINS.contains(&&*argv[0].to_string_lossy());
-    let mut old_env = Vec::new();
+    let mut old_vars = Vec::new();
     let mut saved = Vec::new();
     let mut run = |jobs: &mut Jobs| {
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
-            if special {
-                if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
-                    return Ok(1);
-                }
-            } else if !builtins::writable(jobs, assign.name.as_ref()) {
-                return Ok(1);
+            let set = if special {
+                builtins::set_var(jobs, assign.name.clone().into(), value.into())
             } else {
-                old_env.push((&assign.name, env::var_os(&assign.name)));
-                unsafe { env::set_var(&assign.name, value) };
+                // Exported while it runs, then the variable is as it was (even if the built-in
+                // set it: y=1 read y keeps the old y, as in sh).
+                old_vars.push(builtins::save_var(jobs, &assign.name));
+                builtins::set_exported(jobs, assign.name.clone().into(), value.into())
+            };
+            if set != 0 {
+                return Ok(1);
             }
         }
         apply_redirects(redirects, jobs, Some(&mut saved))?;
@@ -861,11 +890,8 @@ fn run_builtin_here(
     };
     let status = run(jobs).unwrap_or_else(report);
     restore_fds(saved);
-    for (name, value) in old_env.into_iter().rev() {
-        match value {
-            Some(value) => unsafe { env::set_var(name, value) },
-            None => unsafe { env::remove_var(name) },
-        }
+    for var in old_vars.into_iter().rev() {
+        builtins::restore_var(jobs, var);
     }
     status
 }
@@ -950,6 +976,7 @@ fn interrupted(jobs: &mut Jobs) -> bool {
 /// An expansion failed: report it, unless Ctrl-C interrupted a $(...) in it (the error is then
 /// a result of that: `$(( 2 + $(sleep 5) ))`).
 fn expansion_failed(err: String, jobs: &mut Jobs) -> i32 {
+    abort_if_deep(jobs);
     if interrupted(jobs) {
         128 + libc::SIGINT
     } else {

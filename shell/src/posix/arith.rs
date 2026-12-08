@@ -38,7 +38,8 @@ pub fn check(text: &str) -> bool {
 /// How deep expressions can nest (parentheses, unary operators, and variables whose values are
 /// expressions, together), so x=y, y=x or a very deep expression is an error and not a stack
 /// overflow.  bash allows 1024; each level here takes several stack frames (256 fits a 2 MB
-/// thread in a debug build, 512 doesn't: see the deep_but_allowed test).
+/// thread in a debug build, 512 doesn't).  Running low on stack (crate::stack) is the same
+/// error, whatever the depth.
 const MAX_DEPTH: usize = 256;
 
 fn eval_depth(text: &str, vars: &mut dyn Vars, depth: usize) -> Result<i64, String> {
@@ -299,7 +300,7 @@ impl<'a> Parser<'a> {
     /// Go one level deeper (see MAX_DEPTH); the caller goes back up with depth -= 1.
     fn deeper(&mut self) -> Result<(), String> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
+        if self.depth > MAX_DEPTH || crate::stack::low() {
             return Err(self.error("expression recursion level exceeded"));
         }
         Ok(())
@@ -788,10 +789,20 @@ mod tests {
         assert!(message("loop").contains("recursion level exceeded"));
     }
 
-    /// Nesting up to the limit works (no stack overflow in a 2 MB test thread), for each way
-    /// to nest.  The top level counts one.
+    /// Nesting up to the limit works for each way to nest, on the 8 MB stack the shell's main
+    /// thread has (the stack check stops it sooner with a test thread's 2 MB).  The top level
+    /// counts one.
     #[test]
     fn deep_but_allowed() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(deep_but_allowed_on_8mb)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn deep_but_allowed_on_8mb() {
         let n = MAX_DEPTH - 1;
         assert_eq!(calc(&format!("{}1{}", "(".repeat(n), ")".repeat(n))), 1);
         assert_eq!(

@@ -23,6 +23,7 @@ pub mod platform;
 pub mod posix;
 pub mod run;
 pub mod signals;
+pub mod stack;
 pub mod test_builtin;
 
 /// The name to start error messages with, as sh and bash do ("bash: foo: command not found").

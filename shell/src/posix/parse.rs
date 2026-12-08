@@ -296,6 +296,9 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> Result<Command> {
+        if crate::stack::low() {
+            return Err(ParseError::Syntax("nesting too deep".into()));
+        }
         // Substitute an alias for the command name first: its text can start a subshell.
         self.command_aliases();
         let alias_after = self.alias_after.take();
@@ -984,6 +987,9 @@ impl<'a> Parser<'a> {
     /// An expansion starting with $ (or a lone $).  In "..." (dquoted), $'...' and $"..." are not
     /// special.
     fn dollar(&mut self, dquoted: bool) -> Result<WordPart> {
+        if crate::stack::low() {
+            return Err(ParseError::Syntax("nesting too deep".into()));
+        }
         self.pos += 1;
         let param = |name: String| {
             WordPart::Param(Param {

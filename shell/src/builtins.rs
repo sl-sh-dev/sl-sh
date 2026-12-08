@@ -462,6 +462,7 @@ fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 status = 1;
                 continue;
             }
+            var_changed(jobs, name);
             unsafe { env::set_var(name, value) }
         }
     }
@@ -526,9 +527,10 @@ fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
             var_changed(jobs, &arg);
         } else {
+            // As bash: with no variable of that name (not even an unset local), a function goes.
+            let declared = jobs.is_local(&arg) || jobs.export_when_set(&arg);
             var_changed(jobs, &arg);
-            if functions.is_none() {
-                // As bash: with no variable of that name, a function goes.
+            if functions.is_none() && !declared {
                 jobs.remove_function(&name);
             }
         }
@@ -1034,7 +1036,7 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let skip = match &*first {
         // set - and set + alone change nothing.
         "-" | "+" if args.len() == 1 => return 0,
-        "--" | "-" => 1,
+        "--" | "-" | "+" => 1,
         opt if opt.len() > 1 && (opt.starts_with('-') || opt.starts_with('+')) => {
             builtin_error("set", format!("{opt}: options are not supported yet"));
             return 2;
@@ -1371,7 +1373,8 @@ fn local(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
             None => {
                 // An exported variable stays exported: unset now, exported when set.
-                let exported = env::var_os(name).is_some();
+                let exported =
+                    env::var_os(name).is_some() || jobs.export_when_set(OsStr::new(name));
                 jobs.remove_local_var(OsStr::new(name));
                 unsafe { env::remove_var(name) };
                 var_changed(jobs, OsStr::new(name));
@@ -1398,7 +1401,6 @@ pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
     let export = jobs.export_when_set(&key);
     var_changed(jobs, &key);
     if export || env::var_os(&key).is_some() {
-        jobs.remove_local_var(&key);
         unsafe {
             env::set_var(key, val);
         }
