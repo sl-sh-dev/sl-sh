@@ -1042,3 +1042,8 @@ printf '%*s|\n' 99999999999999999999 x 2>/dev/null; echo "st=$?"
 3.500000|5|abc|
 x|
 st=1
+
+#### OLDPWD is a removed directory cd left
+d=$PWD/gone; mkdir "$d"; cd "$d"; rmdir "$d"
+cd /; echo "${OLDPWD##*/}"
+## stdout: gone
