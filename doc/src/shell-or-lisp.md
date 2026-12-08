@@ -52,8 +52,7 @@ The same rule is used everywhere slosh reads input:
   ```
 
 - **Shell:** start the line with something other than `(`. For example, use `true; (cd /tmp)`
-  for a subshell `cd` (which leaves slosh's own directory alone). Once the POSIX parser
-  supports `{ ...; }` groups, `{ (cd /tmp); }` will work too.
+  for a subshell `cd` (which leaves slosh's own directory alone), or `{ (cd /tmp); }`.
 
 ## Gotchas
 
@@ -96,9 +95,6 @@ is a built-in or a program on `PATH`.
 It is not valid Lisp, but it is not a complete shell command either (the `'` is not closed).
 So slosh reports the Lisp error.
 
-**Shell keywords do not continue the line yet.** Until the POSIX parser handles compound
-commands, typing `if true; then` and pressing Enter runs the line instead of waiting for `fi`.
-
 ## The shell language
 
 Shell commands follow POSIX sh, with a few bash extensions:
@@ -107,15 +103,16 @@ Shell commands follow POSIX sh, with a few bash extensions:
   backslash escapes only `$`, `` ` ``, `"`, `\` and newline, so `"\n"` is a backslash and an
   `n`. Use `$'\n'` for a newline (bash's `$'...'` escapes).
 - **Variables** expand when the command runs, so `x=1; echo $x` prints 1. `NAME=value cmd`
-  sets `NAME` only for `cmd`. `$?`, `$$`, `$!`, `$0`, `$#`, `$PPID` and `${...}` (`:-`, `:=`,
+  sets `NAME` only for `cmd` (in order: `a=1 b=$a cmd` gives `b` 1). `$?`, `$$`, `$!`, `$0`, `$#`, `$PPID` and `${...}` (`:-`, `:=`,
   `:?`, `:+`, `#`, `##`, `%`, `%%`, `${#x}`) work as in sh.
 - **Unquoted `$x` and `$(...)`** are split into words (on `$IFS`) and globbed, as in sh. Quote
   them to keep the value as one word: `"$x"`.
 - **Redirections:** `<<` starts a here-document and `<<<` is a here string. `&>` and `&>>` send
   stdout and stderr to a file. A built-in's redirections last only while it runs, and
-  built-ins work in pipes (`export -p | grep HOME`).
+  built-ins work in pipes (`export -p | grep HOME`). A built-in that can't write its output
+  (`echo hi >/dev/full`) says so and fails; a closed pipe just ends it.
 - **Lists:** `&` puts the whole `a && b` list in the background, `!` negates a pipeline's
-  status, and `#` starts a comment.
+  status (`! ! cmd` is `cmd`), and `#` starts a comment.
 - **Brace expansion** as in bash: `a{b,c}` and `{1..3}`.
 - **Aliases** are replaced by their text when a line is read, so an alias can hold a pipe or
   a list (`alias up='tr a-z A-Z | cat'`). An alias defined on a line takes effect on the next.
@@ -138,7 +135,7 @@ Shell commands follow POSIX sh, with a few bash extensions:
 - **Functions:** `name() { ...; }` (any compound command as the body, with redirections
   after it), and bash's `function name { ...; }`. A function runs in the shell with its
   arguments as `$1`...; `return [n]` leaves it and `local x[=value]` makes a variable local
-  to the call (without a value it starts unset, as in bash). `break` in a function doesn't
+  to the call (without a value it starts unset, as in bash), and `local -` the options. `break` in a function doesn't
   leave a loop in the caller. `unset -f name` removes one. A POSIX special built-in
   (`exit`, `set`, `eval`...) can't be redefined, as in bash's POSIX mode. `builtin cd`
   runs the built-in from a function named `cd`. Recursion goes as deep as the stack allows
@@ -181,22 +178,26 @@ Shell commands follow POSIX sh, with a few bash extensions:
   run from those; a compound command other than `( )` only fails through its commands; `$(...)`
   and subshells have it too, as bash), `-o pipefail` (a pipeline's status is that of its last
   command that failed). `-e` applies to Lisp's `(sh ...)` too: a command failing there exits
-  slosh, as `exit` there does. `-b`, `-h`, `-m`, `-o ignoreeof`, `-o nolog` and `-o vi` are
-  accepted and shown, and change nothing.
+  slosh, as `exit` there does. `-o ignoreeof` makes Ctrl-D at the prompt
+  say to use `exit` (ten in a row still exit), and `-m` turns job control on and off at the
+  prompt (not in a script). `-b`, `-h`, `-o nolog` and `-o vi` are accepted and shown, and
+  change nothing.
 - **`trap 'command' INT TERM ...`** runs command when the shell gets one of the signals (a
   name, with or without `SIG`, in any case, or a number), and `trap 'command' EXIT` (or `0`)
   when it exits: `exit`, `set -e`, the end of a script, `-c` text or piped input, a syntax
   error that ends a script, Ctrl-D at the prompt, a Lisp script's end, Lisp's `(exit)`. A
   subshell runs its own EXIT trap; `exit` or `return` without a status in a trap use `$?`
   from before it, and `set -e` applies in it wherever the signal came. `trap '' SIG` ignores the signal (in the
-  commands slosh starts too), `trap - SIG` (or `trap SIG`, or a number first) puts back what
+  commands slosh starts too; CHLD only there, so the shell still gets its children's
+  statuses), `trap - SIG` (or `trap SIG`, or a number first) puts back what
   it did before. `trap` lists the traps as commands (in `$(trap)`, the shell's, as bash),
   `trap -p [SIG...]` too, and `trap -l` lists the signals. A command runs after the command
   that was running when the signal came (a foreground program, at the prompt before the line
-  typed), with `$?` kept; `wait` and `read` are interrupted by it (status 128 plus the
-  signal; not `read` by CHLD). With an INT trap, Ctrl-C runs it and the line goes on (as
+  typed; while a script waits for piped input, at once), with `$?` kept; `wait` and `read` are interrupted by it (status 128 plus the
+  signal; not `read` by CHLD), even one that came just before they blocked (bash's and
+  dash's `read` see that one only once input comes). With an INT trap, Ctrl-C runs it and the line goes on (as
   bash), Ctrl-C while typing at the prompt too. A CHLD trap doesn't run again for its own
-  commands' ends (`echo` is a program in slosh). Subshells and the commands slosh starts get the signal's default action, as sh.
+  commands' ends. Subshells and the commands slosh starts get the signal's default action, as sh.
   KILL and STOP can't be trapped (not an error); a signal ignored when a script started stays
   ignored.
 
@@ -267,3 +268,14 @@ Shell commands follow POSIX sh, with a few bash extensions:
   does: its variables, functions, aliases and `cd` stay, and the args are `$1` ... while it
   runs. It returns the status of its last command (a `return` in it ends it). An error that
   would end a script ends only the file.
+
+## The `shell` binary: sh with no Lisp
+
+The `shell` crate builds a binary of its own, `shell`, which is the same POSIX shell
+without Lisp. It runs as sh does: `shell -c 'text' [name [arg ...]]`, `shell script
+[arg ...]`, or commands from stdin (`-s`), with the same options as slosh (`-i`, `-l`, and
+`set`'s, such as `-e` or `-o pipefail`; `--lisp` is an error). A login shell reads
+`/etc/profile` and `~/.profile`, and an interactive one the file `$ENV` names. On a
+terminal it has line editing (emacs keys, vi keys after `set -o vi`), `$PS1` and `$PS2`
+prompts, history in `$HISTFILE` (default `~/.sh_history`) and job control. It exits with
+the status of the last command.
