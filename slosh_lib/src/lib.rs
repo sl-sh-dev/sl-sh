@@ -285,6 +285,12 @@ pub fn load_sloshrc(environment: &mut SloshVm, path: Option<LooseString>) {
 }
 
 fn history_file() -> String {
+    share_file("history")
+}
+
+/// A file in slosh's share directory (`~/.local/share/slosh`, made if it isn't there): the
+/// history files.
+pub(crate) fn share_file(name: &str) -> String {
     let mut share_dir = if let Ok(mut home) = env::var("HOME") {
         if home.ends_with('/') {
             home.push_str(".local/share/slosh");
@@ -301,7 +307,8 @@ fn history_file() -> String {
             share_dir, err
         );
     }
-    share_dir.push_str("/history");
+    share_dir.push('/');
+    share_dir.push_str(name);
     share_dir
 }
 
@@ -833,6 +840,19 @@ fn interactive_without_terminal() {
     });
 }
 
+/// The line editor's keys: vi (with slosh's word rule: `-` and `_` are in words) or emacs.
+fn set_keys(con: &mut Context, vi_keys: bool) {
+    if vi_keys {
+        let mut vi = keymap::Vi::new();
+        vi.set_keyword_rule(Box::new(AlphanumericAndVariableKeywordRule::new(vec![
+            "_", "-",
+        ])));
+        con.set_keymap(Box::new(vi));
+    } else {
+        con.set_keymap(Box::new(keymap::Emacs::new()));
+    }
+}
+
 fn run_shell_tty() -> i32 {
     let mut con = Context::new();
     //con.set_completer(Box::new(FilenameCompleter::new(Some("."))));
@@ -843,20 +863,16 @@ fn run_shell_tty() -> i32 {
     } else {
         make_editor_rules()
     });
-    let mut vi = keymap::Vi::new();
-    let vi_keywords = vec!["_", "-"];
-    vi.set_keyword_rule(Box::new(AlphanumericAndVariableKeywordRule::new(
-        vi_keywords,
-    )));
-    /*if let Some((ch1, ch2, timeout)) = repl_settings.vi_esc_sequence {
-        vi.set_esc_sequence(ch1, ch2, timeout);
-    }
-    vi.set_normal_prompt_prefix(repl_settings.vi_normal_prompt_prefix.clone());
-    vi.set_normal_prompt_suffix(repl_settings.vi_normal_prompt_suffix.clone());
-    vi.set_insert_prompt_prefix(repl_settings.vi_insert_prompt_prefix.clone());
-    vi.set_insert_prompt_suffix(repl_settings.vi_insert_prompt_suffix.clone());*/
-    //Box::new(keymap::Emacs::new())
-    con.set_keymap(Box::new(vi));
+    // vi keys unless the startup files or the command line chose emacs (set -o emacs);
+    // `set -o vi` and `set -o emacs` at the prompt switch them.
+    let mut vi_keys = SHELL_ENV.with(|jobs| {
+        let mut jobs = jobs.borrow_mut();
+        if !jobs.option(shell::options::Opt::Emacs) {
+            jobs.set_option(shell::options::Opt::Vi, true);
+        }
+        jobs.option(shell::options::Opt::Vi)
+    });
+    set_keys(&mut con, vi_keys);
 
     let history = history_file();
     if let Err(e) = con.history.set_file_name_and_load_history(history) {
@@ -881,6 +897,10 @@ fn run_shell_tty() -> i32 {
             // Traps of signals that came while Lisp ran.
             shell::traps::run_pending(&mut jobs);
             jobs.reap_procs();
+            if jobs.option(shell::options::Opt::Vi) != vi_keys {
+                vi_keys = !vi_keys;
+                set_keys(&mut con, vi_keys);
+            }
         });
         // The prompt's own commands ($sh "git ...") aren't traced by set -x.
         let xtrace = SHELL_ENV.with(|jobs| {

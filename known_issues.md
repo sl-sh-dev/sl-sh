@@ -76,8 +76,6 @@ design, a limitation, or open.
   **Minor.**
 - `cd ..` from a directory that was removed fails, as bash does; dash goes
   on. **By design.**
-- `set -o emacs` is accepted but slosh's own line editor always uses vi keys
-  (the `shell` binary switches). **Open.**
 - `$0` in a Lisp script, and in `(sh "echo $0")` from it, is the full
   argv[0] (was `slosh`). **Minor.**
 - A syntax error inside backquotes is found when the script is parsed, so
@@ -144,14 +142,15 @@ design, a limitation, or open.
 - **A trap that runs a built-in while another built-in waits** (`fg`,
   `wait`) clears a write error the outer one had recorded, so it doesn't
   report it. **Open**, edge case.
-- **Finished background jobs stay on the jobs list until `wait`** (as
-  POSIX asks), and starting a job scans the list, so a script that starts
-  thousands of jobs without `wait` slows down.
+- **In a script, finished background jobs stay on the jobs list** until
+  `wait` or `jobs` reports them, as in bash and dash (POSIX: `wait` must
+  still give their statuses); an interactive shell drops them once it has
+  reported them at the prompt. Starting a job scans the list, so a script
+  that starts thousands of jobs without `wait` slows down, as bash does
+  (8000 jobs: 2.2 s of CPU in a debug build; bash 2.7 s, dash 0.5 s).
 - **`read` from a pipe or terminal is slower with a trap set** (or at an
   interactive prompt): it checks for signals before each byte, about 40%
   slower for `while read` over a pipe.
-- **The slosh debugger** (after a Lisp error at the interactive prompt)
-  writes its history to `./history_debug` in the current directory.
 
 ## Repository (also on `main`)
 

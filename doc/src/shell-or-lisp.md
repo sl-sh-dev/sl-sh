@@ -183,8 +183,9 @@ Shell commands follow POSIX sh, with a few bash extensions:
   script too, as bash: each job then gets its own process group and a foreground one the
   terminal, whose settings stay as a job that exits left them (`stty`), and are put back
   after one a signal killed or stopped; without a terminal it stays off, as dash; `-m` and
-  `+m` on the command line of an interactive shell apply after it takes the terminal). `-b`, `-h`, `-o nolog` and `-o vi` are accepted and shown, and
-  change nothing.
+  `+m` on the command line of an interactive shell apply after it takes the terminal). `-o vi` and `-o emacs` choose
+  the line editor's keys (slosh starts with vi keys, the `shell` binary with emacs keys).
+  `-b`, `-h` and `-o nolog` are accepted and shown, and change nothing.
 - **`trap 'command' INT TERM ...`** runs command when the shell gets one of the signals (a
   name, with or without `SIG`, in any case, or a number), and `trap 'command' EXIT` (or `0`)
   when it exits: `exit`, `set -e`, the end of a script, `-c` text or piped input, a syntax

@@ -19,7 +19,9 @@ pub fn debug(env: &mut SloshVm) {
     let stack = env.intern("stack");
     let mut con = Context::new();
 
-    if let Err(e) = con.history.set_file_name_and_load_history("history_debug") {
+    // Next to the shell's history (not in the current directory).
+    let history = crate::share_file("history_debug");
+    if let Err(e) = con.history.set_file_name_and_load_history(&history) {
         println!("Error loading history: {e}");
     }
     loop {

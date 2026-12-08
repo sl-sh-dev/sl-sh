@@ -32,9 +32,10 @@ pub enum Opt {
     Nolog,
     /// -o pipefail: a pipeline's status is that of its last command that failed.
     Pipefail,
-    /// -o vi (accepted: the line editor always uses vi keys).
+    /// -o vi: the line editor uses vi keys (slosh's default; turns -o emacs off).
     Vi,
-    /// -o emacs (accepted, no effect; turns -o vi off, as the other way around).
+    /// -o emacs: the line editor uses emacs keys (the shell binary's default; turns -o vi
+    /// off).
     Emacs,
 }
 
