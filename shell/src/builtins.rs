@@ -308,9 +308,15 @@ fn canonical_logical(path: &Path) -> Result<PathBuf, io::Error> {
 /// symbolic links in $PWD, so `cd ..` goes back up the path that was used to get here; -P uses
 /// the physical directory.  -e (with -P): exit 1 if the directory changed but $PWD can't be
 /// set, and more than 1 for an error.  `...` is a slosh extension for `../..` (each extra dot
-/// goes up one more directory).
-pub fn cd(args: Vec<OsString>) -> i32 {
-    cd_in(args, None)
+/// goes up one more directory).  (The built-in: see cd_in.)
+///
+/// This is Lisp's `(cd dir)`: dir is always the directory (no options; `-foo` is a directory,
+/// `-` is $OLDPWD), $CDPATH is not used, and `""` stays where it is.
+pub fn cd(dir: Option<OsString>) -> i32 {
+    match dir {
+        Some(dir) if dir.is_empty() => 0,
+        dir => cd_in(dir.into_iter().collect(), None, true),
+    }
 }
 
 /// A variable for cd: the shell's (exported or not), or without a shell the environment's.
@@ -322,14 +328,19 @@ fn cd_var(jobs: Option<&Jobs>, name: &str) -> Option<OsString> {
     .filter(|value| !value.is_empty())
 }
 
-/// cd, checking (in the shell) that PWD and OLDPWD are not readonly.
-fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>) -> i32 {
+/// cd, checking (in the shell) that PWD and OLDPWD are not readonly.  lisp: args is just the
+/// directory, and $CDPATH is not used (see cd).
+fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>, lisp: bool) -> i32 {
     let mut physical = false;
     let mut check_pwd = false;
     let mut operands = Vec::new();
     let mut args = args.into_iter();
     for arg in args.by_ref() {
         let text = arg.to_string_lossy();
+        if lisp {
+            operands.push(arg);
+            break;
+        }
         if text == "--" {
             break;
         }
@@ -387,7 +398,7 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>) -> i32 {
         }
         Some(dir) => {
             let dir = cd_expand_all_dots(dir.into());
-            match cdpath_dir(&dir, jobs) {
+            match cdpath_dir(&dir, jobs).filter(|_| !lisp) {
                 Some((found, through_cdpath)) => {
                     print_dir |= through_cdpath;
                     found
@@ -396,8 +407,9 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>) -> i32 {
             }
         }
     };
-    // Where the shell is: $PWD if it names the current directory (a script can assign it), or if the current
-    // directory was removed (getcwd fails): it is still the directory cd leaves (OLDPWD).
+    // Where the shell is: $PWD if it names the current directory (a script can assign it), or
+    // if the current directory was removed (getcwd fails): it is still the directory cd
+    // leaves (OLDPWD).
     let current = env::current_dir();
     let old_pwd = cd_var(jobs, "PWD")
         .map(PathBuf::from)
@@ -2253,7 +2265,7 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         "break" | "continue" => loop_jump(&name.to_string_lossy(), operands(args), jobs),
         "return" => return_builtin(operands(args), jobs),
         "local" => local(args.collect(), jobs),
-        "cd" => cd_in(args.collect(), Some(jobs)),
+        "cd" => cd_in(args.collect(), Some(jobs), false),
         "fg" => fg(args.collect(), jobs),
         "bg" => bg(args.collect(), jobs),
         "jobs" => jobs_builtin(args.collect(), jobs),
