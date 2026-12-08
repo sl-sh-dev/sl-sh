@@ -637,7 +637,7 @@ pub fn run(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
 pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
     shell::signals::save_startup_signals();
     let mut status = 0;
-    if let Some(config) = get_config() {
+    if let Some(config) = get_config(shell::config::SLOSH_HELP) {
         shell::startup::init_env();
         SHELL_ENV.with(|jobs| shell::startup::init_vars(&mut jobs.borrow_mut()));
         ENV.with(|renv| {
@@ -865,6 +865,7 @@ fn run_shell_tty() -> i32 {
     });
     let mut status = 0;
     let mut input_errors = 0;
+    let mut eofs = 0;
     let mut next_line = 1;
     let mut commands = 1;
     loop {
@@ -909,11 +910,18 @@ fn run_shell_tty() -> i32 {
         let res = match con.read_line(Prompt::from(prompt), color) {
             Ok(input) => {
                 input_errors = 0;
+                eofs = 0;
                 input
             }
             Err(err) => match err.kind() {
-                // Ctrl-D: exit with the last status, as sh does.
-                ErrorKind::UnexpectedEof => break,
+                // Ctrl-D: exit with the last status, as sh does (but see ignore_eof).
+                ErrorKind::UnexpectedEof => {
+                    if SHELL_ENV.with(|jobs| shell::startup::ignore_eof(&jobs.borrow(), &mut eofs))
+                    {
+                        continue;
+                    }
+                    break;
+                }
                 ErrorKind::Interrupted => {
                     // Ctrl-C (read as a key): an INT trap runs, as for the signal in bash.
                     shell::signals::note_ctrl_c();
@@ -1245,6 +1253,18 @@ impl BufRead for StdinScript {
                 Ok(n) => self.buf.truncate(n),
                 Err(err) => {
                     self.buf.clear();
+                    // A trapped signal came while the shell waited for more of its input (a
+                    // pipe, a FIFO): its command runs now, as in sh, not after the next
+                    // command comes.  (read_until then reads again.)
+                    if err.kind() == ErrorKind::Interrupted
+                        && shell::signals::pending_trap().is_some()
+                    {
+                        SHELL_ENV.with(|jobs| {
+                            if let Ok(mut jobs) = jobs.try_borrow_mut() {
+                                shell::traps::run_pending(&mut jobs);
+                            }
+                        });
+                    }
                     return Err(err);
                 }
             }
@@ -1295,7 +1315,6 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
     let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
     let prompts = interactive && POSIX_FIRST.get() && input.prompts();
     let mut heredoc: Option<shell::posix::parse::HereDocWait> = None;
-    let mut prev_backslash = false;
     let mut commands = 1;
     shell::set_script_name(Some(name));
     loop {
@@ -1340,10 +1359,8 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         unit.push_str(&text);
         // More of a here-document body that can't end it: still incomplete (see
         // shell::posix::parse::heredoc_wait), so don't check the whole unit again.
-        if let Some(wait) = &heredoc {
-            let may_end = wait.line_may_end(&text, prev_backslash);
-            prev_backslash = text.trim_end_matches(['\n', '\r']).ends_with('\\');
-            if !may_end {
+        if let Some(wait) = &mut heredoc {
+            if !wait.line_may_end(&text) {
                 continue;
             }
             heredoc = None;
@@ -1353,7 +1370,6 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             heredoc = shell_unit(&unit, mode)
                 .then(shell::posix::parse::heredoc_wait)
                 .flatten();
-            prev_backslash = text.trim_end_matches(['\n', '\r']).ends_with('\\');
             // With the rest of the text there, take the rest of the command at once.
             let Some(extra) = input
                 .rest()

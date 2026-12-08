@@ -2,7 +2,7 @@ mod unix;
 
 use crate::jobs::{Job, Jobs};
 pub use crate::platform::unix::*;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 
 /// Abstraction for a "platform" (for instance Unix or Windows).
@@ -15,9 +15,9 @@ pub trait Platform {
     fn get_term_settings(terminal: FileDesc) -> Result<TermSettings, io::Error>;
     /// Restore terminal settings and put the shell back into the foreground.
     fn restore_terminal(term_settings: &TermSettings, shell_pid: Pid) -> Result<(), io::Error>;
-    /// Put terminal in the foreground, loop until this succeeds.
-    /// Used during shell startup.
-    fn terminal_foreground(terminal: FileDesc);
+    /// Wait (stopped) until the shell is in terminal's foreground, at shell startup.  False if
+    /// it can't be (not the controlling terminal): no job control then.
+    fn terminal_foreground(terminal: FileDesc) -> bool;
     /// Puts the running process into its own process group.
     /// Do this during shell initialization.
     fn set_self_pgroup() -> Result<(), io::Error>;
@@ -49,14 +49,15 @@ pub trait Platform {
         keep: &[i32],
         child: &mut dyn FnMut(&mut Jobs) -> i32,
     ) -> Result<(), io::Error>;
-    /// Replace this (forked) process with the program argv\[0\] (found on PATH).  Only returns
-    /// if that fails, after printing the error as sh does, with the status to exit with: 127
-    /// if it was not found, 126 if it could not be run.
-    fn exec_argv(argv: &[OsString]) -> i32;
+    /// Replace this (forked) process with the program argv\[0\] (found on path, the shell's
+    /// $PATH, which needn't be exported).  Only returns if that fails, after printing the error
+    /// as sh does, with the status to exit with: 127 if it was not found, 126 if it could not
+    /// be run.
+    fn exec_argv(argv: &[OsString], path: Option<&OsStr>) -> i32;
     /// The exec built-in: replace the shell itself with argv\[0\], with the signals its
     /// children get.  Only returns if that fails (as exec_argv), with the shell's signals as
     /// they were.
-    fn exec_shell(argv: &[OsString]) -> i32;
+    fn exec_shell(argv: &[OsString], path: Option<&OsStr>) -> i32;
     /// The lowest address of the calling thread's stack (it grows down to there), or 0 if
     /// unknown (see crate::stack).
     fn stack_lowest_address() -> usize;

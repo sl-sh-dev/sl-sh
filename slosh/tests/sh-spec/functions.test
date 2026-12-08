@@ -314,3 +314,29 @@ x
 printf 'set() { echo f; }\necho after\n' > f.sh
 $SH f.sh 2>/dev/null; echo "st=$?"
 ## stdout: st=2
+
+#### type writes the word of ${x-word} in quotes so that it reads back
+f() { echo "${u-\$y}" "${u-a\}b}" "${u-'q'}" "${y#'a'}"; }
+y=abc
+f
+type f | sed 1d > def.sh
+unset -f f
+. ./def.sh
+f
+## skip: dash
+## stdout:
+$y a}b 'q' bc
+$y a}b 'q' bc
+
+#### local - restores the options when the function returns
+w() { local -; set -u -f; case $- in *u*) echo "in u";; esac; }
+w
+case $- in *u*|*f*) echo "leaked $-";; *) echo "restored";; esac
+v() { set -f; local -; set +f; }
+v
+case $- in *f*) echo "kept f";; esac
+set +f
+## stdout:
+in u
+restored
+kept f

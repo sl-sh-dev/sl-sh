@@ -21,7 +21,7 @@ use std::io::{ErrorKind, Write};
 
 fn main() {
     shell::signals::save_startup_signals();
-    let Some(config) = get_config() else {
+    let Some(config) = get_config(shell::config::SHELL_HELP) else {
         return;
     };
     if config.mode == Some(ScriptMode::Lisp) {
@@ -190,6 +190,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     // $LINENO counts the lines typed; ! in $PS1 is the number of the next command.
     let mut next_line = 1;
+    let mut eofs = 0;
     let mut commands = 1;
     'commands: loop {
         shell::traps::run_pending(jobs);
@@ -210,12 +211,16 @@ fn interactive(jobs: &mut Jobs) -> i32 {
             let prompt = shell::startup::prompt(kind, commands, jobs);
             let Some(read) = read_line(&mut con, prompt, jobs) else {
                 if text.is_empty() {
+                    if shell::startup::ignore_eof(jobs, &mut eofs) {
+                        continue;
+                    }
                     // Ctrl-D at $PS1: exit with the last status, as sh does.
                     break 'commands;
                 }
                 // The end in the middle of a command: run it, for its error.
                 break;
             };
+            eofs = 0;
             // Traps of signals that came while the line was read.
             shell::traps::run_pending(jobs);
             let Some(read) = read else {

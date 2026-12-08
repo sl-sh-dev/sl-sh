@@ -243,3 +243,77 @@ HOME=/ $SH t.sh
 / /tmp
 [/etc]
 //b
+
+#### assignments before a program are expanded by the shell, in order
+x=${y=5} /usr/bin/true; echo "y=$y"
+x=$((z=3)) /usr/bin/true; echo "z=$z"
+x=old
+f=1 x=$f sh -c 'echo "[$x]"'
+echo "x=$x f=${f-unset}"
+## stdout:
+y=5
+z=3
+[1]
+x=old f=unset
+
+#### an expansion error in an assignment before a program ends a script
+printf 'x=${u?oops} /usr/bin/true\necho after\n' > a.sh
+$SH a.sh 2>/dev/null; [ $? -ne 0 ] && echo ended
+printf 'set -u; x=$u /usr/bin/true\necho after\n' > b.sh
+$SH b.sh 2>/dev/null; [ $? -ne 0 ] && echo ended
+## stdout:
+ended
+ended
+
+#### quoted !, ^ and - in a bracket expression are the characters
+case b in ["!"a]) echo m1;; *) echo n1;; esac
+case b in [a"-"c]) echo m2;; *) echo n2;; esac
+case - in [a\-z]) echo m3;; *) echo n3;; esac
+case ^ in [\^a]) echo m4;; *) echo n4;; esac
+## stdout:
+n1
+n2
+m3
+m4
+
+#### ~ uses the shell's HOME, exported or not
+env -i PATH=/bin:/usr/bin $SH -c 'HOME=/x/home; echo ~ ~/a'
+## skip: bash
+## stdout: /x/home /x/home/a
+
+#### the PATH search uses the shell's PATH, exported or not
+mkdir -p bin; printf '#!/bin/sh\necho ran\n' > bin/tool; chmod +x bin/tool
+echo 'echo sourced' > bin/lib.sh
+P=$PWD/bin
+unset HOME PATH
+PATH=$P:/bin:/usr/bin
+tool; . lib.sh; command -v tool >/dev/null && echo found
+sh -c 'echo "${HOME-no-home}"'
+## stdout:
+ran
+sourced
+found
+no-home
+
+#### set -u allows ${#@} and ${@#x} with no parameters; ${@#x} works on each parameter
+set -- xa "xb c" xd; printf '[%s]' "${@#x}"; echo
+set -- a/ b// c; printf '[%s]' "${@%/}"; echo
+set -u; set --; echo "${#@} [${@#x}] [${*%y}]"
+## skip: dash
+## stdout:
+[a][b c][d]
+[a][b/][c]
+0 [] []
+
+#### removing a prefix or suffix from a long value is quick
+x=$(printf '%010000d' 0)/a/b
+i=0; while [ $i -lt 20 ]; do y=${x#*/}; z=${x##*z}; w=${x%%/*}; i=$((i+1)); done
+echo ${#y} ${#z} ${#w}
+## skip: dash
+## stdout: 3 10004 10000
+
+#### a brace range too big to expand stays as it is
+echo {1..99999999999} {-9223372036854775808..9223372036854775807}
+## stdout:
+{1..99999999999} {-9223372036854775808..9223372036854775807}
+## skip: bash dash

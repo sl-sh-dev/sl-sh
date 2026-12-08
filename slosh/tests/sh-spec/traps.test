@@ -295,3 +295,20 @@ done
 wait
 echo "n=$n late=$late"
 ## stdout: n=100 late=0
+
+#### trap '' CHLD doesn't lose the statuses of the shell's children
+trap '' CHLD
+x=$(exit 4); echo "subst $?"
+true; (exit 5); echo "sub $?"
+sh -c 'exit 3' & wait $!; echo "bg $?"
+## stdout:
+subst 4
+sub 5
+bg 3
+
+#### a trap runs while the shell waits for more of its input
+{ echo "trap 'echo got term; exit 3' TERM"; echo 'echo $$ > pid'; sleep 0.5; kill -TERM $(cat pid); sleep 2; echo 'echo after'; } | $SH
+echo "status $?"
+## stdout:
+got term
+status 3

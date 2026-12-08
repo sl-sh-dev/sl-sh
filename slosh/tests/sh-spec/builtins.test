@@ -1047,3 +1047,58 @@ st=1
 d=$PWD/gone; mkdir "$d"; cd "$d"; rmdir "$d"
 cd /; echo "${OLDPWD##*/}"
 ## stdout: gone
+
+#### getopts with a multi-byte char in the optstring
+getopts 'éa:' opt -a x; echo "$opt $OPTARG $OPTIND"
+## stdout: a x 3
+
+#### return with too many arguments still returns (status 2)
+# bash also drops the rest of the line; dash ignores the extra operand (status 1).
+f() { return 1 2; echo still; }
+f 2>/dev/null
+echo "f=$?"
+## skip: bash dash
+## stdout: f=2
+
+#### number operands may have blanks around them
+g() { return " 4"; }; g; echo "g=$?"
+set -- a b c; shift " 2"; echo "$#"
+for i in 1 2; do break "1 "; done; echo "i=$i"
+true; (exit " 3"); echo "x=$?"
+## stdout:
+g=4
+1
+i=1
+x=3
+
+#### cd ... in a script goes to a directory named ...
+mkdir -p d1/...
+cd d1/...; echo "${PWD##*/}"
+## stdout: ...
+
+#### -- ends readonly's, local's and ulimit's options
+(readonly -- -p) 2>/dev/null || echo bad-name
+f() { local -- z=1; echo "z=$z"; }; f
+ulimit -n -- "$(ulimit -n)" && echo ulimit-ok
+## skip: dash
+## stdout:
+bad-name
+z=1
+ulimit-ok
+
+#### a built-in whose output can't be written fails with a write error
+pwd >&- 2>/dev/null; echo "pwd=$?"
+umask >&- 2>/dev/null; echo "umask=$?"
+set -o >&- 2>/dev/null; echo "set=$?"
+pwd 2>&1 >&- | grep -c 'write error'
+## skip: dash
+## stdout:
+pwd=1
+umask=1
+set=1
+1
+
+#### an operand that isn't UTF-8 still runs the script
+printf 'echo "$#"\n' > n.sh
+$SH n.sh "$(printf 'a\377b')" x
+## stdout: 2

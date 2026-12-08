@@ -1,9 +1,10 @@
-/// println! that ignores a failed write (stdout closed or a pipe with no reader) instead of
-/// panicking: a built-in's output must never bring the shell down.
+/// println! for built-ins: never panics (stdout closed, or a pipe with no reader), and a failed
+/// write makes the built-in fail with a write error, as in sh (see write_stdout).
 macro_rules! outln {
     ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), $($arg)*);
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        $crate::write_stdout(line.as_bytes());
     }};
 }
 
@@ -87,6 +88,40 @@ pub fn msg_prefix() -> String {
         Some(name) => format!("{name}: line {}", lineno()),
         None => shell_name(),
     })
+}
+
+thread_local! {
+    /// The first write to stdout that failed since take_write_error (see write_stdout).
+    static WRITE_ERROR: std::cell::RefCell<Option<std::io::Error>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Write bytes to fd 1, after what Rust's stdout holds.  Written to the fd itself: Rust's stdout
+/// takes a closed fd 1 (`pwd >&-`) as success.  A failure is kept for take_write_error.
+pub(crate) fn write_stdout(bytes: &[u8]) {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        // Safety: rest is a valid buffer of rest.len() bytes.
+        let written = unsafe { nix::libc::write(1, rest.as_ptr().cast(), rest.len()) };
+        if written < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            WRITE_ERROR.with(|error| {
+                error.borrow_mut().get_or_insert(err);
+            });
+            return;
+        }
+        rest = &rest[written as usize..];
+    }
+}
+
+/// The write to stdout that failed since the last call, if one did (see write_stdout).
+pub(crate) fn take_write_error() -> Option<std::io::Error> {
+    WRITE_ERROR.with(|error| error.borrow_mut().take())
 }
 
 /// The text of an error as sh prints it: "No such file or directory" rather than Rust's

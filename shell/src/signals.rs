@@ -46,28 +46,28 @@ pub fn wake_fd() -> Option<RawFd> {
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return None;
     }
-    // Out of the way of the fds scripts use (exec 10>file), as Sys::dup_fd_high.
+    // Out of the way of the fds scripts use (exec 10>file), as Sys::dup_fd_high.  Not at
+    // all if it can't be (a tiny fd limit): a script could take a low fd over.
     let [read, write] = fds.map(|fd| {
         let high = [255, 10]
             .into_iter()
             .map(|min| unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
             .find(|high| *high >= 0);
-        let high = match high {
-            Some(high) => {
-                unsafe { libc::close(fd) };
-                high
+        unsafe { libc::close(fd) };
+        if let Some(high) = high {
+            unsafe {
+                let flags = libc::fcntl(high, libc::F_GETFL);
+                libc::fcntl(high, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
-            None => {
-                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-                fd
-            }
-        };
-        unsafe {
-            let flags = libc::fcntl(high, libc::F_GETFL);
-            libc::fcntl(high, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         high
     });
+    let (Some(read), Some(write)) = (read, write) else {
+        for fd in [read, write].into_iter().flatten() {
+            unsafe { libc::close(fd) };
+        }
+        return None;
+    };
     WAKE_READ.store(read, Ordering::Relaxed);
     // Last: a handler only writes once the pipe is complete.
     WAKE_WRITE.store(write, Ordering::Relaxed);
@@ -444,11 +444,15 @@ pub fn note_ctrl_c() {
     note_trapped(libc::SIGINT);
 }
 
-/// Block (true) or unblock the trapped signals.  fork blocks them so that one that comes
-/// before the child has reset its handlers gets the default action in the child (not lost
-/// as a trap the child has forgotten), and is still the parent's when it is for the parent.
+/// Block (true) or unblock the trapped signals, and SIGINT if the shell handles it.  fork
+/// blocks them so that one that comes before the child has reset its handlers gets the default
+/// action in the child (not lost as a trap the child has forgotten, or a Ctrl-C the child's
+/// copy of the shell's handler swallows), and is still the parent's when it is for the parent.
 pub fn block_trapped(block: bool) {
-    let mask = TRAPPED.load(Ordering::Relaxed);
+    let mut mask = TRAPPED.load(Ordering::Relaxed);
+    if SIG_INT_HANDLED.load(Ordering::Relaxed) {
+        mask |= bit(libc::SIGINT);
+    }
     if mask == 0 {
         return;
     }
@@ -490,9 +494,16 @@ pub fn catch_signal(sig: i32) -> Result<(), nix::errno::Errno> {
     Ok(())
 }
 
-/// Ignore sig (trap '' SIG).
+/// Ignore sig (trap '' SIG).  Not SIGCHLD in the shell itself: ignored, the system reaps the
+/// children and their statuses are lost.  It stays ignored in the commands the shell starts
+/// (see set_kept_ignored), as bash.
 pub fn ignore_signal(sig: i32) -> Result<(), nix::errno::Errno> {
-    set_handler(sig, libc::SIG_IGN, 0)?;
+    let handler = if sig == libc::SIGCHLD {
+        libc::SIG_DFL
+    } else {
+        libc::SIG_IGN
+    };
+    set_handler(sig, handler, 0)?;
     TRAPPED.fetch_and(!bit(sig), Ordering::Relaxed);
     Ok(())
 }
@@ -562,9 +573,15 @@ pub fn clear_pending(sig: i32) {
     PENDING.fetch_and(!bit(sig), Ordering::Relaxed);
 }
 
-/// Ignore sig in this process and keep it ignored in the commands it starts.
+/// Ignore sig in this process and keep it ignored in the commands it starts.  SIGCHLD only in
+/// those (see ignore_signal): the shell gets the default action.
 pub fn keep_ignored(sig: Signal) {
-    let _ = unsafe { signal::signal(sig, SigHandler::SigIgn) };
+    let handler = if sig == Signal::SIGCHLD {
+        SigHandler::SigDfl
+    } else {
+        SigHandler::SigIgn
+    };
+    let _ = unsafe { signal::signal(sig, handler) };
     KEEP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
 }
 

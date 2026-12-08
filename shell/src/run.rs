@@ -4,10 +4,19 @@ use crate::signals::{install_sigint_handler, mask_signals};
 use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-pub fn setup_shell_tty(shell_terminal: FileDesc) {
-    Sys::terminal_foreground(shell_terminal);
+/// Set up an interactive shell on its terminal: in the foreground, in its own process group,
+/// with the terminal, and its signals.  Returns whether it can have job control (false if the
+/// terminal can't be had; the shell is still interactive).
+pub fn setup_shell_tty(shell_terminal: FileDesc) -> bool {
     // An interactive shell can trap what was ignored when it started.
     crate::signals::forget_entry_ignored();
+    if !Sys::terminal_foreground(shell_terminal) {
+        crate::startup::interactive_signals(false);
+        if !install_sigint_handler() {
+            std::process::exit(1)
+        }
+        return false;
+    }
 
     mask_signals();
 
@@ -25,15 +34,20 @@ pub fn setup_shell_tty(shell_terminal: FileDesc) {
         errln!("Couldn't put the shell in its own process group: {}\n", err)
     }
     /* Grab control of the terminal.  */
-    if let Err(err) = Sys::grab_terminal(shell_terminal) {
-        errln!("Couldn't grab control of terminal: {err}");
-        return;
-    }
-    Sys::keep_terminal(shell_terminal);
-
+    let grabbed = match Sys::grab_terminal(shell_terminal) {
+        Ok(()) => {
+            Sys::keep_terminal(shell_terminal);
+            true
+        }
+        Err(err) => {
+            errln!("Couldn't grab control of terminal: {err}");
+            false
+        }
+    };
     if !install_sigint_handler() {
         std::process::exit(1)
     }
+    grabbed
 }
 
 /// The process group the interactive shell started in (0: none to give the terminal back to),

@@ -253,3 +253,20 @@ $SH e.sh 2>/dev/null || echo failed
 ## stdout:
 failed
 failed
+
+#### a here-document line ending in a backslash joins the next, read from a pipe too
+printf 'cat <<E\nE\\\nx\nE\necho next\n' > hd.sh
+$SH hd.sh
+cat hd.sh | $SH
+## stdout:
+Ex
+next
+Ex
+next
+
+#### a long here-document whose lines end in backslashes is read quickly from a pipe
+{ echo 'cat <<E | wc -l'; i=0; while [ $i -lt 3000 ]; do echo "a$i \\"; echo "b$i"; i=$((i+1)); done; echo E; echo 'echo done'; } > hd.sh
+cat hd.sh | $SH | tr -d ' '
+## stdout:
+3000
+done

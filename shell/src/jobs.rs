@@ -329,6 +329,8 @@ pub struct Jobs {
     /// One frame per function call running: the variables its `local` saved, to restore when
     /// it returns.
     frames: Vec<Vec<SavedVar>>,
+    /// For each frame, the options `local -` saved, to restore when the call returns.
+    frame_options: Vec<Option<Options>>,
     /// How many `.` (source) files are running (`return` leaves one).
     sourcing: usize,
     /// Variables made readonly.
@@ -433,6 +435,7 @@ impl Jobs {
             hashed: BTreeMap::new(),
             function_files: HashMap::new(),
             frames: Vec::new(),
+            frame_options: Vec::new(),
             sourcing: 0,
             readonly: HashSet::new(),
             export_when_set: HashSet::new(),
@@ -498,11 +501,31 @@ impl Jobs {
     /// Start a function call's frame for its `local` variables.
     pub fn push_frame(&mut self) {
         self.frames.push(Vec::new());
+        self.frame_options.push(None);
     }
 
-    /// End the innermost function call: the variables its `local` saved, to restore.
+    /// End the innermost function call: the variables its `local` saved, to restore.  The
+    /// options `local -` saved are restored now.
     pub fn pop_frame(&mut self) -> Vec<SavedVar> {
+        if let Some(Some(saved)) = self.frame_options.pop() {
+            for (name, on) in saved.list() {
+                if let Some(opt) = Opt::from_name(name)
+                    && self.option(opt) != on
+                {
+                    self.set_option(opt, on);
+                }
+            }
+        }
         self.frames.pop().unwrap_or_default()
+    }
+
+    /// `local -`: the options come back as they are now when the innermost function call
+    /// returns (once per call).
+    pub fn save_local_options(&mut self) {
+        let options = self.options;
+        if let Some(saved @ None) = self.frame_options.last_mut() {
+            *saved = Some(options);
+        }
     }
 
     /// Record a variable's old value in the innermost function call (once per call), so it is

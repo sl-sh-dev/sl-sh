@@ -3,14 +3,15 @@
 //! A pattern is text where `*`, `?` and `[...]` are special and a backslash makes the next
 //! character literal (the expander escapes quoted characters this way, see escape).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
-/// Escape text so every character in it matches itself.
+/// Escape text so every character in it matches itself, in a bracket expression too (a quoted
+/// `!`, `^` or `-` there is the character, not negation or a range: `[a"-"c]`).
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\' | '!' | '^' | '-') {
             out.push('\\');
         }
         out.push(ch);
@@ -51,6 +52,11 @@ fn unescape(pattern: &str) -> String {
 pub fn matches(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
+    matches_chars(&pattern, &text)
+}
+
+/// matches, on chars already collected (for matching one pattern many times).
+pub fn matches_chars(pattern: &[char], text: &[char]) -> bool {
     let (mut p, mut t) = (0, 0);
     // Where to go back to after the last `*`: the pattern after it and the text it took.
     let mut star: Option<(usize, usize)> = None;
@@ -62,7 +68,7 @@ pub fn matches(pattern: &str, text: &str) -> bool {
                 continue;
             }
             Some('?') => Some(p + 1),
-            Some('[') => match bracket(&pattern, p, text[t]) {
+            Some('[') => match bracket(pattern, p, text[t]) {
                 Some((true, next)) => Some(next),
                 Some((false, _)) => None,
                 // No closing ], so the [ is just a character.
@@ -155,41 +161,51 @@ fn element(pattern: &[char], i: usize) -> (char, usize) {
 /// The paths matching a pattern, sorted (pathname expansion, 2.13.3).  Empty if nothing
 /// matches.  A wildcard never matches `/`, or a `.` at the start of a name unless the pattern
 /// part starts with `.` (and never `.` or `..`).  The path keeps the pattern's slashes (`*/`
-/// gives `dir/`).
+/// gives `dir/`).  A name that isn't UTF-8 is matched with U+FFFD for its bad bytes, and comes
+/// back as it is.
 pub fn glob_paths(pattern: &str) -> Vec<OsString> {
     let parts: Vec<&str> = pattern.split('/').collect();
-    let mut paths = vec![String::new()];
+    let mut paths = vec![OsString::new()];
     // Text was added after the names read from a directory: the paths may not exist.
     let mut unchecked = true;
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
-            paths.iter_mut().for_each(|path| path.push('/'));
+            paths.iter_mut().for_each(|path| path.push("/"));
         }
         if part.is_empty() {
             continue;
         }
         if !has_special(part) {
             let part = unescape(part);
-            paths.iter_mut().for_each(|path| path.push_str(&part));
+            paths.iter_mut().for_each(|path| path.push(&part));
             unchecked = true;
             continue;
         }
         unchecked = false;
         let mut next = Vec::new();
         for path in &paths {
-            let dir = if path.is_empty() { "." } else { path.as_str() };
+            let dir = if path.is_empty() {
+                OsStr::new(".")
+            } else {
+                path.as_os_str()
+            };
             let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };
-            let mut names: Vec<String> = entries
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            let mut names: Vec<OsString> = entries
+                .filter_map(|entry| Some(entry.ok()?.file_name()))
                 .filter(|name| {
+                    let name = name.to_string_lossy();
                     (!name.starts_with('.') || part.starts_with('.') || part.starts_with("\\."))
-                        && matches(part, name)
+                        && matches(part, &name)
                 })
                 .collect();
             names.sort();
-            next.extend(names.into_iter().map(|name| format!("{path}{name}")));
+            next.extend(names.into_iter().map(|name| {
+                let mut found = path.clone();
+                found.push(name);
+                found
+            }));
         }
         paths = next;
         if paths.is_empty() {
@@ -208,7 +224,7 @@ pub fn glob_paths(pattern: &str) -> Vec<OsString> {
         }
     });
     paths.sort();
-    paths.into_iter().map(OsString::from).collect()
+    paths
 }
 
 #[cfg(test)]

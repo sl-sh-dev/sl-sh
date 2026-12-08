@@ -54,16 +54,39 @@ impl Platform for Sys {
         Ok(())
     }
 
-    /// Put terminal in the foreground, loop until this succeeds.
-    /// Used during shell startup.
-    fn terminal_foreground(terminal: UnixFileDesc) {
-        /* Loop until we are in the foreground.  */
-        let mut shell_pgid = unistd::getpgrp();
-        while unistd::tcgetpgrp(terminal) != Ok(shell_pgid) {
-            if let Err(err) = signal::kill(shell_pgid, Signal::SIGTTIN) {
-                errln!("Error sending sigttin: {}.", err);
+    /// Wait until the shell's process group is the terminal's foreground one (shell startup):
+    /// in the background (`shell -i &`), the shell's group stops itself with SIGTTIN (its
+    /// default action, even if it was ignored) until it is brought to the foreground, as bash.
+    /// False if terminal has no foreground group to wait for (it is not the controlling
+    /// terminal): the shell then has no job control.
+    fn terminal_foreground(terminal: UnixFileDesc) -> bool {
+        loop {
+            match unistd::tcgetpgrp(terminal) {
+                Ok(foreground) if foreground == unistd::getpgrp() => return true,
+                Ok(_) => {
+                    // Safety: setting a signal's action, put back after.
+                    let old = unsafe { signal::signal(Signal::SIGTTIN, SigHandler::SigDfl) };
+                    // (0: the shell's own process group.)
+                    if let Err(err) = signal::kill(unistd::Pid::from_raw(0), Signal::SIGTTIN) {
+                        errln!(
+                            "{}: can't stop for the terminal: {err}",
+                            crate::msg_prefix()
+                        );
+                        return false;
+                    }
+                    if let Ok(old) = old {
+                        let _ = unsafe { signal::signal(Signal::SIGTTIN, old) };
+                    }
+                }
+                Err(err) => {
+                    let reason = crate::error_reason(&io::Error::from(err));
+                    errln!(
+                        "{}: cannot set terminal process group ({reason}): no job control in this shell",
+                        crate::msg_prefix()
+                    );
+                    return false;
+                }
             }
-            shell_pgid = unistd::getpgrp();
         }
     }
 
@@ -202,7 +225,7 @@ impl Platform for Sys {
         Ok(())
     }
 
-    fn exec_argv(argv: &[OsString]) -> i32 {
+    fn exec_argv(argv: &[OsString], path: Option<&OsStr>) -> i32 {
         let Some(program) = argv.first() else {
             return 0;
         };
@@ -218,8 +241,26 @@ impl Platform for Sys {
         }
         let mut ptrs: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
         ptrs.push(ptr::null());
-        unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };
-        exec_error_status(program, &io::Error::last_os_error())
+        // execvp searches the environment's PATH; the shell's can differ (not exported, after
+        // `unset PATH; PATH=...`): then find the program here.
+        let name = program.to_string_lossy();
+        let file = match path {
+            Some(search)
+                if !name.contains('/') && std::env::var_os("PATH").as_deref() != Some(search) =>
+            {
+                let found = crate::builtins::find_files_in(&name, false, Some(search.into()));
+                match found.into_iter().next() {
+                    Some(found) => os2c(found.as_os_str(), &mut saw_nul),
+                    None => {
+                        let err = io::Error::from_raw_os_error(libc::ENOENT);
+                        return exec_error_status(program, &err, path);
+                    }
+                }
+            }
+            _ => args[0].clone(),
+        };
+        unsafe { libc::execvp(file.as_ptr(), ptrs.as_ptr()) };
+        exec_error_status(program, &io::Error::last_os_error(), path)
     }
 
     fn dup_fd_high(fd: UnixFileDesc) -> Result<UnixFileDesc, io::Error> {
@@ -234,7 +275,7 @@ impl Platform for Sys {
         stack::lowest_address()
     }
 
-    fn exec_shell(argv: &[OsString]) -> i32 {
+    fn exec_shell(argv: &[OsString], path: Option<&OsStr>) -> i32 {
         let mut old = Vec::new();
         let sigs = crate::signals::CHILD_SIGNALS
             .iter()
@@ -246,7 +287,7 @@ impl Platform for Sys {
             }
         }
         reset_child_signals();
-        let status = Self::exec_argv(argv);
+        let status = Self::exec_argv(argv, path);
         for (sig, action) in old {
             unsafe { libc::sigaction(sig, &action, ptr::null_mut()) };
         }
@@ -723,7 +764,7 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
 
 /// Print the error for a failed exec the way sh does, and return the exit status for it: 127
 /// if the command was not found, 126 if it was found but could not be run.
-fn exec_error_status(program: &OsStr, err: &io::Error) -> i32 {
+fn exec_error_status(program: &OsStr, err: &io::Error, search: Option<&OsStr>) -> i32 {
     let shell = crate::msg_prefix();
     let program = program.to_string_lossy();
     let reason = crate::error_reason(err);
@@ -731,8 +772,8 @@ fn exec_error_status(program: &OsStr, err: &io::Error) -> i32 {
     let path = if program.contains('/') {
         Some(std::path::PathBuf::from(&*program))
     } else {
-        std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths)
+        search.and_then(|paths| {
+            std::env::split_paths(paths)
                 .map(|dir| dir.join(&*program))
                 .find(|path| path.is_file())
         })

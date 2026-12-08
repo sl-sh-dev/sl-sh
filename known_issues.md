@@ -44,6 +44,12 @@ design, a limitation, or open.
   a time. Changing the REPL touches its Lisp path. **Open.**
 - **`!` in `$PS1`** counts commands from 1, not from the history number.
   **Open**, cosmetic.
+- **`set -m` in a script does nothing**: only an interactive shell has job
+  control. A script's shell isn't a process group leader, and taking the
+  terminal back after a job would need SIGTTOU handled. **Open.**
+- **A trap doesn't run while the interactive shell waits at its prompt**: it
+  runs when the next line has been read (a trapped signal while a command
+  runs, or while a script waits for input, runs it at once). **Open.**
 - **Completion and colouring that know POSIX keywords**, and Lisp access to
   shell variables and functions: Phase 6e, not started.
 
@@ -57,6 +63,8 @@ design, a limitation, or open.
   example while its arguments were expanded. bash and dash only see such a
   signal once input comes. **By design** (it is how the signal window is
   closed: the shell's handlers write to a pipe that `read` and `wait` watch).
+- A CHLD trap runs once for the children that end while it runs, not once
+  per child as in bash. **Minor.**
 - `command -v ./foo` prints an absolute path, as POSIX says (bash and dash
   print `./foo`). **By design.**
 - `continue 1 2` and `return` outside a function are status 2, as bash.
@@ -73,6 +81,19 @@ design, a limitation, or open.
   (the `shell` binary switches). **Open.**
 - `$0` in a Lisp script, and in `(sh "echo $0")` from it, is the full
   argv[0] (was `slosh`). **Minor.**
+- A syntax error inside backquotes is found when the script is parsed, so
+  it ends a script even in a branch that doesn't run (bash and dash find it
+  when the substitution runs). `$(...)` behaves the same in all three.
+  **Open**: it needs backquote text kept unparsed until it runs.
+- `!` must be followed by a pipeline: `! ;` and `true | ! false` are syntax
+  errors, as in dash (bash takes a lone `!` as false). `! ! cmd` is `cmd`,
+  as in bash (dash: an error). **By design.**
+- `exit 1 2` and `shift 1 2` warn ("too many arguments") and the rest of
+  the line runs; bash `--posix` drops the rest of that line, dash exits.
+  `unalias` with no operands is status 0 (dash; bash: 2). **Minor.**
+- Brace expansion (not in POSIX) has no `{01..03}` zero padding or
+  `{a..e..2}` step, and a range of more than about a million values stays
+  as it is rather than expand. **By design.**
 - `$PWD`/`pwd` corner cases that Oils tests (`unset PWD; pwd`, lying about
   `PWD` before any `cd`) differ from bash and dash. **Open**, minor.
 - `getopts` with `OPTIND` reused across different option strings, `kill -l
@@ -82,7 +103,9 @@ design, a limitation, or open.
 ## Limitations
 
 - **Variable values are Rust strings**: a non-UTF-8 byte (from
-  `$(printf '\377')`, or `$'\377'`) becomes U+FFFD.
+  `$(printf '\377')`, `$'\377'`, or a Latin-1 file name in `for f in *`)
+  becomes U+FFFD. A glob used directly as arguments (`rm caf*`) keeps the
+  file names as they are.
 - **A NUL in `$(...)` output** is an error when assigned (bash drops it
   with a warning).
 - **Whether SIGPIPE was ignored when slosh started** is recorded by an
@@ -95,9 +118,21 @@ design, a limitation, or open.
   wake pipe for signals), as in bash. A script that closes or reuses them
   (`exec 256>file`) can break the shell; a high fd for `read -u` (1024 and
   up) can't be watched, so a signal can wait for input there.
+- **Copies of fds a redirection replaces are kept at 10 and up** while the
+  command runs, so a script using fds 10 and up inside a redirected group
+  (`{ exec 10>f; ...; } 3>/dev/null`) can collide with them. POSIX only
+  promises fds 0 to 9; bash is also odd here.
 - **Long multi-line commands read from stdin** (other than here-documents)
-  are still parsed again for each line, so a very long function piped into
-  the shell is slow (quadratic). Here-documents and `-c` text are linear.
+  are parsed again for each line, so a very long function piped into the
+  shell is slow (quadratic). Script files, here-documents and `-c` text are
+  linear, though parsing is slower than bash's (about half a second per MB
+  in a release build).
+- **Finished background jobs stay on the jobs list until `wait`** (as
+  POSIX asks), and starting a job scans the list, so a script that starts
+  thousands of jobs without `wait` slows down.
+- **`read` from a pipe or terminal is slower with a trap set** (or at an
+  interactive prompt): it checks for signals before each byte, about 40%
+  slower for `while read` over a pipe.
 - **The slosh debugger** (after a Lisp error at the interactive prompt)
   writes its history to `./history_debug` in the current directory.
 

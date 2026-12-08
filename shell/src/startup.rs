@@ -52,8 +52,8 @@ pub fn init_vars(jobs: &mut Jobs) {
 
 /// Read the startup files of a POSIX shell, as sh does: a login shell runs `/etc/profile` then
 /// `~/.profile`; then an interactive one runs the file `$ENV` names (after parameter
-/// expansion; only if the user and effective user are the same, as POSIX says).  A file that
-/// doesn't exist is skipped.
+/// expansion; only if the real and effective user and group are the same, as POSIX says).  A
+/// file that doesn't exist is skipped.
 pub fn read_startup_files(login: bool, interactive: bool, jobs: &mut Jobs) {
     if login {
         source_if_exists("/etc/profile", jobs);
@@ -64,6 +64,7 @@ pub fn read_startup_files(login: bool, interactive: bool, jobs: &mut Jobs) {
     }
     if interactive
         && Sys::current_uid() == Sys::effective_uid()
+        && unsafe { nix::libc::getgid() == nix::libc::getegid() }
         && let Some(file) = crate::posix::expand::param_value(jobs, "ENV")
     {
         let file = expand_quietly(&file, jobs);
@@ -92,6 +93,18 @@ pub enum PromptKind {
     Primary,
     /// `$PS2`, before each line that continues a command.
     Continuation,
+}
+
+/// Ctrl-D at the primary prompt with `set -o ignoreeof`: say how to leave and keep reading
+/// (true), as sh.  As bash, the tenth one in a row (eofs counts them) exits anyway, so input
+/// that is really gone doesn't loop forever.
+pub fn ignore_eof(jobs: &Jobs, eofs: &mut u32) -> bool {
+    if !jobs.option(crate::options::Opt::Ignoreeof) || *eofs >= 9 {
+        return false;
+    }
+    *eofs += 1;
+    errln!("Use \"exit\" to leave the shell.");
+    true
 }
 
 /// The prompt to show, as sh makes it: `$PS1` (default `$ ` , or `# ` for root) or `$PS2`
@@ -143,11 +156,13 @@ fn history_bangs(text: &str, number: usize) -> String {
 /// group in the foreground, the interactive signals, `$-` with i and m.  Before the startup
 /// files are read, so they run in the shell sh -i is (Ctrl-C doesn't kill it, `$-` has i).
 pub fn interactive_tty(jobs: &mut Jobs) {
-    crate::run::setup_shell_tty(crate::platform::STDIN_FILENO);
+    let job_control = crate::run::setup_shell_tty(crate::platform::STDIN_FILENO);
     jobs.set_interactive(true);
-    jobs.set_job_control(true);
-    jobs.set_option(crate::options::Opt::Monitor, true);
-    jobs.cap_term();
+    if job_control {
+        jobs.set_job_control(true);
+        jobs.set_option(crate::options::Opt::Monitor, true);
+        jobs.cap_term();
+    }
 }
 
 /// Set up the signals of an interactive shell, as sh does: SIGINT is caught (Ctrl-C stops the
@@ -170,10 +185,6 @@ pub fn interactive_signals(job_control: bool) {
     }
 }
 
-/// Let SIGPIPE end the shell, as it does sh: a shell writing to a pipe nobody reads (`slosh -c
-/// 'while :; do umask; done' | head -1`) must stop.  The Rust runtime ignores it before main;
-/// this puts back the default, unless it was ignored when the shell started (see
-/// signals::save_startup_signals).
 /// Ignore SIGPIPE again (for Lisp code, which sees a closed pipe as an error), unless a trap
 /// set it; see default_sigpipe.
 pub fn ignore_sigpipe(jobs: &mut Jobs) {
@@ -190,6 +201,10 @@ pub fn shell_sigpipe(jobs: &mut Jobs) {
     }
 }
 
+/// Let SIGPIPE end the shell, as it does sh: a shell writing to a pipe nobody reads (`slosh -c
+/// 'while :; do umask; done' | head -1`) must stop.  The Rust runtime ignores it before main;
+/// this puts back the default, unless it was ignored when the shell started (see
+/// signals::save_startup_signals).
 pub fn default_sigpipe() {
     if !signals::ignored_at_startup(libc::SIGPIPE) {
         // Safety: setting a signal's action to the default.

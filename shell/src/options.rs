@@ -25,7 +25,7 @@ pub enum Opt {
     Verbose,
     /// -x: write each command to standard error (after $PS4) before it runs.
     Xtrace,
-    /// -o ignoreeof (accepted, no effect).
+    /// -o ignoreeof: Ctrl-D at the prompt doesn't exit (see startup::ignore_eof).
     Ignoreeof,
     /// -o nolog (accepted, no effect).
     Nolog,

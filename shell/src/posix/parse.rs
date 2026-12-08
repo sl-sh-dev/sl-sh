@@ -49,18 +49,31 @@ pub struct HereDocWait {
     pub delimiter: String,
     pub strip_tabs: bool,
     pub quoted: bool,
+    /// In a body that is expanded, the lines before the next one that end in a backslash,
+    /// joined (the backslash-newlines taken out): the next line goes on from them.
+    joined: String,
 }
 
 impl HereDocWait {
-    /// Could line (one line of text, with or without its newline) end the body?  If not, a
-    /// reader that has been told the text is incomplete needn't parse it again with this line:
-    /// only the delimiter line (or a backslash joining lines, in a body that is expanded)
-    /// can.  prev_backslash: the line before it ended in a backslash.
-    pub fn line_may_end(&self, line: &str, prev_backslash: bool) -> bool {
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        if !self.quoted && (prev_backslash || line.ends_with('\\')) {
+    /// Could line (the next line of text after where the parse stopped, or after the line
+    /// given last) end the body?  If not, a reader that has been told the text is incomplete
+    /// needn't parse it again with this line: only the delimiter line can end it (in a body
+    /// that is expanded, after lines a backslash joins).  A line without its newline (the text
+    /// ends) may.
+    pub fn line_may_end(&mut self, line: &str) -> bool {
+        let Some(line) = line.strip_suffix('\n') else {
             return true;
+        };
+        if !self.quoted && line.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 1 {
+            self.joined.push_str(&line[..line.len() - 1]);
+            return false;
         }
+        let joined = std::mem::take(&mut self.joined);
+        let line = if joined.is_empty() {
+            line
+        } else {
+            &(joined + line)
+        };
         let line = if self.strip_tabs {
             line.trim_start_matches('\t')
         } else {
@@ -131,6 +144,9 @@ pub fn parse_first(
             .map_or(text.len(), |(at, _)| at);
         Ok((program, bytes))
     });
+    if !matches!(result, Err(ParseError::Incomplete)) {
+        set_heredoc_wait(None);
+    }
     if result.is_err() {
         crate::set_lineno(parser.error_line(&result));
     } else {
@@ -166,6 +182,9 @@ fn parse_lines(
         parser.finish(&mut program)?;
         Ok(program)
     });
+    if !matches!(result, Err(ParseError::Incomplete)) {
+        set_heredoc_wait(None);
+    }
     let line = parser.error_line(&result);
     warnings.append(&mut parser.warnings);
     (result, line)
@@ -218,6 +237,11 @@ struct Parser<'a> {
     spliced: isize,
     /// Warnings to print if what was parsed runs (see print_warnings).
     warnings: Vec<String>,
+    /// Was the nesting limit hit?  The error then stands: reading the text another way (see
+    /// try_arith) would only hit it again, once more for every level.
+    too_deep: bool,
+    /// How many `'` arith_expr has met (see try_arith).
+    arith_squotes: usize,
     /// How many $(...) the parser is inside.
     depth: usize,
     /// Parsing the value of an assignment (x=...): in ${x-word} there, a ~ after a : is expanded
@@ -276,6 +300,8 @@ impl<'a> Parser<'a> {
             one_line: false,
             spliced: 0,
             warnings: Vec::new(),
+            too_deep: false,
+            arith_squotes: 0,
             depth: 0,
             assign_value: false,
         }
@@ -615,21 +641,18 @@ impl<'a> Parser<'a> {
 
     fn pipeline(&mut self) -> Result<Pipeline> {
         self.skip_blanks();
-        // ! is a word of its own: then a blank, a newline or the end, maybe after line
-        // continuations (but not !\x).
-        let bang = self.peek() == Some('!') && {
-            let _ = self.op_at(1, |_| false);
-            let mut at = self.pos + 1;
-            while self.chars.get(at) == Some(&'\\') && self.chars.get(at + 1) == Some(&'\n') {
-                at += 2;
-            }
-            self.chars
-                .get(at)
-                .is_none_or(|&ch| is_blank(ch) || ch == '\n')
-        };
-        if bang {
+        // `! ! cmd` is cmd (as bash).
+        let mut bang = false;
+        while self.at_bang() {
+            bang = !bang;
             self.pos += 1;
             self.skip_blanks();
+            // A pipeline follows (`!` alone, or `! | cmd`, is an error, as in bash and dash).
+            match self.peek() {
+                Some('\n') => return Err(syntax_near("newline")),
+                Some(ch @ (';' | '&' | '|' | ')')) => return Err(syntax_near(&ch.to_string())),
+                _ => {}
+            }
         }
         let mut commands = vec![self.command()?];
         loop {
@@ -637,6 +660,10 @@ impl<'a> Parser<'a> {
             if self.peek() == Some('|') && self.op_at(1, |ch| ch == '|') != Some('|') {
                 self.pos += 1;
                 self.linebreak_aliases()?;
+                // Only a pipeline starts with `!`, not a command in one.
+                if self.at_bang() {
+                    return Err(syntax_near("!"));
+                }
                 commands.push(self.command()?);
             } else {
                 return Ok(Pipeline { bang, commands });
@@ -644,8 +671,24 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Is the `!` reserved word next?  A word of its own: `!` then a blank, a newline, the end
+    /// or an operator, maybe after line continuations (but not !\x, or `!=`).
+    fn at_bang(&mut self) -> bool {
+        self.peek() == Some('!') && {
+            let _ = self.op_at(1, |_| false);
+            let mut at = self.pos + 1;
+            while self.chars.get(at) == Some(&'\\') && self.chars.get(at + 1) == Some(&'\n') {
+                at += 2;
+            }
+            self.chars
+                .get(at)
+                .is_none_or(|&ch| is_blank(ch) || matches!(ch, '\n' | ';' | '&' | '|' | '(' | ')'))
+        }
+    }
+
     fn command(&mut self) -> Result<Command> {
         if crate::stack::low() {
+            self.too_deep = true;
             return Err(ParseError::Syntax(crate::stack::TOO_DEEP.into()));
         }
         // Substitute an alias for the command name first: its text can start a subshell.
@@ -1436,6 +1479,7 @@ impl<'a> Parser<'a> {
     /// special.
     fn dollar(&mut self, dquoted: bool) -> Result<WordPart> {
         if crate::stack::low() {
+            self.too_deep = true;
             return Err(ParseError::Syntax(crate::stack::TOO_DEEP.into()));
         }
         self.pos += 1;
@@ -1511,11 +1555,22 @@ impl<'a> Parser<'a> {
             self.warnings.len(),
         );
         let (rotations, moved_to_end) = (self.rotations.len(), self.moved_to_end);
+        let squotes = self.arith_squotes;
         self.pos += 2;
         match self.arith_expr(false) {
             Ok((expr, _)) => Ok(Some(expr)),
-            Err(ParseError::Syntax(_)) => {
-                // Forget here-documents met on the way: they are read again.
+            // Not arithmetic.  Nor if it never ends after a `'`: that quotes in a command
+            // (`$((echo ')') )`), and is an error in arithmetic anyway.
+            Err(err)
+                if !self.too_deep
+                    && match err {
+                        ParseError::Syntax(_) => true,
+                        ParseError::Incomplete => self.arith_squotes > squotes,
+                    } =>
+            {
+                // Forget here-documents met on the way: they are read again (and one the
+                // text ran out in is waited for only if that reading runs out in it too).
+                set_heredoc_wait(None);
                 self.pos = start;
                 self.pending.truncate(pending);
                 self.bodies.truncate(bodies);
@@ -1602,6 +1657,9 @@ impl<'a> Parser<'a> {
                 '$' => self.dollar(true)?,
                 '`' => self.backquote(true)?,
                 _ => {
+                    if ch == '\'' {
+                        self.arith_squotes += 1;
+                    }
                     text.push(ch);
                     self.pos += 1;
                     continue;
@@ -1874,11 +1932,14 @@ impl<'a> Parser<'a> {
 
     /// The text ran out in heredoc's body: Incomplete, noting what it waits for (heredoc_wait;
     /// an Incomplete is never recovered from, so it is the parse's result).
-    fn wait_for(&self, heredoc: &PendingHereDoc) -> ParseError {
+    /// The body of heredoc needs more text.  joined: the lines (backslash-newlines out) that
+    /// the line where the text ends (or the next one) goes on from.
+    fn wait_for(&self, heredoc: &PendingHereDoc, joined: &str) -> ParseError {
         set_heredoc_wait(Some(HereDocWait {
             delimiter: heredoc.delimiter.clone(),
             strip_tabs: heredoc.strip_tabs,
             quoted: heredoc.quoted,
+            joined: joined.to_string(),
         }));
         ParseError::Incomplete
     }
@@ -1893,13 +1954,15 @@ impl<'a> Parser<'a> {
                     self.heredoc_at_end(heredoc);
                     break;
                 }
-                return Err(self.wait_for(heredoc));
+                return Err(self.wait_for(heredoc, ""));
             }
             let start = self.pos;
             while self.peek().is_some_and(|ch| ch != '\n') {
                 self.pos += 1;
             }
             let mut line = self.text(start, self.pos);
+            // Where in line its last physical line starts.
+            let mut last_start = 0;
             let mut at_end = self.peek().is_none();
             if !at_end {
                 self.pos += 1;
@@ -1911,6 +1974,11 @@ impl<'a> Parser<'a> {
                 && line.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 1
             {
                 line.pop();
+                if self.pos >= self.chars.len() && !self.whole {
+                    // The line it joins isn't read yet (`E\` is no delimiter by itself).
+                    return Err(self.wait_for(heredoc, &line));
+                }
+                last_start = line.len();
                 let start = self.pos;
                 while self.peek().is_some_and(|ch| ch != '\n') {
                     self.pos += 1;
@@ -1928,7 +1996,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if at_end && !self.whole {
-                return Err(self.wait_for(heredoc));
+                return Err(self.wait_for(heredoc, &line[..last_start]));
             }
             body.push_str(&line);
             body.push('\n');
@@ -1950,6 +2018,8 @@ impl<'a> Parser<'a> {
             parser.fill_heredocs_word(&mut word)?;
             Ok(word)
         });
+        // The body is all there: nothing in it waits for more.
+        set_heredoc_wait(None);
         word.map_err(|err| match err {
             ParseError::Incomplete => {
                 ParseError::Syntax("unexpected end of file in a here-document".into())
