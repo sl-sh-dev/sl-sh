@@ -74,7 +74,8 @@ pub fn parse_first(
     let mut parser = Parser::new(text, aliases, first_line);
     parser.whole = whole;
     parser.one_line = true;
-    let result = parser.program(None, &[]).and_then(|mut program| {
+    let result = parser.program(None, &[]);
+    let result = parser.incomplete(result).and_then(|mut program| {
         parser.finish(&mut program)?;
         // Where it ends in text (alias substitutions changed the chars).
         let used = parser.pos.saturating_add_signed(-parser.spliced);
@@ -113,7 +114,8 @@ fn parse_lines(
 ) -> (Result<Program>, usize) {
     let mut parser = Parser::new(text, aliases, first_line);
     parser.whole = whole;
-    let result = parser.program(None, &[]).and_then(|mut program| {
+    let result = parser.program(None, &[]);
+    let result = parser.incomplete(result).and_then(|mut program| {
         parser.finish(&mut program)?;
         Ok(program)
     });
@@ -155,6 +157,9 @@ struct Parser<'a> {
     bodies: Vec<Option<Word>>,
     /// The text ends with a line continuation (a backslash-newline outside quotes).
     continued_at_end: bool,
+    /// The line continuations the text ends with were moved there by join: the text's own end
+    /// is the char before them.
+    moved_to_end: bool,
     /// The text is all there is (see parse_at): its end ends a here-document.
     whole: bool,
     /// Parse only the first command line (see parse_first).
@@ -215,6 +220,7 @@ impl<'a> Parser<'a> {
             pending: Vec::new(),
             bodies: Vec::new(),
             continued_at_end: false,
+            moved_to_end: false,
             whole: false,
             one_line: false,
             spliced: 0,
@@ -236,6 +242,78 @@ impl<'a> Parser<'a> {
         text.chars()
             .enumerate()
             .all(|(i, ch)| self.peek_at(i) == Some(ch))
+    }
+
+    /// Line continuations (backslash-newlines) at `at`, in front of a char that continues the
+    /// token being read (one that `continues` accepts): move them after that char, so the
+    /// token's chars are together (`&\<newline>&` is `&&`).  Where they end up, after the token,
+    /// they are skipped as a blank is.  The char before `at` must be part of the token (not a
+    /// backslash).  Returns the char at `at`.
+    fn join(&mut self, at: usize, continues: impl Fn(char) -> bool) -> Option<char> {
+        let mut end = at;
+        while self.chars.get(end) == Some(&'\\') && self.chars.get(end + 1) == Some(&'\n') {
+            end += 2;
+        }
+        if end > at && end == self.chars.len() && !self.moved_to_end {
+            // The token may go on in more text (see incomplete).
+            self.continued_at_end = true;
+        }
+        // Not a backslash: it would quote the char after it (one char is moved).
+        if end > at
+            && self
+                .chars
+                .get(end)
+                .is_some_and(|&ch| ch != '\\' && continues(ch))
+        {
+            if self.line_at.get().0 > at {
+                // Newlines after at move: count lines from at.
+                self.line_at(at);
+            }
+            self.chars[at..=end].rotate_right(1);
+            self.moved_to_end |= end + 1 == self.chars.len();
+            if let Some(own) = &mut self.own_chars {
+                own[at..=end].rotate_right(1);
+            }
+        }
+        self.chars.get(at).copied()
+    }
+
+    /// peek_at(offset), where the chars from pos on are a token's while `continues` accepts
+    /// them: they are joined (see join) up to offset.
+    fn op_at(&mut self, offset: usize, continues: impl Fn(char) -> bool) -> Option<char> {
+        for i in 1..=offset {
+            self.join(self.pos + i, &continues)?;
+        }
+        self.peek_at(offset)
+    }
+
+    /// looking_at for an operator, with its chars joined (see join).
+    fn looking_at_op(&mut self, text: &str) -> bool {
+        for (i, ch) in text.chars().enumerate() {
+            let found = if i == 0 {
+                self.peek()
+            } else {
+                self.join(self.pos + i, |found| found == ch)
+            };
+            if found != Some(ch) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Join (see join) the chars of a plain word from `at`, as for a reserved word or a name;
+    /// returns its end.
+    fn join_word_at(&mut self, mut at: usize) -> usize {
+        let plain = |ch: char| !is_word_end(ch) && !matches!(ch, '\'' | '"' | '\\' | '`');
+        while self.join(at, plain).is_some_and(plain) {
+            at += 1;
+        }
+        at
+    }
+
+    fn join_word(&mut self) {
+        self.join_word_at(self.pos);
     }
 
     /// Is the char at pos the text's own (not from an alias)?
@@ -284,10 +362,12 @@ impl<'a> Parser<'a> {
     /// Skip a backslash-newline (a line continuation).
     fn continuation(&mut self) {
         self.pos += 2;
-        self.continued_at_end |= self.pos == self.chars.len();
+        self.continued_at_end |= self.pos == self.chars.len() && !self.moved_to_end;
     }
 
-    /// Skip blanks, line continuations and a comment (up to, not including, the newline).
+    /// Skip blanks, line continuations and a comment (up to, not including, the newline).  The
+    /// plain word after them, if any, is joined (see join_word), so a reserved word or name can
+    /// be recognized.
     fn skip_blanks(&mut self) {
         loop {
             match self.peek() {
@@ -298,8 +378,20 @@ impl<'a> Parser<'a> {
                         self.pos += 1;
                     }
                 }
-                _ => return,
+                _ => return self.join_word(),
             }
+        }
+    }
+
+    /// A syntax error after the parser came to a line continuation at the end of the text
+    /// (where it was reading a token: `>\<newline>`) may not be one once more text follows,
+    /// unless the text is all there is.
+    fn incomplete<T>(&self, result: Result<T>) -> Result<T> {
+        match result {
+            Err(ParseError::Syntax(_)) if self.continued_at_end && !self.whole => {
+                Err(ParseError::Incomplete)
+            }
+            result => result,
         }
     }
 
@@ -401,9 +493,12 @@ impl<'a> Parser<'a> {
                 Some(ch) if Some(ch) == close => break,
                 _ => {}
             }
-            // An alias can stand for the word that ends the list (alias end=fi).
-            self.command_aliases();
-            if ends.contains(&";;") && self.looking_at(";;")
+            // An alias can stand for the word that ends the list (alias end=fi), or for nothing
+            // (alias a=''): then the line is empty.
+            if self.command_aliases() && matches!(self.peek(), None | Some('\n')) {
+                continue;
+            }
+            if ends.contains(&";;") && self.looking_at_op(";;")
                 || self
                     .reserved_word()
                     .is_some_and(|word| ends.contains(&word))
@@ -418,7 +513,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     true
                 }
-                Some(';') if self.peek_at(1) != Some(';') => {
+                Some(';') if self.op_at(1, |ch| ch == ';') != Some(';') => {
                     self.pos += 1;
                     false
                 }
@@ -445,23 +540,25 @@ impl<'a> Parser<'a> {
         let mut rest = Vec::new();
         loop {
             self.skip_blanks();
-            let op = if self.looking_at("&&") {
+            let op = if self.looking_at_op("&&") {
                 AndOrOp::And
-            } else if self.looking_at("||") {
+            } else if self.looking_at_op("||") {
                 AndOrOp::Or
             } else {
                 return Ok(AndOr { first, rest });
             };
             self.pos += 2;
-            self.skip_linebreaks()?;
+            self.linebreak_aliases()?;
             rest.push((op, self.pipeline()?));
         }
     }
 
     fn pipeline(&mut self) -> Result<Pipeline> {
         self.skip_blanks();
-        let bang =
-            self.peek() == Some('!') && self.peek_at(1).is_none_or(|ch| is_blank(ch) || ch == '\n');
+        let bang = self.peek() == Some('!')
+            && self
+                .op_at(1, |_| false)
+                .is_none_or(|ch| is_blank(ch) || ch == '\n' || ch == '\\');
         if bang {
             self.pos += 1;
             self.skip_blanks();
@@ -469,9 +566,9 @@ impl<'a> Parser<'a> {
         let mut commands = vec![self.command()?];
         loop {
             self.skip_blanks();
-            if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
+            if self.peek() == Some('|') && self.op_at(1, |ch| ch == '|') != Some('|') {
                 self.pos += 1;
-                self.skip_linebreaks()?;
+                self.linebreak_aliases()?;
                 commands.push(self.command()?);
             } else {
                 return Ok(Pipeline { bang, commands });
@@ -509,7 +606,7 @@ impl<'a> Parser<'a> {
             }
             // (( expression )) (bash), unless it is a subshell in a subshell: ((a) | b).
             Some('(')
-                if self.peek_at(1) == Some('(')
+                if self.op_at(1, |ch| ch == '(') == Some('(')
                     && let Some(expr) = self.try_arith()? =>
             {
                 CommandKind::Arith(expr)
@@ -551,25 +648,46 @@ impl<'a> Parser<'a> {
     }
 
     /// Substitute aliases for the word here, where a command starts (after blanks), until it is
-    /// not an alias.  A reserved word is not an alias.
-    fn command_aliases(&mut self) {
+    /// not an alias.  A reserved word is not an alias.  Returns true if one was substituted.
+    fn command_aliases(&mut self) -> bool {
+        let mut substituted = false;
         loop {
             self.skip_blanks();
             if self.reserved_word().is_some() {
-                return;
+                return substituted;
             }
             let start = self.pos;
             let Some(end) = self.plain_word_end() else {
-                return;
+                return substituted;
             };
             let name = self.text(start, end);
+            // 2>f: the 2 is a redirection's fd, not a word.
+            if name.bytes().all(|b| b.is_ascii_digit())
+                && matches!(self.chars.get(end), Some('<' | '>'))
+            {
+                return substituted;
+            }
             self.pos = end;
             match self.substitute_alias(&name, start) {
-                Some(after) => self.alias_after = after.or(self.alias_after),
+                Some(after) => {
+                    self.alias_after = after.or(self.alias_after);
+                    substituted = true;
+                }
                 None => {
                     self.pos = start;
-                    return;
+                    return substituted;
                 }
+            }
+        }
+    }
+
+    /// After `|`, `&&` or `||`: skip newlines, and the newlines after an alias for nothing
+    /// (`a | b<newline>cat` with alias b=' ' is `a | cat`).
+    fn linebreak_aliases(&mut self) -> Result<()> {
+        loop {
+            self.skip_linebreaks()?;
+            if !(self.command_aliases() && self.peek() == Some('\n')) {
+                return Ok(());
             }
         }
     }
@@ -661,16 +779,22 @@ impl<'a> Parser<'a> {
 
     /// `name ( )` here (a function definition): the name and where the `)` ends.  As bash,
     /// any plain word without `=` is a name (`git-clean() { ...; }`).
-    fn function_head(&self) -> Option<(String, usize)> {
+    fn function_head(&mut self) -> Option<(String, usize)> {
         let end = self.plain_word_end()?;
         let name = self.text(self.pos, end);
         if name.contains('=') {
             return None;
         }
         let mut at = end;
-        let skip_blanks = |at: &mut usize| {
-            while self.chars.get(*at).is_some_and(|ch| is_blank(*ch)) {
-                *at += 1;
+        let mut skip_blanks = |at: &mut usize| loop {
+            match self.chars.get(*at) {
+                Some(ch) if is_blank(*ch) => *at += 1,
+                Some('\\') if self.chars.get(*at + 1) == Some(&'\n') => {
+                    *at += 2;
+                    // `f ( \<newline>` may go on in more text (see incomplete).
+                    self.continued_at_end |= *at == self.chars.len() && !self.moved_to_end;
+                }
+                _ => break,
             }
         };
         skip_blanks(&mut at);
@@ -752,7 +876,7 @@ impl<'a> Parser<'a> {
     /// `for name [in word...]; do list; done` after the `for`.
     fn for_loop(&mut self) -> Result<CommandKind> {
         self.skip_blanks();
-        if self.looking_at("((") {
+        if self.looking_at_op("((") {
             self.pos += 2;
             return self.arith_for();
         }
@@ -782,7 +906,7 @@ impl<'a> Parser<'a> {
                     self.skip_blanks();
                     match self.peek() {
                         None => return Err(ParseError::Incomplete),
-                        Some(';') if self.peek_at(1) != Some(';') => {
+                        Some(';') if self.op_at(1, |ch| ch == ';') != Some(';') => {
                             self.pos += 1;
                             break;
                         }
@@ -844,7 +968,7 @@ impl<'a> Parser<'a> {
             }
             let body = self.program(None, &["esac", ";;"])?;
             arms.push(CaseArm { patterns, body });
-            if self.looking_at(";;") {
+            if self.looking_at_op(";;") {
                 self.pos += 2;
             } else {
                 self.expect("esac")?;
@@ -860,6 +984,20 @@ impl<'a> Parser<'a> {
         while let Some(&ch) = self.chars.get(end) {
             if is_word_end(ch) {
                 break;
+            }
+            if ch == '\\' && self.chars.get(end + 1) == Some(&'\n') {
+                // Line continuations after the word (see join) end it if a blank or an
+                // operator follows them.
+                let mut after = end;
+                while self.chars.get(after) == Some(&'\\')
+                    && self.chars.get(after + 1) == Some(&'\n')
+                {
+                    after += 2;
+                }
+                if self.chars.get(after).is_none_or(|&ch| is_word_end(ch)) {
+                    break;
+                }
+                return None;
             }
             if matches!(ch, '\'' | '"' | '\\' | '$' | '`') {
                 return None;
@@ -968,10 +1106,14 @@ impl<'a> Parser<'a> {
     fn redirect(&mut self) -> Result<Option<Redirect>> {
         let start = self.pos;
         let mut digits = 0;
-        while self.peek_at(digits).is_some_and(|ch| ch.is_ascii_digit()) {
+        let fd_char = |ch: char| ch.is_ascii_digit() || ch == '<' || ch == '>';
+        while self
+            .op_at(digits, fd_char)
+            .is_some_and(|ch| ch.is_ascii_digit())
+        {
             digits += 1;
         }
-        let fd = if digits > 0 && matches!(self.peek_at(digits), Some('<' | '>')) {
+        let fd = if digits > 0 && matches!(self.op_at(digits, fd_char), Some('<' | '>')) {
             let fd = self.text(start, start + digits).parse::<i32>().ok();
             self.pos += digits;
             if fd.is_none() {
@@ -995,7 +1137,7 @@ impl<'a> Parser<'a> {
             ("&>>", RedirOp::AppendOutErr),
             ("&>", RedirOp::OutErr),
         ];
-        let Some((text, op)) = ops.into_iter().find(|(text, _)| self.looking_at(text)) else {
+        let Some((text, op)) = ops.into_iter().find(|(text, _)| self.looking_at_op(text)) else {
             return Ok(None);
         };
         self.pos += text.len();
@@ -1205,9 +1347,17 @@ impl<'a> Parser<'a> {
                 braces: false,
             })
         };
+        let dollar_char = |ch: char| {
+            is_name_char(ch)
+                || matches!(
+                    ch,
+                    '(' | '{' | '\'' | '"' | '?' | '$' | '!' | '#' | '@' | '*' | '-'
+                )
+        };
+        self.join(self.pos, dollar_char);
         Ok(match self.peek() {
             // $((cmd) ...) is a command substitution of a subshell, as in bash.
-            Some('(') if self.peek_at(1) == Some('(') => match self.try_arith()? {
+            Some('(') if self.op_at(1, |ch| ch == '(') == Some('(') => match self.try_arith()? {
                 Some(expr) => WordPart::Arith(expr),
                 None => self.command_subst()?,
             },
@@ -1226,7 +1376,7 @@ impl<'a> Parser<'a> {
             }
             Some(ch) if is_name_start(ch) => {
                 let start = self.pos;
-                while self.peek().is_some_and(is_name_char) {
+                while self.join(self.pos, is_name_char).is_some_and(is_name_char) {
                     self.pos += 1;
                 }
                 param(self.text(start, self.pos))
@@ -1302,7 +1452,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     continue;
                 }
-                ')' if self.peek_at(1) == Some(')') => {
+                ')' if self.op_at(1, |ch| ch == ')') == Some(')') => {
                     self.pos += 2;
                     break false;
                 }
@@ -1364,7 +1514,10 @@ impl<'a> Parser<'a> {
     /// ${...} after the ${.  dquoted: it is inside "...".
     fn brace_param(&mut self, dquoted: bool) -> Result<WordPart> {
         let bad = || ParseError::Syntax("bad substitution".to_string());
-        let length = self.peek() == Some('#') && self.peek_at(1).is_some_and(|ch| ch != '}');
+        // Everything up to the word is joined (see join).
+        let any = |_| true;
+        self.join(self.pos, any);
+        let length = self.peek() == Some('#') && self.op_at(1, any).is_some_and(|ch| ch != '}');
         if length {
             self.pos += 1;
         }
@@ -1372,12 +1525,13 @@ impl<'a> Parser<'a> {
         match self.peek() {
             None => return Err(ParseError::Incomplete),
             Some(ch) if is_name_start(ch) => {
-                while self.peek().is_some_and(is_name_char) {
+                while self.join(self.pos, is_name_char).is_some_and(is_name_char) {
                     self.pos += 1;
                 }
             }
             Some(ch) if ch.is_ascii_digit() => {
-                while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                let digit = |ch: char| ch.is_ascii_digit();
+                while self.join(self.pos, digit).is_some_and(digit) {
                     self.pos += 1;
                 }
             }
@@ -1385,13 +1539,14 @@ impl<'a> Parser<'a> {
             Some(_) => return Err(bad()),
         }
         let name = self.text(start, self.pos);
+        self.join(self.pos, any);
         let op = if self.peek() == Some('}') {
             None
         } else {
             let ops = [
                 ":-", ":=", ":?", ":+", "-", "=", "?", "+", "##", "#", "%%", "%",
             ];
-            let Some(op) = ops.into_iter().find(|op| self.looking_at(op)) else {
+            let Some(op) = ops.into_iter().find(|op| self.looking_at_op(op)) else {
                 return match self.peek() {
                     None => Err(ParseError::Incomplete),
                     Some(_) => Err(bad()),
@@ -1530,6 +1685,10 @@ impl<'a> Parser<'a> {
                         'c' => {
                             let ch = self.peek().ok_or(ParseError::Incomplete)?;
                             self.pos += 1;
+                            // \c\\ is control-backslash (both backslashes), as in bash.
+                            if ch == '\\' && self.peek() == Some('\\') {
+                                self.pos += 1;
+                            }
                             Some(if ch == '?' { 0x7f } else { ch as u32 & 0x1f })
                         }
                         '\\' | '\'' | '"' | '?' => Some(esc as u32),
@@ -1864,6 +2023,27 @@ mod tests {
         check("# only a comment", "");
         check("a#b", "a#b");
         check("echo a\\\nb", "echo ab");
+    }
+
+    #[test]
+    fn continuations() {
+        // A line continuation can split any token.
+        check("a &\\\n& b", "a && b");
+        check("a |\\\n| b", "a || b");
+        check("a\\\n;\\\n b", "a; b");
+        check("i\\\nf a; then b; fi", "if a; then b; fi");
+        check("echo 1 >\\\n> o", "echo 1 >>o");
+        check("echo 1 2\\\n>&\\\n1", "echo 1 2>&1");
+        let heredoc = parse("cat <<\\\nE\\\nOF\nx\nEOF\n", &no_aliases).unwrap();
+        assert_eq!(heredoc.to_string(), "cat <<EOF");
+        check("echo $\\\n{\\\nx\\\n:\\\n-\\\ny\\\n}", "echo ${x:-y}");
+        check("echo ${#\\\nx}", "echo ${#x}");
+        check("echo $\\\n(\\\n(1+\\\n2)\\\n)", "echo $((1+2))");
+        check("fo\\\no=bar", "foo=bar");
+        check("case a i\\\nn a) b;\\\n; esac", "case a in a) b;; esac");
+        // Not in single quotes or a comment.
+        check("echo 'a\\\nb'", "echo 'a\\\nb'");
+        check("echo a # c \\\necho b", "echo a; echo b");
     }
 
     #[test]

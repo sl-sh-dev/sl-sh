@@ -1300,8 +1300,12 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
                 shell::posix::exec::verbose(&unit);
             }
             let last = input.at_end();
-            (status, syntax_error) =
-                run_unit(unit.trim_end_matches(['\n', '\r']), status, mode, last);
+            let mut text = unit.trim_end_matches(['\n', '\r']);
+            if text.ends_with('\\') {
+                // A line continuation (`}\` and an empty line): keep its newline.
+                text = &unit[..text.len() + 1];
+            }
+            (status, syntax_error) = run_unit(text, status, mode, last);
             commands += 1;
             // As in sh, a syntax error or an error such as ${x?} ends a script (not an
             // interactive shell).
@@ -1336,7 +1340,7 @@ fn unit_complete(unit: &str, mode: Option<ScriptMode>) -> bool {
         Some(ScriptMode::Lisp) => unit.trim().is_empty() || mode::lisp_balanced(unit.trim()),
         // Trailing blanks matter ("ls \ " is complete), so check the text as written.
         Some(ScriptMode::Posix) => {
-            shell::posix::completeness(unit.trim_start()) != shell::posix::Completeness::Incomplete
+            mode::shell_completeness(unit.trim_start()) != shell::posix::Completeness::Incomplete
         }
     }
 }

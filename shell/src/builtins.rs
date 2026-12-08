@@ -1553,9 +1553,13 @@ pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
 fn alias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     let mut names = 0;
+    let mut options = true;
     for arg in args {
         let arg = arg.to_string_lossy().to_string();
-        if names == 0 && arg == "-p" {
+        if options && arg == "-p" {
+            continue;
+        }
+        if std::mem::take(&mut options) && arg == "--" {
             continue;
         }
         names += 1;
@@ -1584,7 +1588,7 @@ fn alias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// unalias [-a] NAME..., as in sh.
 fn unalias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
-    for arg in args {
+    for arg in operands(args.into_iter()) {
         let arg = arg.to_string_lossy();
         if arg == "-a" {
             jobs.clear_aliases();
@@ -1951,9 +1955,9 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
     let status = match &*name.to_string_lossy() {
         ":" | "true" => 0,
         "false" => 1,
-        "exit" => exit(args.collect(), jobs),
-        "break" | "continue" => loop_jump(&name.to_string_lossy(), args.collect(), jobs),
-        "return" => return_builtin(args.collect(), jobs),
+        "exit" => exit(operands(args), jobs),
+        "break" | "continue" => loop_jump(&name.to_string_lossy(), operands(args), jobs),
+        "return" => return_builtin(operands(args), jobs),
         "local" => local(args.collect(), jobs),
         "cd" => cd_in(args.collect(), Some(jobs)),
         "fg" => fg(args.collect(), jobs),
@@ -2000,9 +2004,12 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
             let args: Vec<OsString> = args.collect();
             crate::test_builtin::test(&name.to_string_lossy(), &args, jobs)
         }
-        "shift" => shift(args.collect(), jobs),
+        "shift" => shift(operands(args), jobs),
         "eval" => {
-            let words: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+            let words: Vec<String> = operands(args)
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
             crate::posix::exec::eval_text(&words.join(" "), jobs)
         }
         "." | "source" => dot(&name.to_string_lossy(), args.collect(), jobs),
@@ -2024,6 +2031,16 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         _ => return None,
     };
     Some(status)
+}
+
+/// The arguments of a built-in that has no options, without a `--` before them (the end of
+/// options, as for any utility).
+fn operands(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let mut args = args.peekable();
+    if args.peek().is_some_and(|arg| arg == "--") {
+        args.next();
+    }
+    args.collect()
 }
 
 /// break [n] and continue [n]: leave n loops (default 1, at most the loops running), or for

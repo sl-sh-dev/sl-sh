@@ -741,3 +741,37 @@ builtin -- cd /
 pwd
 ## skip: dash
 ## stdout: /
+
+#### an alias for nothing: the line is empty, $? stays, a pipe goes on to the next line
+printf 'alias a= b=" "\nfalse\na\necho "st=$?"\necho ok | b\ncat\na echo foo | a\ncat\n' > al.sh
+$SH al.sh < /dev/null
+$SH < al.sh
+## stdout:
+st=1
+ok
+foo
+st=1
+ok
+foo
+
+#### a redirection's fd is not an alias
+printf 'alias 3=:\n3>/dev/null echo out\n' > al.sh
+$SH al.sh
+## stdout: out
+
+#### -- before the operands of eval, shift, return, exit, break, alias, unalias
+eval -- echo e
+set -- a b c; shift -- 2; echo $1
+f() { return -- 3; }; f; echo $?
+alias -- x=y; alias -- x; unalias -- x
+(exit -- 4); echo $?
+for i in 1 2; do break --; done; echo $i
+# dash takes no -- in these.
+## skip: dash
+## stdout:
+e
+c
+3
+x='y'
+4
+1

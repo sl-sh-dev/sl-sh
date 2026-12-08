@@ -27,6 +27,10 @@ pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
         let jobs = &*jobs;
         parse_at(text, &|name| jobs.get_alias(name), crate::lineno())?
     };
+    if program.0.is_empty() {
+        // Only an alias for nothing (or a comment): $? stays.
+        return Ok(jobs.last_status());
+    }
     Ok(run_program(&program, jobs))
 }
 
@@ -37,6 +41,9 @@ pub fn run_text_last(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
         let jobs = &*jobs;
         parse_at(text, &|name| jobs.get_alias(name), crate::lineno())?
     };
+    if program.0.is_empty() {
+        return Ok(jobs.last_status());
+    }
     Ok(run_program_last(&program, jobs))
 }
 

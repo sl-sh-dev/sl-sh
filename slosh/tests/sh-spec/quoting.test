@@ -133,3 +133,24 @@ printf %s $'\cA\ca\c?' | od -An -tx1 | xargs
 ## stdout:
 a c e
 01 01 7f
+
+#### a line continuation can split any token
+printf 'tr\\\nue &\\\n& echo 1\ni\\\nf true; th\\\nen echo 2; f\\\ni\nx=7; echo $\\\n{\\\nx\\\n:\\\n-y} $\\\n(\\\n(x+\\\n1)\\\n)\necho 3 >\\\n> o; cat o\ncase a i\\\nn a) echo 4;\\\n; esac\ncat <<\\\nE\\\nOF\n5\nEOF\nfo\\\no=6; echo $foo\n' > c.sh
+$SH c.sh
+## stdout:
+1
+2
+7 8
+3
+4
+5
+6
+
+#### a continuation in a comment or single quotes is not one
+printf "echo a # c \\\\\necho b\necho 'c\\\\\nd'\n" > c.sh
+$SH c.sh
+## stdout:
+a
+b
+c\
+d
