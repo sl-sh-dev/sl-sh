@@ -14,7 +14,7 @@ use std::rc::Rc;
 /// Print an error from a builtin the way bash does: "slosh: cd: /x: No such file or directory".
 fn builtin_error(builtin: &str, msg: impl Display) {
     note_error();
-    errln!("{}: {builtin}: {msg}", crate::shell_name());
+    errln!("{}: {builtin}: {msg}", crate::msg_prefix());
 }
 
 thread_local! {
@@ -613,7 +613,7 @@ pub(crate) fn writable(jobs: &Jobs, name: &OsStr) -> bool {
         note_error();
         errln!(
             "{}: {}: readonly variable",
-            crate::shell_name(),
+            crate::msg_prefix(),
             name.to_string_lossy()
         );
         return false;
@@ -1087,7 +1087,7 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             if opt[1..].chars().all(|ch| "abCefhmnuvxo".contains(ch)) {
                 errln!(
                     "{}: set: {opt}: options are not supported yet",
-                    crate::shell_name()
+                    crate::msg_prefix()
                 );
             } else {
                 builtin_error("set", format!("{opt}: invalid option"));
@@ -1456,7 +1456,7 @@ pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
     if val.as_bytes().contains(&0) {
         errln!(
             "{}: {}: a value can not contain a NUL byte",
-            crate::shell_name(),
+            crate::msg_prefix(),
             key.to_string_lossy()
         );
         return 1;

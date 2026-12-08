@@ -199,7 +199,7 @@ impl Platform for Sys {
         if saw_nul {
             errln!(
                 "{}: {}: an argument contains a NUL byte",
-                crate::shell_name(),
+                crate::msg_prefix(),
                 program.to_string_lossy()
             );
             return 126;
@@ -657,7 +657,7 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
 /// Print the error for a failed exec the way sh does, and return the exit status for it: 127
 /// if the command was not found, 126 if it was found but could not be run.
 fn exec_error_status(program: &OsStr, err: &io::Error) -> i32 {
-    let shell = crate::shell_name();
+    let shell = crate::msg_prefix();
     let program = program.to_string_lossy();
     let reason = crate::error_reason(err);
     // The file exec tried: program itself, or the first match on PATH.

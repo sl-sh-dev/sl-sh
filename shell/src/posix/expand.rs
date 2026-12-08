@@ -310,6 +310,10 @@ pub fn param_value(jobs: &Jobs, name: &str) -> Option<String> {
             .parse::<usize>()
             .ok()
             .and_then(|n| positional.get(n.checked_sub(1)?).cloned()),
+        // The line of the command running, unless set to something else.
+        "LINENO" if jobs.get_env_or_local_var(name.as_ref()).is_none() => {
+            Some(crate::lineno().to_string())
+        }
         _ => jobs
             .get_env_or_local_var(name.as_ref())
             .map(|value| value.to_string_lossy().into_owned()),

@@ -493,7 +493,7 @@ impl Jobs {
         if self.nesting >= MAX_NESTING {
             errln!(
                 "{}: {what}: maximum nesting level exceeded ({MAX_NESTING})",
-                crate::shell_name()
+                crate::msg_prefix()
             );
             self.jump = Some(Jump::Abort);
             return false;
@@ -507,7 +507,7 @@ impl Jobs {
         if crate::stack::low() {
             errln!(
                 "{}: {what}: {}",
-                crate::shell_name(),
+                crate::msg_prefix(),
                 crate::stack::TOO_DEEP
             );
             self.jump = Some(Jump::Abort);

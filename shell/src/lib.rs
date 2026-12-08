@@ -39,6 +39,37 @@ pub fn shell_name() -> String {
         .unwrap_or_else(|| "slosh".to_string())
 }
 
+thread_local! {
+    /// The script running (see set_script_name): its name, for error messages.
+    static SCRIPT_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The line of the command running (`$LINENO`).
+    static LINENO: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+}
+
+/// Name the script being run (a file, or the shell's name for `-c` text and piped input), so
+/// error messages say where ("./s: line 3: foo: command not found", as bash); None at the
+/// prompt.  Returns the name before.
+pub fn set_script_name(name: Option<String>) -> Option<String> {
+    SCRIPT_NAME.with(|script| script.replace(name))
+}
+
+/// The line of the command running, counted in its script (`$LINENO`).
+pub fn lineno() -> usize {
+    LINENO.with(|line| line.get())
+}
+
+pub fn set_lineno(line: usize) {
+    LINENO.with(|cell| cell.set(line));
+}
+
+/// What error messages start with: the shell's name, or in a script its name and the line.
+pub fn msg_prefix() -> String {
+    SCRIPT_NAME.with(|script| match &*script.borrow() {
+        Some(name) => format!("{name}: line {}", lineno()),
+        None => shell_name(),
+    })
+}
+
 /// The text of an error as sh prints it: "No such file or directory" rather than Rust's
 /// "No such file or directory (os error 2)".
 pub fn error_reason(err: &std::io::Error) -> String {

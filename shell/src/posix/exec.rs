@@ -5,7 +5,7 @@ use super::ast::*;
 use super::expand::{
     arith_status, expand_arith, expand_pattern, expand_target, expand_text, expand_words,
 };
-use super::parse::{ParseError, parse};
+use super::parse::{ParseError, parse_at};
 use crate::builtins::{self, run_builtin};
 use crate::jobs::{Job, Jobs, Jump};
 use crate::platform::{Platform, Sys};
@@ -21,9 +21,10 @@ use std::rc::Rc;
 /// Parse text (substituting aliases) and run it.  Returns the exit status, or the syntax error
 /// (nothing is run then).
 pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
+    // Its lines are counted from the line it starts on (set by whatever reads the script).
     let program = {
         let jobs = &*jobs;
-        parse(text, &|name| jobs.get_alias(name))?
+        parse_at(text, &|name| jobs.get_alias(name), crate::lineno())?
     };
     Ok(run_program(&program, jobs))
 }
@@ -31,9 +32,10 @@ pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
 /// eval: parse text and run it as part of what is running, so a break, continue or return in
 /// it acts on the loop or function around the eval.  A syntax error is status 2, as in bash.
 pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
+    // Its lines are counted from eval's (as bash).
     let program = {
         let jobs = &*jobs;
-        parse(text, &|name| jobs.get_alias(name))
+        parse_at(text, &|name| jobs.get_alias(name), crate::lineno())
     };
     match program {
         Ok(_) if !jobs.enter("eval") => 1,
@@ -84,14 +86,26 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
             return report(format!(".: {name}: file not found"));
         }
     };
+    // Errors in the file say where in it (as bash: "file: line 3: ...").
+    let old_name = crate::set_script_name(Some(name.to_string()));
+    let old_line = crate::lineno();
+    crate::set_lineno(1);
+    let status = source_text(name, &text, args, jobs);
+    crate::set_script_name(old_name);
+    crate::set_lineno(old_line);
+    status
+}
+
+/// Run the text of a `.` file (see source_file).
+fn source_text(name: &str, text: &str, args: Vec<String>, jobs: &mut Jobs) -> i32 {
     let program = {
         let jobs = &*jobs;
-        parse(&text, &|name| jobs.get_alias(name))
+        parse_at(text, &|name| jobs.get_alias(name), 1)
     };
     let program = match program {
         Ok(program) => program,
         Err(err) => {
-            report(format!("{name}: {err}"));
+            report(err);
             builtins::note_error();
             abort_if_deep(jobs);
             return 2;
@@ -120,7 +134,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
 pub fn capture_text(text: &str, jobs: &mut Jobs) -> Result<String, ParseError> {
     let program = {
         let jobs = &*jobs;
-        parse(text, &|name| jobs.get_alias(name))?
+        parse_at(text, &|name| jobs.get_alias(name), crate::lineno())?
     };
     Ok(capture(&program, jobs))
 }
@@ -310,6 +324,7 @@ fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> io::R
     let unattached = job.background() && !job.interactive();
     let mut stdin: Option<RawFd> = None;
     for (i, command) in commands.iter().enumerate() {
+        crate::set_lineno(command.line);
         let (next_stdin, stdout) = if i + 1 < commands.len() {
             let (read, write) = match Sys::anon_pipe() {
                 Ok(pipe) => pipe,
@@ -388,6 +403,7 @@ fn fork(
 
 /// Run a command (not in a pipeline) in the foreground.
 fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
+    crate::set_lineno(command.line);
     let (assigns, words) = match &command.kind {
         CommandKind::Simple { assigns, words } => (assigns, words),
         CommandKind::Subshell(_) => {
@@ -1033,7 +1049,7 @@ fn expansion_failed(err: String, jobs: &mut Jobs) -> i32 {
 /// Print an error the way sh does and return status 1.
 fn report(err: impl std::fmt::Display) -> i32 {
     let _ = io::stdout().flush();
-    errln!("{}: {err}", crate::shell_name());
+    errln!("{}: {err}", crate::msg_prefix());
     1
 }
 

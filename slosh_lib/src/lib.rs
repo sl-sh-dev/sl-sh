@@ -660,7 +660,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 if config.interactive {
                     load_sloshrc_inner();
                 }
-                status = run_units(StdinScript::new(), config.mode);
+                status = run_units(StdinScript::new(), config.mode, shell::shell_name());
             }
         } else if let Some(command) = config.command {
             // As sh -c: the operands are $0 (the shell's name without one) and $1 ...
@@ -675,7 +675,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 load_sloshrc_inner();
             }
             // No job control for -c (as in sh): commands stay in slosh's process group.
-            status = run_units(command.as_bytes(), config.mode);
+            status = run_units(command.as_bytes(), config.mode, shell::shell_name());
             SHELL_ENV.with(|jobs| {
                 jobs.borrow_mut().reap_procs();
             });
@@ -686,10 +686,15 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 Ok(file) => file,
                 Err(status) => return status,
             };
-            set_shell_args(config.script.unwrap_or_default(), config.args);
+            let script = config.script.unwrap_or_default();
+            set_shell_args(script.clone(), config.args);
             load_core_slosh();
             // No job control for scripts (as in sh): commands stay in slosh's process group.
-            status = run_units(std::io::BufReader::new(file), Some(ScriptMode::Posix));
+            status = run_units(
+                std::io::BufReader::new(file),
+                Some(ScriptMode::Posix),
+                script,
+            );
             SHELL_ENV.with(|jobs| {
                 jobs.borrow_mut().reap_procs();
             });
@@ -825,7 +830,7 @@ fn exec_expr_or_run_command(res: &str, status: i32) -> (i32, bool) {
                 // Probably a Lisp mistake (a misspelled function), say why it ran as a command.
                 eprintln!(
                     "{}: this ran as a shell command because it is not valid Lisp: {err}",
-                    shell::shell_name()
+                    shell::msg_prefix()
                 );
             }
             (status, syntax_error)
@@ -843,7 +848,7 @@ fn run_command(res: &str) -> (i32, bool) {
         match shell::run::run_one_command(res, &mut jobs) {
             Ok(status) => (status, jobs.take_aborted()),
             Err(err) => {
-                eprintln!("{}: {err}", shell::shell_name());
+                eprintln!("{}: {err}", shell::msg_prefix());
                 (2, err.kind() == ErrorKind::InvalidInput)
             }
         }
@@ -999,10 +1004,17 @@ impl ScriptSource for StdinScript {
 /// else as mode::classify decides.  So multi-line Lisp forms, shell commands continued with
 /// `\`, `|` or an open quote, and Lisp and shell lines mixed together all work.  Returns the
 /// status of the last shell command.
-fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>) -> i32 {
+///
+/// name is the script's, for error messages ("name: line 3: ..."), and the lines of each unit
+/// are counted (`$LINENO`, see shell::set_script_name).
+fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: String) -> i32 {
     let mut status = 0;
     let mut unit = String::new();
     let mut line = Vec::new();
+    // The line the next line read is, and the line the unit started on.
+    let mut next_line = 1;
+    let mut unit_line = 1;
+    shell::set_script_name(Some(name));
     loop {
         line.clear();
         // Read bytes, not a String: a line that is not UTF-8 (a Latin-1 comment, say) must not
@@ -1016,6 +1028,10 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>) -> i32 {
                 break;
             }
         }
+        if unit.is_empty() {
+            unit_line = next_line;
+        }
+        next_line += 1;
         unit.push_str(&String::from_utf8_lossy(&line));
         if !unit_complete(&unit, mode) {
             continue;
@@ -1026,6 +1042,7 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>) -> i32 {
         });
         if !unit.trim().is_empty() {
             let syntax_error;
+            shell::set_lineno(unit_line);
             (status, syntax_error) = run_unit(unit.trim_end_matches(['\n', '\r']), status, mode);
             // As in sh, a syntax error or an error such as ${x?} ends a script.
             if syntax_error {
@@ -1035,8 +1052,14 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>) -> i32 {
         }
         unit.clear();
     }
-    // Run what is left at the end (it is incomplete, so this reports the error).
+    // Run what is left at the end (it is incomplete, so this reports the error where the text
+    // ends, as bash: after the last newline, the next line).
     if !unit.trim().is_empty() {
+        shell::set_lineno(if unit.ends_with('\n') {
+            next_line
+        } else {
+            next_line - 1
+        });
         status = run_unit(unit.trim_end_matches(['\n', '\r']), status, mode).0;
     }
     SHELL_ENV.with(|jobs| {

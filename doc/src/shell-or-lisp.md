@@ -163,6 +163,11 @@ Shell commands follow POSIX sh, with a few bash extensions:
   don't end anything: a command that isn't found, a redirection error on another command,
   `cd` failing, errors under `command`, `shift` past the end, and arithmetic errors in
   `(( ))`. A Lisp `(sh ...)` call only fails.
+- **Line numbers:** `$LINENO` is the line of the command running, counted in its script (in
+  a function, in the file that defines it; in `eval`, from the `eval`'s line). In a script,
+  `-c` text or piped input, error messages say where, as bash: `./s: line 3: foo: command
+  not found` (`slosh: line 3: ...` for `-c`). A `.` file's errors name the file and its
+  line. At the prompt messages start with `slosh:`.
 - **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...: `set -e` says so but doesn't end
   a script) and `trap`.
 

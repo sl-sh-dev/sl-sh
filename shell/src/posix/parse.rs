@@ -34,14 +34,27 @@ pub type Aliases<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// Parse text as a complete shell program.  aliases gives the text of an alias (pass
 /// `&|_| None` for none).
 pub fn parse(text: &str, aliases: Aliases) -> Result<Program> {
-    let mut parser = Parser::new(text, aliases);
-    let mut program = parser.program(None, &[])?;
-    // Every here-document needs its body, and a line continued at the end needs the next line.
-    if !parser.pending.is_empty() || parser.continued_at_end {
-        return Err(ParseError::Incomplete);
+    parse_at(text, aliases, 1)
+}
+
+/// parse, for text that starts on line first_line of its script: each command gets its line
+/// (Command::line) counted from there.  A syntax error makes its line the current one
+/// (crate::lineno), so the message says where it is.
+pub fn parse_at(text: &str, aliases: Aliases, first_line: usize) -> Result<Program> {
+    let mut parser = Parser::new(text, aliases, first_line);
+    let result = parser.program(None, &[]).and_then(|mut program| {
+        // Every here-document needs its body, and a line continued at the end needs the next
+        // line.
+        if !parser.pending.is_empty() || parser.continued_at_end {
+            return Err(ParseError::Incomplete);
+        }
+        parser.fill_heredocs_program(&mut program)?;
+        Ok(program)
+    });
+    if let Err(ParseError::Syntax(_)) = &result {
+        crate::set_lineno(parser.line_at(parser.pos));
     }
-    parser.fill_heredocs_program(&mut program)?;
-    Ok(program)
+    result
 }
 
 /// A here-document whose body is read after the next newline.
@@ -55,6 +68,10 @@ struct PendingHereDoc {
 }
 
 struct Parser<'a> {
+    /// The line the text starts on (see parse_at).
+    first_line: usize,
+    /// The last place line_at was asked about, and its line (from 0).
+    line_at: std::cell::Cell<(usize, usize)>,
     chars: Vec<char>,
     pos: usize,
     aliases: Aliases<'a>,
@@ -106,8 +123,10 @@ fn syntax_near(token: &str) -> ParseError {
 }
 
 impl<'a> Parser<'a> {
-    fn new(text: &str, aliases: Aliases<'a>) -> Self {
+    fn new(text: &str, aliases: Aliases<'a>, first_line: usize) -> Self {
         Self {
+            first_line,
+            line_at: std::cell::Cell::new((0, 0)),
             chars: text.chars().collect(),
             pos: 0,
             aliases,
@@ -132,6 +151,21 @@ impl<'a> Parser<'a> {
         text.chars()
             .enumerate()
             .all(|(i, ch)| self.peek_at(i) == Some(ch))
+    }
+
+    /// The line (counted from first_line) of the char at pos.  Lines are counted from the last
+    /// place asked about, as commands are parsed in order.
+    fn line_at(&self, pos: usize) -> usize {
+        let (from, line) = self.line_at.get();
+        let pos = pos.min(self.chars.len());
+        let newlines = |a: usize, b: usize| self.chars[a..b].iter().filter(|&&c| c == '\n').count();
+        let line = if pos >= from {
+            line + newlines(from, pos)
+        } else {
+            line - newlines(pos, from)
+        };
+        self.line_at.set((pos, line));
+        self.first_line + line
     }
 
     fn text(&self, start: usize, end: usize) -> String {
@@ -321,6 +355,7 @@ impl<'a> Parser<'a> {
                     },
                     redirects: Vec::new(),
                     text: self.text(start, self.pos),
+                    line: self.line_at(start),
                 });
             }
             // (( expression )) (bash), unless it is a subshell in a subshell: ((a) | b).
@@ -362,6 +397,7 @@ impl<'a> Parser<'a> {
             kind,
             redirects,
             text,
+            line: self.line_at(start),
         })
     }
 
@@ -738,6 +774,7 @@ impl<'a> Parser<'a> {
             kind: CommandKind::Simple { assigns, words },
             redirects,
             text,
+            line: self.line_at(start),
         })
     }
 
@@ -1336,6 +1373,7 @@ impl<'a> Parser<'a> {
     /// `...` at the opening backquote: a backslash quotes only $ ` and \ (and " inside "..."),
     /// then the text is parsed as a program.
     fn backquote(&mut self, dquoted: bool) -> Result<WordPart> {
+        let line = self.line_at(self.pos);
         self.pos += 1;
         let mut text = String::new();
         loop {
@@ -1355,7 +1393,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         self.pos += 1;
-        let program = parse(&text, self.aliases).map_err(|err| match err {
+        let program = parse_at(&text, self.aliases, line).map_err(|err| match err {
             ParseError::Incomplete => ParseError::Syntax("unexpected end of file in `...`".into()),
             err => err,
         })?;
@@ -1364,6 +1402,7 @@ impl<'a> Parser<'a> {
 
     /// Read a here-document body (the lines after the newline, up to the delimiter line).
     fn heredoc_body(&mut self, heredoc: &PendingHereDoc) -> Result<Word> {
+        let body_line = self.line_at(self.pos);
         let mut body = String::new();
         loop {
             if self.pos >= self.chars.len() {
@@ -1411,7 +1450,7 @@ impl<'a> Parser<'a> {
             return Ok(Word(vec![WordPart::Quoted(body)]));
         }
         // The body is complete, so an unfinished $( or ` in it is a syntax error.
-        let mut parser = Parser::new(&body, self.aliases);
+        let mut parser = Parser::new(&body, self.aliases, body_line);
         let word = parser.dquoted(true).and_then(|parts| {
             let mut word = Word(vec![WordPart::DQuoted(parts)]);
             if !parser.pending.is_empty() {

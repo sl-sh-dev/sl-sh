@@ -156,3 +156,48 @@ printf '(sh "readonly zz=1; zz=2")\n(prn "after")\n' > l
 $SH l 2>/dev/null
 ## skip: bash dash
 ## stdout: after
+
+#### $LINENO counts the script's lines
+cat > l.sh <<'EOF'
+echo "line $LINENO"
+f() {
+  echo "in f $LINENO"
+}
+
+f
+x=$(
+  echo sub $LINENO)
+echo $x
+cat <<END
+doc $LINENO
+END
+EOF
+$SH l.sh
+## skip: dash
+## stdout:
+line 1
+in f 3
+sub 8
+doc 10
+
+#### eval counts lines from its own
+printf 'echo a\neval "echo ev \\$LINENO\necho ev2 \\$LINENO"\n' > l.sh
+$SH l.sh
+## skip: dash
+## stdout:
+a
+ev 2
+ev2 3
+
+#### error messages say the script and line
+printf 'echo a\n\nnosuchcmd\n' > l.sh
+$SH ./l.sh 2>&1 >/dev/null | sed 's/: [^:]*$//'
+## skip: dash
+## stdout: ./l.sh: line 3: nosuchcmd
+
+#### a . file's errors say its name and line
+printf 'echo in\nnosuchsrc\n' > inc.sh
+printf '. ./inc.sh\n' > l.sh
+$SH l.sh 2>&1 >/dev/null | sed 's/: [^:]*$//'
+## skip: dash
+## stdout: ./inc.sh: line 2: nosuchsrc

@@ -6,7 +6,7 @@ pub mod exec;
 pub mod expand;
 pub mod parse;
 
-pub use parse::{ParseError, parse};
+pub use parse::{ParseError, parse, parse_at};
 
 /// Whether text is a complete shell command (for the REPL's Enter key and for reading a script a
 /// unit at a time).
