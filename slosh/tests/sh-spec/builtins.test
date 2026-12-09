@@ -120,14 +120,12 @@ ls -l f | cut -c1-10
 
 #### read a line
 echo 'a b c' | { read x y; echo "$x|$y"; }
-## slosh-fails: Phase 4: read
 ## stdout: a|b c
 
 #### read from a file
 printf 'first\nsecond\n' > f
 read line < f
 echo $line
-## slosh-fails: Phase 4: read
 ## stdout: first
 
 #### read at end of input fails
@@ -137,7 +135,6 @@ read x < /dev/null
 #### set positional parameters
 set -- a b c
 echo $# $2
-## slosh-fails: Phase 4: set --
 ## stdout: 3 b
 
 #### shift
@@ -146,7 +143,6 @@ shift
 echo $@
 shift 2
 echo $#
-## slosh-fails: Phase 4: set -- and shift
 ## stdout:
 b c
 0
@@ -154,21 +150,18 @@ b c
 #### eval
 cmd='echo evaluated'
 eval $cmd
-## slosh-fails: Phase 4: eval
 ## stdout: evaluated
 
 #### eval with variables
 x=y
 eval "$x=value"
 echo $y
-## slosh-fails: Phase 4: eval
 ## stdout: value
 
 #### dot runs a file in this shell
 echo 'sourced=yes' > f.sh
 . ./f.sh
 echo $sourced
-## slosh-fails: Phase 4: . (source)
 ## stdout: yes
 
 #### colon does nothing and succeeds
@@ -213,7 +206,7 @@ type cd > /dev/null && echo found
 #### return outside a function is an error
 return 1
 echo not reached
-## slosh-fails: Phase 4: return
+## slosh-fails: Phase 5: a special built-in's error exits the shell
 ## status: nonzero
 
 #### wait with no jobs
@@ -302,3 +295,447 @@ echo abc | up
 alias run='env ' greet='echo hello'
 run greet
 ## stdout: hello
+
+#### set lists variables so they read back
+x='a b'
+set | grep '^x='
+## stdout: x='a b'
+
+#### shift out of range fails and keeps the parameters
+set -- a
+shift 3
+echo st=$? $#
+## skip: dash
+## stdout: st=1 1
+## stderr: nonempty
+
+#### set inside a function changes only its parameters
+f() { set -- x y; echo $#; }
+set -- 1
+f
+echo $1
+## stdout:
+2
+1
+
+#### eval runs in the shell: break and return act on what is around it
+for i in 1 2 3; do eval 'if [ $i = 2 ]; then break; fi'; echo $i; done
+f() { eval 'return 5'; echo no; }
+f
+echo $?
+## stdout:
+1
+5
+
+#### eval with no arguments
+false
+eval
+echo $?
+## stdout: 0
+
+#### dot with arguments, and return in the file
+printf 'echo in=$1 n=$#\nreturn 4\necho no\n' > f.sh
+set -- outer
+. ./f.sh a b
+echo st=$? $1
+## skip: dash
+## stdout:
+in=a n=2
+st=4 outer
+
+#### dot without a file is an error
+.
+## skip: dash
+## status: nonzero
+## stderr: nonempty
+
+#### source is dot (bash)
+echo 'y=sourced' > f.sh
+source ./f.sh
+echo $y
+## skip: dash
+## stdout: sourced
+
+#### a function defined in a dot file stays
+echo 'g() { echo from-g; }' > f.sh
+. ./f.sh
+g
+## stdout: from-g
+
+#### command skips functions
+f() { echo func; }
+command f 2>/dev/null
+echo st=$?
+echo() { :; }
+command echo still
+## stdout:
+st=127
+still
+
+#### command -v
+alias ll='ls -l'
+f() { :; }
+command -v cd
+command -v ll
+command -v f
+command -v if
+command -v nosuchcmd_xyz || echo missing
+## stdout:
+cd
+alias ll='ls -l'
+f
+if
+missing
+
+#### type tells what a name is
+f() { :; }
+type -t cd f if sh
+type cd
+type exit
+type nosuchcmd_xyz 2>/dev/null
+echo st=$?
+## skip: dash
+## stdout:
+builtin
+function
+keyword
+file
+cd is a shell builtin
+exit is a special shell builtin
+st=1
+
+#### exec replaces the shell
+exec echo replaced
+echo not reached
+## stdout: replaced
+
+#### exec with only redirections keeps them
+exec 3>out
+echo to3 >&3
+exec 3>&-
+cat out
+## stdout: to3
+
+#### exec of a missing command exits a script
+exec nosuchcmd_xyz 2>/dev/null
+echo not reached
+## status: 127
+
+#### exec in a subshell and a pipe
+(exec echo in-sub)
+echo a | exec cat
+## stdout:
+in-sub
+a
+
+#### exec exports its assignments
+x=1 exec sh -c 'echo x=$x'
+## stdout: x=1
+
+#### read splits on IFS; the last name gets the rest
+read x y <<EOF
+  one   two  three  
+EOF
+echo "[$x][$y]"
+## stdout: [one][two  three]
+
+#### read with a non-blank IFS
+IFS=: read x y z <<EOF
+a::b
+EOF
+echo "[$x][$y][$z]"
+IFS=: read x y <<EOF
+a:b:
+EOF
+echo "[$x][$y]"
+IFS=: read x y <<EOF
+a:b::
+EOF
+echo "[$x][$y]"
+## stdout:
+[a][][b]
+[a][b]
+[a][b::]
+
+#### read: backslashes quote and join lines, -r keeps them
+read x <<'EOF'
+a\ b\c\
+d
+EOF
+echo "[$x]"
+read -r x <<'EOF'
+a\ b\c
+EOF
+printf '[%s]\n' "$x"
+## stdout:
+[a bcd]
+[a\ b\c]
+
+#### read at end of input without a newline sets the names and fails
+printf 'last' | { read x; echo "[$x] $?"; }
+## stdout: [last] 1
+
+#### read with no names sets REPLY, unsplit
+printf '  a b  \n' | { read; echo "[$REPLY]"; }
+## skip: dash
+## stdout: [  a b  ]
+
+#### read leaves the rest of the input for the next command
+{ read a; cat; } <<EOF
+first
+second
+EOF
+## stdout: second
+
+#### read -d and -u (bash)
+printf 'a,b' | { read -d , x; echo "[$x]"; }
+read -u 3 y 3<<EOF
+from3
+EOF
+echo $y
+## skip: dash
+## stdout:
+[a]
+from3
+
+#### read into a bad name fails
+read 1x < /dev/null
+echo st=$?
+## skip: dash
+## stdout: st=1
+## stderr: nonempty
+
+#### readonly
+readonly r=1 s
+readonly -p | grep -E ' (r|s)'
+unset r 2>/dev/null
+echo "$r st=$?"
+## skip: bash dash
+## stdout:
+readonly r='1'
+readonly s
+1 st=1
+
+#### a readonly variable can't be set for a command or a function
+readonly r=1
+f() { echo in-f; }
+r=2 f 2>/dev/null
+echo "st=$? $r"
+## skip: bash dash
+## stdout: st=1 1
+
+#### getopts
+set -- -a -b arg -cfile rest
+while getopts ab:c: o; do echo "$o ${OPTARG-}"; done
+shift $((OPTIND - 1))
+echo "rest: $*"
+## stdout:
+a 
+b arg
+c file
+rest: rest
+
+#### getopts errors, quiet and not
+set -- -x -b
+getopts :ab: o; echo "$o $OPTARG"
+getopts :ab: o; echo "$o $OPTARG"
+OPTIND=1
+getopts ab o 2>/dev/null; echo "$o ${OPTARG-unset}"
+## stdout:
+? x
+: b
+? unset
+
+#### getopts with its own arguments, and -- ends the options
+getopts a o -a -- -a; echo "$o $OPTIND"
+getopts a o -a -- -a; echo "st=$? $OPTIND"
+## stdout:
+a 2
+st=1 3
+
+#### getopts in a function with a local OPTIND
+f() { local OPTIND=1 o; while getopts v o; do echo "f $o"; done; }
+f -v
+f -v
+## stdout:
+f v
+f v
+
+#### test and [ are built-ins
+type test [
+## skip: dash
+## stdout:
+test is a shell builtin
+[ is a shell builtin
+
+#### test: strings, numbers, files
+[ -d / ] && [ ! -e /no/such/file ] && echo files
+[ 10 -gt 9 ] && test abc '<' abd && echo compare
+[ -z "" -a -n x ] && echo and
+[ a = b -o \( b = b \) ] && echo or
+[ ! a = b ] && echo not
+## stdout:
+files
+compare
+and
+or
+not
+
+#### test errors are status 2
+[ 1 -eq x ] 2>/dev/null; echo $?
+[ a b ] 2>/dev/null; echo $?
+[ x = x 2>/dev/null; echo $?
+## stdout:
+2
+2
+2
+
+#### test: ! applies to the next term with five or more arguments
+[ ! -f / -o -d / ]; echo $?
+[ ! -e /no/such -a -e /no/such2 ]; echo $?
+## stdout:
+0
+1
+
+#### getopts starts over when OPTIND is set, even to the same value
+getopts ab o -ab
+OPTIND=1
+getopts xy o -xy
+echo $o
+## stdout: x
+
+#### a local OPTIND in a function keeps the caller's place
+set -- -ab
+getopts ab o; echo $o
+f() { local OPTIND=1 o; getopts c o -c; echo f$o; }
+f
+getopts ab o; echo $o
+## skip: dash
+## stdout:
+a
+fc
+b
+
+#### command takes a special built-in's special properties away
+x=1 command :
+echo ${x-unset}
+## stdout: unset
+
+#### unset -v leaves functions alone; unset removes a function with any name (bash)
+f() { echo one; }
+unset -v f
+f
+git-clean() { echo gc; }
+unset git-clean
+git-clean 2>/dev/null || echo gone
+## skip: dash
+## stdout:
+one
+gone
+
+#### set - and set + alone keep the parameters
+set -- a b
+set -
+echo $# $1
+set +
+echo $#
+## stdout:
+2 a
+2
+
+#### a readonly variable as a for variable or in ${x:=}
+readonly x=1
+for x in a; do echo in; done
+echo st=$?
+## skip: bash dash
+## stdout: st=1
+## stderr: nonempty
+
+#### an assignment before a regular built-in leaves the variable as it was
+y=2
+y=1 read y <<EOF
+5
+EOF
+echo $y
+y=1 command eval y=5
+echo $y
+## stdout:
+2
+2
+
+#### export OPTIND=1 starts getopts over
+getopts ab o -ab
+export OPTIND=1
+getopts ab o -ab
+echo $o
+## stdout: a
+
+#### set + args
+set + y
+echo "$# $*"
+## stdout: 1 y
+
+#### builtin as a prefix (bash)
+builtin command echo hi
+builtin builtin cd /
+pwd
+## skip: dash
+## stdout:
+hi
+/
+
+#### command exec keeps no assignments
+x=2 command exec
+echo ${x-unset}
+## stdout: unset
+
+#### test with too many ( is an error, not a crash
+a=; i=0
+while [ $i -lt 10000 ]; do a="$a \\("; i=$((i + 1)); done
+eval "test $a"; echo not reached
+echo next
+## skip: bash dash
+## stdout: next
+## stderr: nonempty
+
+#### test counts any number of !
+test ! ! ! ! ! a; echo $?
+test ! ! ! ! a; echo $?
+## stdout:
+1
+0
+
+#### an assignment before local: the local stays, the old value comes back
+f() { x=1 local x=2; echo "in[$x]"; }
+x=9; f; echo "out[$x]"
+g() { local x=5; x=1 local x=2; echo "in[$x]"; }
+g; echo "out[$x]"
+## skip: dash
+## stdout:
+in[2]
+out[9]
+in[2]
+out[9]
+
+#### export of an unset variable exports it when set
+export zz
+export -p | grep -c 'export zz$'
+zz=1
+sh -c 'echo ${zz-unset}'
+## skip: dash
+## stdout:
+1
+1
+
+#### set + -- and set - --
+set + -- a b; echo $#
+set - -- a b; echo $#
+## stdout:
+2
+3
+
+#### builtin -- name
+builtin -- cd /
+pwd
+## skip: dash
+## stdout: /

@@ -42,7 +42,6 @@ printf '[%s]\n' $x
 set -- 'a b' c
 printf '[%s]\n' "$@"
 echo $#
-## slosh-fails: Phase 4: set --
 ## stdout:
 [a b]
 [c]
@@ -52,13 +51,11 @@ echo $#
 set -- a b c
 IFS=,
 echo "$*"
-## slosh-fails: Phase 4: set --
 ## stdout: a,b,c
 
 #### $@ unquoted is split
 set -- 'a b' c
 printf '[%s]\n' $@
-## slosh-fails: Phase 4: set --
 ## stdout:
 [a]
 [b]

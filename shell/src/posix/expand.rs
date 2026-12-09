@@ -133,6 +133,11 @@ impl<'a> Fields<'a> {
     }
 
     fn part(&mut self, part: &WordPart, quoted: bool) -> Result<(), Error> {
+        if crate::stack::low() {
+            // Stop everything, as for too deep recursion (a loop around would go on).
+            self.jobs.set_jump(Some(crate::jobs::Jump::Abort));
+            return Err(crate::stack::TOO_DEEP.into());
+        }
         match part {
             WordPart::Lit(text) if quoted => self.quoted(text),
             WordPart::Lit(text) => self.unquoted(text),
@@ -235,6 +240,9 @@ impl<'a> Fields<'a> {
                     return Err(format!("${name}: cannot assign in this way"));
                 }
                 let value = expand_text(word, self.jobs)?;
+                if self.jobs.is_readonly(name.as_ref()) {
+                    return Err(format!("{name}: readonly variable"));
+                }
                 crate::builtins::set_var(self.jobs, name.into(), value.clone().into());
                 self.result(&value, quoted);
             }
@@ -355,12 +363,21 @@ enum Item<'a> {
     Part(&'a WordPart),
 }
 
+/// A piece of a brace expansion's result: literal text, or one of the word's other parts.  The
+/// parts are borrowed, not copied: one can hold a deeply nested `$(...)`, and copying it could
+/// take more stack than is left.
+enum Piece<'a> {
+    Lit(String),
+    Part(&'a WordPart),
+}
+
 /// Brace expansion, as in bash: a{b,c}d is abd acd, {1..3} is 1 2 3 and {a..c} is a b c.
 /// Only unquoted braces and commas count, and a brace with no comma or range is left alone.
-fn brace_expand(word: &Word) -> Vec<Word> {
+/// Each result is a word's pieces.
+fn brace_expand(word: &Word) -> Vec<Vec<Piece<'_>>> {
     let has_brace = |part: &WordPart| matches!(part, WordPart::Lit(text) if text.contains('{'));
     if !word.0.iter().any(has_brace) {
-        return vec![word.clone()];
+        return vec![word.0.iter().map(Piece::Part).collect()];
     }
     let items: Vec<Item> = word
         .0
@@ -375,15 +392,15 @@ fn brace_expand(word: &Word) -> Vec<Word> {
     expanded
         .into_iter()
         .map(|items| {
-            let mut parts = Vec::new();
+            let mut pieces = Vec::new();
             for item in items {
-                match (item, parts.last_mut()) {
-                    (Item::Char(ch), Some(WordPart::Lit(text))) => text.push(ch),
-                    (Item::Char(ch), _) => parts.push(WordPart::Lit(ch.to_string())),
-                    (Item::Part(part), _) => parts.push(part.clone()),
+                match (item, pieces.last_mut()) {
+                    (Item::Char(ch), Some(Piece::Lit(text))) => text.push(ch),
+                    (Item::Char(ch), _) => pieces.push(Piece::Lit(ch.to_string())),
+                    (Item::Part(part), _) => pieces.push(Piece::Part(part)),
                 }
             }
-            Word(parts)
+            pieces
         })
         .collect()
 }
@@ -467,8 +484,13 @@ fn brace_range(items: &[Item]) -> Option<Vec<String>> {
 /// Expand words into the command's arguments (fields).
 pub fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Error> {
     let mut fields = Fields::new(jobs, Mode::Fields);
-    for word in words.iter().flat_map(brace_expand) {
-        fields.parts(&word.0, false)?;
+    for pieces in words.iter().flat_map(brace_expand) {
+        for piece in pieces {
+            match piece {
+                Piece::Lit(text) => fields.part(&WordPart::Lit(text), false)?,
+                Piece::Part(part) => fields.part(part, false)?,
+            }
+        }
         // Each word ends a field, unless it expanded to nothing ($empty, "$@" with no
         // parameters).
         if let Some(field) = fields.current.take() {
@@ -513,6 +535,9 @@ impl super::arith::Vars for ShellVars<'_> {
     }
 
     fn set(&mut self, name: &str, value: i64) -> Result<(), String> {
+        if self.0.is_readonly(name.as_ref()) {
+            return Err(format!("{name}: readonly variable"));
+        }
         match crate::builtins::set_var(self.0, name.into(), value.to_string().into()) {
             0 => Ok(()),
             _ => Err(format!("{name}: can not assign")),
@@ -533,7 +558,9 @@ pub fn expand_target(word: &Word, jobs: &mut Jobs) -> Result<OsString, Error> {
     if fields.len() == 1 {
         Ok(fields.remove(0))
     } else {
-        Err(format!("{word}: ambiguous redirect"))
+        // Writing the word out can fail near the stack's end (format! would panic).
+        let text = super::ast::try_text(word).unwrap_or_else(|| "...".into());
+        Err(format!("{text}: ambiguous redirect"))
     }
 }
 

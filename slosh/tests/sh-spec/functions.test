@@ -1,20 +1,17 @@
 #### define and call a function
 f() { echo in f; }
 f
-## slosh-fails: Phase 4: functions
 ## stdout: in f
 
 #### function arguments
 f() { echo "$1-$2" $#; }
 f a b
-## slosh-fails: Phase 4: functions
 ## stdout: a-b 2
 
 #### function return status
 f() { return 3; }
 f
 echo $?
-## slosh-fails: Phase 4: functions
 ## stdout: 3
 
 #### function sees and sets globals
@@ -22,7 +19,6 @@ x=1
 f() { x=2; }
 f
 echo $x
-## slosh-fails: Phase 4: functions
 ## stdout: 2
 
 #### function keeps the caller's positional parameters
@@ -30,7 +26,6 @@ set -- outer
 f() { echo $1; }
 f inner
 echo $1
-## slosh-fails: Phase 4: functions
 ## stdout:
 inner
 outer
@@ -38,7 +33,6 @@ outer
 #### recursive function
 count() { if [ $1 -gt 0 ]; then echo $1; count $(($1 - 1)); fi; }
 count 3
-## slosh-fails: Phase 4: functions
 ## stdout:
 3
 2
@@ -50,13 +44,11 @@ f()
   echo multi
 }
 f
-## slosh-fails: Phase 4: functions
 ## stdout: multi
 
 #### function output into a pipe
 f() { echo b; echo a; }
 f | sort
-## slosh-fails: Phase 4: functions
 ## stdout:
 a
 b
@@ -65,13 +57,255 @@ b
 f() { echo redirected; } > out
 f
 cat out
-## slosh-fails: Phase 4: functions
 ## stdout: redirected
 
 #### unset a function
 f() { echo f; }
 unset -f f
 f
-## slosh-fails: Phase 4: functions
 ## status: 127
 ## stderr: nonempty
+
+#### local variables come back when the function returns
+f() { local x=1; x=2; echo "in $x"; }
+x=0
+f
+echo "out $x"
+## stdout:
+in 2
+out 0
+
+#### local without a value unsets the variable in the function (bash; dash keeps it)
+f() { local y; echo "in [${y-unset}]"; y=3; }
+y=5
+f
+echo "out $y"
+## skip: dash
+## stdout:
+in [unset]
+out 5
+
+#### local outside a function is an error
+local x=1
+## status: nonzero
+## stderr: nonempty
+
+#### return leaves loops in the function
+f() { for i in 1 2 3; do if [ $i = 2 ]; then return 7; fi; echo $i; done; echo no; }
+f
+echo $?
+## stdout:
+1
+7
+
+#### return without a number keeps the last status
+f() { false; return; }
+f
+echo $?
+## stdout: 1
+
+#### break in a function doesn't leave the caller's loop
+f() { break; }
+for i in 1 2; do f; echo i=$i; done
+## stdout:
+i=1
+i=2
+
+#### an assignment before a function call lasts only for the call
+f() { echo x=$x; }
+x=5 f
+echo "after=[$x]"
+## stdout:
+x=5
+after=[]
+
+#### a function whose body is a subshell
+f() (echo in sub; exit 3)
+f
+echo st=$?
+## stdout:
+in sub
+st=3
+
+#### a function's here-document
+f() {
+  cat <<EOF
+doc $1
+EOF
+}
+f arg
+## stdout: doc arg
+
+#### redefine, and define inside a function
+f() { echo one; }
+f() { echo two; g() { echo inner; }; }
+f
+g
+## stdout:
+two
+inner
+
+#### unset without -f removes a function when there is no variable
+f() { echo f; }
+unset f
+f 2>/dev/null || echo gone
+## skip: dash
+## stdout: gone
+
+#### a function in a command substitution and a pipe
+f() { echo b; echo a; }
+echo $(f)
+f | sort | paste -sd ' ' -
+## stdout:
+b a
+a b
+
+#### a function reads the pipe it is in
+f() { tr a-z A-Z; }
+echo piped | f
+## stdout: PIPED
+
+#### bash: the function keyword and hyphenated names
+function g { echo kw; }
+function h() { echo kw2; }
+git-clean() { echo hyphen; }
+g; h; git-clean
+## skip: dash
+## stdout:
+kw
+kw2
+hyphen
+
+#### a special built-in can't be a function (bash)
+unset() { echo no; }
+## skip: dash
+## status: nonzero
+## stderr: nonempty
+
+#### deep recursion is an error that stops the command, not a crash
+f() { f; }
+f; echo not reached
+echo next command
+## skip: bash dash
+## stdout: next command
+## stderr: nonempty
+
+#### recursion within the limit
+f() { n=$((n + 1)); [ $n -lt 300 ] && f; }
+f
+echo $n
+## stdout: 300
+
+#### an assignment before a function call is exported to what it runs
+f() { sh -c 'echo env:$x'; }
+x=1 f
+echo "[$x]"
+## stdout:
+env:1
+[]
+
+#### readonly on a local variable goes with it
+x=1
+f() { local x=5; readonly x; }
+f
+x=3
+echo $x
+## stdout: 3
+
+#### local without a value keeps the export attribute
+export x=1
+f() { local x; x=3; sh -c 'echo ${x-unset}'; }
+f
+echo $x
+## skip: dash
+## stdout:
+3
+1
+
+#### type prints a function that reads back, here-documents too
+f() {
+  cat <<EOF
+hi $1
+EOF
+}
+type f | tail -n +2 > def.sh
+unset -f f
+. ./def.sh
+f there
+## skip: dash
+## stdout: hi there
+
+#### builtin runs the built-in under a function of the same name (bash)
+cd() { builtin cd "$@" && echo wrapped; }
+cd /
+pwd
+## skip: dash
+## stdout:
+wrapped
+/
+
+#### deep nesting in the text is an error, not a crash
+o=; c=; i=0
+while [ $i -lt 3000 ]; do o="$o{ "; c="$c; }"; i=$((i + 1)); done
+eval "${o}echo ok$c"
+echo st=$?
+## skip: bash dash
+## stdout: st=2
+## stderr: nonempty
+
+#### recursion that fails deep down doesn't loop forever
+f() { while true; do x=$((1 + 2)); f; break; done; }
+f
+echo next
+## skip: bash dash
+## stdout: next
+## stderr: nonempty
+
+#### a second local keeps the export attribute
+export x=1
+f() { local x; local x; x=6; sh -c 'echo ${x-unset}'; }
+f
+## skip: dash
+## stdout: 6
+
+#### unset of an unset local leaves a function of that name
+x() { echo fn; }
+f() { local x; unset x; }
+f
+x
+## stdout: fn
+
+#### type of a function with a here-document in $(...) and a line EOF reads back
+f() {
+  x=$(cat <<EOF
+inner
+EOF
+)
+  cat <<END
+$x
+EOF
+END
+}
+def=$(type f | tail -n +2)
+unset -f f
+eval "$def"
+f
+## skip: dash
+## stdout:
+inner
+EOF
+
+#### unset of a caller's unset local leaves a function of that name
+x() { echo fx; }
+f() { unset x; }
+g() { local x; f; }
+g
+x
+## stdout: fx
+
+#### export of an unset name keeps a function of that name on unset
+x() { echo fx; }
+export x
+unset x
+x
+## stdout: fx

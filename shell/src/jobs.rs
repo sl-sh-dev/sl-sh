@@ -1,7 +1,9 @@
 use crate::builtins::sh_quote;
 use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
-use std::collections::HashMap;
+use crate::posix::ast::Command;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::rc::Rc;
 use std::{env, fmt};
 
 /// Status of a Job.
@@ -301,7 +303,43 @@ pub struct Jobs {
     loop_depth: usize,
     /// A jump out of the commands being run, waiting for the loop (or the top) to take it.
     jump: Option<Jump>,
+    /// Shell functions by name: the compound command (with its redirections) each runs.
+    functions: HashMap<String, Rc<Command>>,
+    /// One frame per function call running: the variables its `local` saved, to restore when
+    /// it returns.
+    frames: Vec<Vec<SavedVar>>,
+    /// How many `.` (source) files are running (`return` leaves one).
+    sourcing: usize,
+    /// Variables made readonly.
+    readonly: HashSet<OsString>,
+    /// Exported but unset variables (`export x` of an unset x, or a `local` without a value of
+    /// an exported one): setting one exports it.
+    export_when_set: HashSet<OsString>,
+    /// Function calls, `.` and `eval` running (see MAX_NESTING).
+    nesting: usize,
+    /// getopts' place: the OPTIND it last set and the char in that argument it is at (0 to
+    /// start a new argument).
+    getopts: (usize, usize),
 }
+
+/// A variable's value before a function's `local` (or an assignment in front of a function
+/// call) changed it: its shell value and its environment value.
+#[derive(Clone, Debug)]
+pub struct SavedVar {
+    pub name: OsString,
+    pub local: Option<OsString>,
+    pub env: Option<OsString>,
+    pub readonly: bool,
+    /// Waiting to be exported when set (see Jobs::export_when_set).
+    pub export_when_set: bool,
+    /// For OPTIND: getopts' place, which goes with it.
+    pub getopts: Option<(usize, usize)>,
+}
+
+/// How deeply function calls, `.` and `eval` can nest (bash's FUNCNEST default is unlimited;
+/// dash allows about this many).  Before that, running low on stack (see crate::stack) is an
+/// error too, so deep recursion never overflows the stack.
+pub const MAX_NESTING: usize = 10_000;
 
 /// A jump out of the commands being run: the rest of each list is skipped until a loop (for
 /// break and continue) or the top level takes it.
@@ -313,6 +351,10 @@ pub enum Jump {
     Continue(usize),
     /// Ctrl-C killed a foreground command: stop everything (an interactive shell).
     Interrupt,
+    /// `return n`: leave the function (or `.` file) running, with status n.
+    Return(i32),
+    /// An error that stops everything up to the top level (too deep nesting).
+    Abort,
 }
 
 impl Jobs {
@@ -341,12 +383,201 @@ impl Jobs {
             subst_status: None,
             loop_depth: 0,
             jump: None,
+            functions: HashMap::new(),
+            frames: Vec::new(),
+            sourcing: 0,
+            readonly: HashSet::new(),
+            export_when_set: HashSet::new(),
+            nesting: 0,
+            getopts: (1, 0),
         }
     }
 
     /// How many loops are running.
     pub fn loop_depth(&self) -> usize {
         self.loop_depth
+    }
+
+    /// Set how many loops are running (a function call starts with none: break in a function
+    /// doesn't leave the caller's loop), returning the old count.
+    pub fn replace_loop_depth(&mut self, depth: usize) -> usize {
+        std::mem::replace(&mut self.loop_depth, depth)
+    }
+
+    /// The shell function called name, if there is one.
+    pub fn function(&self, name: &str) -> Option<Rc<Command>> {
+        self.functions.get(name).cloned()
+    }
+
+    /// Define (or redefine) a shell function.
+    pub fn set_function(&mut self, name: String, body: Rc<Command>) {
+        self.functions.insert(name, body);
+    }
+
+    /// Remove a shell function; true if there was one.
+    pub fn remove_function(&mut self, name: &str) -> bool {
+        self.functions.remove(name).is_some()
+    }
+
+    /// The shell functions, sorted by name.
+    pub fn functions(&self) -> Vec<(&String, &Rc<Command>)> {
+        let mut functions: Vec<_> = self.functions.iter().collect();
+        functions.sort_by(|a, b| a.0.cmp(b.0));
+        functions
+    }
+
+    /// How many function calls are running.
+    pub fn function_depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Start a function call's frame for its `local` variables.
+    pub fn push_frame(&mut self) {
+        self.frames.push(Vec::new());
+    }
+
+    /// End the innermost function call: the variables its `local` saved, to restore.
+    pub fn pop_frame(&mut self) -> Vec<SavedVar> {
+        self.frames.pop().unwrap_or_default()
+    }
+
+    /// Record a variable's old value in the innermost function call (once per call), so it is
+    /// restored when the call returns.  False if no function is running.
+    pub fn save_local(&mut self, saved: SavedVar) -> bool {
+        let Some(frame) = self.frames.last_mut() else {
+            return false;
+        };
+        if !frame.iter().any(|var| var.name == saved.name) {
+            frame.push(saved);
+        }
+        true
+    }
+
+    /// Is the variable readonly?
+    pub fn is_readonly(&self, name: &OsStr) -> bool {
+        self.readonly.contains(name)
+    }
+
+    /// Make a variable readonly (or not, when a function's local one goes).
+    pub fn set_readonly(&mut self, name: OsString, readonly: bool) {
+        if readonly {
+            self.readonly.insert(name);
+        } else {
+            self.readonly.remove(&name);
+        }
+    }
+
+    /// Mark (or unmark) a variable to be exported the next time it is set.
+    pub fn set_export_when_set(&mut self, name: OsString, export: bool) {
+        if export {
+            self.export_when_set.insert(name);
+        } else {
+            self.export_when_set.remove(&name);
+        }
+    }
+
+    /// Is the variable waiting to be exported when set?
+    pub fn export_when_set(&self, name: &OsStr) -> bool {
+        self.export_when_set.contains(name)
+    }
+
+    /// Go one level deeper (see MAX_NESTING): false (after an error message) if that is too
+    /// deep.  Each true must be matched by leave().
+    pub fn enter(&mut self, what: &str) -> bool {
+        if !self.check_stack(what) {
+            return false;
+        }
+        if self.nesting >= MAX_NESTING {
+            errln!(
+                "{}: {what}: maximum nesting level exceeded ({MAX_NESTING})",
+                crate::shell_name()
+            );
+            self.jump = Some(Jump::Abort);
+            return false;
+        }
+        self.nesting += 1;
+        true
+    }
+
+    /// False (after an error message, stopping what runs) if the stack is nearly used up.
+    pub fn check_stack(&mut self, what: &str) -> bool {
+        if crate::stack::low() {
+            errln!(
+                "{}: {what}: {}",
+                crate::shell_name(),
+                crate::stack::TOO_DEEP
+            );
+            self.jump = Some(Jump::Abort);
+            return false;
+        }
+        true
+    }
+
+    pub fn leave(&mut self) {
+        self.nesting = self.nesting.saturating_sub(1);
+    }
+
+    /// The readonly variables, sorted.
+    pub fn readonly_names(&self) -> Vec<&OsString> {
+        let mut names: Vec<_> = self.readonly.iter().collect();
+        names.sort();
+        names
+    }
+
+    /// getopts' place (see the field).
+    pub fn getopts_place(&self) -> (usize, usize) {
+        self.getopts
+    }
+
+    pub fn set_getopts_place(&mut self, place: (usize, usize)) {
+        self.getopts = place;
+    }
+
+    /// Is the variable local to a function that is running (this one or a caller)?
+    pub fn is_local(&self, name: &OsStr) -> bool {
+        self.frames.iter().flatten().any(|var| var.name == name)
+    }
+
+    /// Did the innermost function call make the variable local?
+    pub fn local_here(&self, name: &OsStr) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|frame| frame.iter().any(|var| var.name == name))
+    }
+
+    /// Change what the innermost function's return puts back for a local variable.
+    pub fn replace_local_saved(&mut self, saved: SavedVar) {
+        if let Some(var) = self
+            .frames
+            .last_mut()
+            .and_then(|frame| frame.iter_mut().find(|var| var.name == saved.name))
+        {
+            *var = saved;
+        }
+    }
+
+    /// The variables waiting to be exported when set.
+    pub fn export_when_set_names(&self) -> impl Iterator<Item = &OsString> {
+        self.export_when_set.iter()
+    }
+
+    /// How many `.` files are running.
+    pub fn sourcing(&self) -> usize {
+        self.sourcing
+    }
+
+    /// Enter (true) or leave (false) a `.` file.
+    pub fn set_sourcing(&mut self, entering: bool) {
+        if entering {
+            self.sourcing += 1;
+        } else {
+            self.sourcing = self.sourcing.saturating_sub(1);
+        }
+    }
+
+    /// Replace the positional parameters (`$1` ...), returning the old ones.
+    pub fn replace_positional(&mut self, positional: Vec<String>) -> Vec<String> {
+        std::mem::replace(&mut self.positional, positional)
     }
 
     /// Enter (true) or leave (false) a loop.
@@ -723,6 +954,11 @@ impl Jobs {
         for name in names {
             self.print_alias(name);
         }
+    }
+
+    /// The shell (unexported) variables.
+    pub fn local_vars(&self) -> impl Iterator<Item = (&OsString, &OsString)> {
+        self.local_vars.iter()
     }
 
     /// Set a local var into key.

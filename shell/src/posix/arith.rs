@@ -38,7 +38,8 @@ pub fn check(text: &str) -> bool {
 /// How deep expressions can nest (parentheses, unary operators, and variables whose values are
 /// expressions, together), so x=y, y=x or a very deep expression is an error and not a stack
 /// overflow.  bash allows 1024; each level here takes several stack frames (256 fits a 2 MB
-/// thread in a debug build, 512 doesn't: see the deep_but_allowed test).
+/// thread in a debug build, 512 doesn't).  Running low on stack (crate::stack) is the same
+/// error, whatever the depth.
 const MAX_DEPTH: usize = 256;
 
 fn eval_depth(text: &str, vars: &mut dyn Vars, depth: usize) -> Result<i64, String> {
@@ -299,6 +300,9 @@ impl<'a> Parser<'a> {
     /// Go one level deeper (see MAX_DEPTH); the caller goes back up with depth -= 1.
     fn deeper(&mut self) -> Result<(), String> {
         self.depth += 1;
+        if crate::stack::low() {
+            return Err(crate::stack::TOO_DEEP.into());
+        }
         if self.depth > MAX_DEPTH {
             return Err(self.error("expression recursion level exceeded"));
         }
@@ -770,28 +774,43 @@ mod tests {
             eval("x", &mut vars).unwrap_err(),
             "1 + : arithmetic syntax error: operand expected (error token is \"+ \")"
         );
-        // Too deep: an error, not a stack overflow.
+        // Too deep: an error, not a stack overflow (the depth limit, or on this 2 MB test
+        // thread perhaps the stack check first).
+        let mut too_deep = |text: &str| {
+            let msg = message(text);
+            msg.contains("recursion level exceeded") || msg.contains(crate::stack::TOO_DEEP)
+        };
         let deep = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1", "! ".repeat(20000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1{}", "1 ? ".repeat(5000), " : 0".repeat(5000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1", "0 ? 0 : ".repeat(5000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1", "1 ** ".repeat(5000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         let deep = format!("{}1", "a = ".repeat(5000));
-        assert!(message(&deep).contains("recursion level exceeded"));
+        assert!(too_deep(&deep));
         // A long flat expression is fine.
         assert_eq!(calc(&format!("1{}", " + 1".repeat(10000))), 10001);
-        assert!(message("loop").contains("recursion level exceeded"));
+        assert!(too_deep("loop"));
     }
 
-    /// Nesting up to the limit works (no stack overflow in a 2 MB test thread), for each way
-    /// to nest.  The top level counts one.
+    /// Nesting up to the limit works for each way to nest, on the 8 MB stack the shell's main
+    /// thread has (the stack check stops it sooner with a test thread's 2 MB).  The top level
+    /// counts one.
     #[test]
     fn deep_but_allowed() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(deep_but_allowed_on_8mb)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn deep_but_allowed_on_8mb() {
         let n = MAX_DEPTH - 1;
         assert_eq!(calc(&format!("{}1{}", "(".repeat(n), ")".repeat(n))), 1);
         assert_eq!(

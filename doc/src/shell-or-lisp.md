@@ -135,7 +135,28 @@ Shell commands follow POSIX sh, with a few bash extensions:
   octal constants (`0x1f`, `010`). bash's extras work too: `++`, `--`, `**`, `,`, `base#n`,
   a variable holding an expression, the `((...))` command (status 0 if the value is not 0)
   and the `for ((i = 0; i < n; i++))` loop.
-- **Not yet:** functions.
+- **Functions:** `name() { ...; }` (any compound command as the body, with redirections
+  after it), and bash's `function name { ...; }`. A function runs in the shell with its
+  arguments as `$1`...; `return [n]` leaves it and `local x[=value]` makes a variable local
+  to the call (without a value it starts unset, as in bash). `break` in a function doesn't
+  leave a loop in the caller. `unset -f name` removes one. A POSIX special built-in
+  (`exit`, `set`, `eval`...) can't be redefined, as in bash's POSIX mode. `builtin cd`
+  runs the built-in from a function named `cd`. Recursion goes as deep as the stack allows
+  (thousands of calls): past that, or 10000 calls, it is an error that stops the command,
+  where bash crashes. Text nested too deep to parse is a syntax error.
+- **Script built-ins:** `set -- args` (and `set args`) sets the positional parameters, and
+  `set` alone lists the variables; `shift [n]`; `eval`; `. file [args]` and `source`
+  (a name without `/` is looked for on `PATH`, then in the current directory; `return`
+  leaves the file); `exec` (with a command it replaces the shell, without one its
+  redirections stay; the fds the shell itself uses, such as the line editor's terminal,
+  can't be replaced); `command name` (skips functions), `command -v`/`-V`, and `type`
+  (`-a`, `-t`, `-p`, `-P`).
+- **`read [-r] [-p prompt] [-d delim] [-u fd] [name...]`** splits a line on `$IFS` as sh
+  (the last name gets the rest; `REPLY` without names). `readonly`, `getopts`, and `test`/`[`
+  are built-ins too (`test` has bash's `==`, `<`, `>`, `-nt`, `-ot`, `-ef` and `-v`).
+- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...), `trap`, and an error in a
+  special built-in or an assignment (such as to a readonly variable) exiting a script:
+  for now the command fails with status 1 and the script goes on.
 
 ## Scripts, `-c` and piped input
 

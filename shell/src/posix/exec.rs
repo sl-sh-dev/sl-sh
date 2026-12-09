@@ -12,13 +12,11 @@ use crate::platform::{Platform, Sys};
 use crate::run::finish_run;
 use nix::libc;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
-
-/// Special built-ins (2.14): assignments before them stay set.
-const SPECIAL_BUILTINS: &[&str] = &[":", "break", "continue", "exit", "export", "unset"];
+use std::rc::Rc;
 
 /// Parse text (substituting aliases) and run it.  Returns the exit status, or the syntax error
 /// (nothing is run then).
@@ -28,6 +26,86 @@ pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
         parse(text, &|name| jobs.get_alias(name))?
     };
     Ok(run_program(&program, jobs))
+}
+
+/// eval: parse text and run it as part of what is running, so a break, continue or return in
+/// it acts on the loop or function around the eval.  A syntax error is status 2, as in bash.
+pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
+    let program = {
+        let jobs = &*jobs;
+        parse(text, &|name| jobs.get_alias(name))
+    };
+    match program {
+        Ok(_) if !jobs.enter("eval") => 1,
+        Ok(program) => {
+            let status = run_list(&program, jobs);
+            jobs.leave();
+            status
+        }
+        Err(err) => {
+            report(err);
+            abort_if_deep(jobs);
+            2
+        }
+    }
+}
+
+/// After an error, stop everything if it was for too deep nesting (the stack check fired, even
+/// in a deeper call that has returned): a loop around it would only fail again.
+fn abort_if_deep(jobs: &mut Jobs) {
+    if crate::stack::take_hit() {
+        jobs.set_jump(Some(Jump::Abort));
+    }
+}
+
+/// `. file [args]`: run a file's commands in this shell.  A name without a `/` is looked for
+/// in $PATH, then (as bash does outside POSIX mode) in the current directory.  args, if any,
+/// are the positional parameters while it runs.  `return` leaves the file.
+pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32 {
+    let path = if name.contains('/') {
+        Some(std::path::PathBuf::from(name))
+    } else {
+        env::var_os("PATH")
+            .iter()
+            .flat_map(env::split_paths)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .or_else(|| std::path::Path::new(name).is_file().then(|| name.into()))
+    };
+    let text = match path.map(std::fs::read_to_string) {
+        Some(Ok(text)) => text,
+        Some(Err(err)) => return report(format!("{name}: {err}")),
+        None => return report(format!(".: {name}: file not found")),
+    };
+    let program = {
+        let jobs = &*jobs;
+        parse(&text, &|name| jobs.get_alias(name))
+    };
+    let program = match program {
+        Ok(program) => program,
+        Err(err) => {
+            report(format!("{name}: {err}"));
+            abort_if_deep(jobs);
+            return 2;
+        }
+    };
+    if !jobs.enter(name) {
+        return 1;
+    }
+    let old_args = (!args.is_empty()).then(|| jobs.replace_positional(args));
+    jobs.set_sourcing(true);
+    let mut status = run_list(&program, jobs);
+    jobs.set_sourcing(false);
+    jobs.leave();
+    // Functions called in the file take their own returns: this one is the file's.
+    if let Some(Jump::Return(n)) = jobs.jump() {
+        jobs.set_jump(None);
+        status = n;
+    }
+    if let Some(old_args) = old_args {
+        jobs.replace_positional(old_args);
+    }
+    status
 }
 
 /// Parse text and run it with its standard output captured (as $(...) does).
@@ -46,6 +124,9 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
     if jobs.interactive() {
         crate::signals::take_interrupt();
     }
+    // And a stack check that fired before (parsing text that was too deep, which isn't run;
+    // classifying a line): it is about that, not this.
+    crate::stack::take_hit();
     let status = run_list(program, jobs);
     jobs.set_jump(None);
     status
@@ -60,6 +141,11 @@ fn run_list(program: &Program, jobs: &mut Jobs) -> i32 {
         } else {
             run_and_or(&item.and_or, jobs)
         };
+        // Something failed for running out of stack: stop, as for too deep recursion (going
+        // on would fail the same way, perhaps over and over).
+        if crate::stack::take_hit() {
+            jobs.set_jump(Some(Jump::Abort));
+        }
         if jobs.jump().is_some() {
             break;
         }
@@ -95,7 +181,7 @@ pub fn run_piped(program: &Program, pipes: &[(RawFd, RawFd)], jobs: &mut Jobs) -
     job.set_no_job_control();
     job.set_stealth(true);
     let keep: Vec<RawFd> = pipes.iter().map(|(_, pipe)| *pipe).collect();
-    let text = program.to_string();
+    let text = crate::posix::ast::try_text(program).unwrap_or_else(|| "...".into());
     fork(&mut job, jobs, &text, &keep, |jobs| {
         if !pipes.iter().any(|(fd, _)| *fd == 0)
             && let Ok(null) = File::open("/dev/null")
@@ -308,17 +394,125 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     if interrupted(jobs) {
         return 128 + libc::SIGINT;
     }
+    let (skip, no_functions) = command_prefix(&argv);
+    let argv = &argv[skip..];
     let Some(name) = argv.first() else {
         return assign_only(assigns, &command.redirects, jobs);
     };
     let name = name.to_string_lossy();
-    if builtins::BUILTIN_NAMES.contains(&&*name) {
-        run_builtin_here(&argv, assigns, &command.redirects, jobs)
+    if name == "exec" {
+        exec_builtin(&argv[1..], assigns, &command.redirects, jobs, no_functions)
+    } else if let Some(function) = jobs.function(&name).filter(|_| !no_functions) {
+        call_function(&function, argv, assigns, &command.redirects, jobs)
+    } else if builtins::BUILTIN_NAMES.contains(&&*name) {
+        run_builtin_here(argv, assigns, &command.redirects, jobs, no_functions)
     } else {
         fork_and_wait(command, jobs, |jobs| {
-            exec_simple(&argv, assigns, &command.redirects, jobs)
+            exec_simple(argv, assigns, &command.redirects, jobs, no_functions)
         })
     }
+}
+
+/// The words of a `command name args` prefix (`command -p` too): how many to skip to reach
+/// name, and whether there were any (then name is not looked for as a function).  `command
+/// -v` and `-V` are left alone: they are the built-in that prints what name is.
+fn command_prefix(argv: &[OsString]) -> (usize, bool) {
+    let mut skip = 0;
+    loop {
+        match argv.get(skip) {
+            Some(word) if word == "command" => {
+                let mut at = skip + 1;
+                while argv.get(at).is_some_and(|word| word == "-p") {
+                    at += 1;
+                }
+                if argv.get(at).is_some_and(|word| word == "--") {
+                    at += 1;
+                }
+                match argv.get(at) {
+                    Some(word) if !word.to_string_lossy().starts_with('-') || word == "-" => {
+                        skip = at
+                    }
+                    _ => break,
+                }
+            }
+            // builtin name: as command, for a built-in (the builtin built-in reports others).
+            Some(word) if word == "builtin" => {
+                let at = skip + 1 + usize::from(argv.get(skip + 1).is_some_and(|w| w == "--"));
+                match argv.get(at) {
+                    Some(name) if builtins::BUILTIN_NAMES.contains(&&*name.to_string_lossy()) => {
+                        skip = at
+                    }
+                    _ => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    (skip, skip > 0)
+}
+
+/// exec [command args]: with a command, replace the shell with it (the assignments are
+/// exported to it); a non-interactive shell exits if that fails.  Without one, the
+/// redirections stay for the rest of the shell (and the assignments set shell variables).
+fn exec_builtin(
+    args: &[OsString],
+    assigns: &[Assign],
+    redirects: &[Redirect],
+    jobs: &mut Jobs,
+    after_command: bool,
+) -> i32 {
+    let args = match args.first() {
+        Some(first) if first == "--" => &args[1..],
+        _ => args,
+    };
+    // The shell's own fds (the line editor's terminal, saved copies, files Lisp opened) are
+    // close-on-exec; fds the user opened (exec 3>file) and inherited ones are not.  Replacing
+    // or closing one of the shell's for good would break it (Enter would read a closed fd).
+    for redirect in redirects {
+        let fd = redirect.fd.unwrap_or(redirect.op.default_fd());
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd > 2 && flags != -1 && flags & libc::FD_CLOEXEC != 0 {
+            return report(format!("exec: {fd}: file descriptor in use by the shell"));
+        }
+    }
+    for assign in assigns {
+        let value = match expand_text(&assign.value, jobs) {
+            Ok(value) => value,
+            Err(err) => return expansion_failed(err, jobs),
+        };
+        if args.is_empty() && after_command {
+            // command exec: no special built-in, so the assignments don't stay.
+            continue;
+        }
+        let set = if args.is_empty() {
+            builtins::set_var(jobs, assign.name.clone().into(), value.into())
+        } else {
+            builtins::set_exported(jobs, assign.name.clone().into(), value.into())
+        };
+        if set != 0 {
+            return 1;
+        }
+    }
+    if args.is_empty() {
+        // The redirections stay.
+        return match apply_redirects(redirects, jobs, None) {
+            Ok(()) => jobs.take_subst_status().unwrap_or(0),
+            Err(err) => report(err),
+        };
+    }
+    // For the command; undone if it can't be run (an interactive shell goes on).
+    let mut saved = Vec::new();
+    if let Err(err) = apply_redirects(redirects, jobs, Some(&mut saved)) {
+        restore_fds(saved);
+        return report(err);
+    }
+    let _ = io::stdout().flush();
+    let status = Sys::exec_shell(args);
+    if !jobs.interactive() {
+        std::process::exit(status);
+    }
+    restore_fds(saved);
+    status
 }
 
 fn fork_and_wait(command: &Command, jobs: &mut Jobs, child: impl FnMut(&mut Jobs) -> i32) -> i32 {
@@ -339,7 +533,7 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
         CommandKind::Simple { assigns, words } => {
             jobs.take_subst_status();
             match expand_words(words, jobs) {
-                Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs),
+                Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs, false),
                 Err(err) => report(err),
             }
         }
@@ -363,6 +557,24 @@ fn run_compound_here(command: &Command, jobs: &mut Jobs) -> i32 {
 
 /// Run the commands of a compound command (2.9.4), without its redirections.
 fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
+    let what = match kind {
+        CommandKind::Subshell(_) => "(",
+        CommandKind::Group(_) => "{",
+        CommandKind::If { .. } => "if",
+        CommandKind::Loop { until: true, .. } => "until",
+        CommandKind::Loop { .. } => "while",
+        CommandKind::For { .. } | CommandKind::ArithFor { .. } => "for",
+        CommandKind::Case { .. } => "case",
+        _ => "",
+    };
+    // Compound commands nest only as deep as the parser allows, but each level takes stack.
+    if !what.is_empty() && !jobs.check_stack(what) {
+        return 1;
+    }
+    run_compound_kind(kind, jobs)
+}
+
+fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
     let result = match kind {
         CommandKind::Simple { .. } => unreachable!("not a compound command"),
         CommandKind::Subshell(program) | CommandKind::Group(program) => Ok(run_list(program, jobs)),
@@ -382,6 +594,7 @@ fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
         })),
         CommandKind::For { name, words, body } => run_for(name, words.as_deref(), body, jobs),
         CommandKind::Case { word, arms } => run_case(word, arms, jobs),
+        CommandKind::FuncDef { name, body } => define_function(name, body, jobs),
         // ((expr)): 0 if the value is not 0, else 1.
         CommandKind::Arith(expr) => {
             arith_command(expr, jobs).map(|value| value.map_or(130, |value| i32::from(value == 0)))
@@ -430,7 +643,7 @@ fn run_loop(jobs: &mut Jobs, mut pass: impl FnMut(&mut Jobs) -> Option<i32>) -> 
                 break;
             }
             Some(Jump::Continue(_)) => jobs.set_jump(None),
-            Some(Jump::Interrupt) => break,
+            Some(Jump::Interrupt | Jump::Return(_) | Jump::Abort) => break,
         }
     }
     jobs.set_in_loop(false);
@@ -456,13 +669,85 @@ fn run_for(
         None => jobs.positional().iter().map(OsString::from).collect(),
     };
     let mut values = values.into_iter();
-    Ok(run_loop(jobs, |jobs| {
+    let mut failed = false;
+    let status = run_loop(jobs, |jobs| {
         let value = values.next()?;
         if builtins::set_var(jobs, name.into(), value) != 0 {
+            failed = true;
             return None;
         }
         Some(run_list(body, jobs))
-    }))
+    });
+    Ok(if failed { 1 } else { status })
+}
+
+/// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
+/// redefined.
+fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i32, String> {
+    if builtins::POSIX_SPECIAL_BUILTINS.contains(&name) {
+        return Err(format!("`{name}': is a special builtin"));
+    }
+    // Shared, not copied: a copy of a deep body could take more stack than is left.
+    jobs.set_function(name.to_string(), Rc::clone(body));
+    Ok(0)
+}
+
+/// Call a function: argv[0] is its name, the rest its arguments ($1 ...).  The assignments
+/// before it last while it runs, as do the call's redirections; the positional parameters,
+/// the loops running (break in the function doesn't leave them) and the variables it makes
+/// `local` are restored when it returns.  The status is that of `return n`, or of the body.
+fn call_function(
+    body: &Command,
+    argv: &[OsString],
+    assigns: &[Assign],
+    redirects: &[Redirect],
+    jobs: &mut Jobs,
+) -> i32 {
+    let mut old_vars = Vec::new();
+    let mut saved_fds = Vec::new();
+    let mut set_up = |jobs: &mut Jobs| {
+        for assign in assigns {
+            let value = expand_text(&assign.value, jobs)?;
+            old_vars.push(builtins::save_var(jobs, &assign.name));
+            if builtins::set_exported(jobs, assign.name.clone().into(), value.into()) != 0 {
+                return Ok(false);
+            }
+        }
+        apply_redirects(redirects, jobs, Some(&mut saved_fds))?;
+        Ok(true)
+    };
+    let status = match set_up(jobs) {
+        Ok(false) => 1,
+        Ok(true) if !jobs.enter(&argv[0].to_string_lossy()) => 1,
+        Ok(true) => {
+            let args = argv[1..]
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let old_args = jobs.replace_positional(args);
+            let old_loops = jobs.replace_loop_depth(0);
+            jobs.push_frame();
+            // A ( ) body runs in a subshell, the others in this shell.
+            let mut status = run_command(body, jobs);
+            if let Some(Jump::Return(n)) = jobs.jump() {
+                jobs.set_jump(None);
+                status = n;
+            }
+            for var in jobs.pop_frame().into_iter().rev() {
+                builtins::restore_var(jobs, var);
+            }
+            jobs.replace_loop_depth(old_loops);
+            jobs.replace_positional(old_args);
+            jobs.leave();
+            status
+        }
+        Err(err) => expansion_failed(err, jobs),
+    };
+    restore_fds(saved_fds);
+    for var in old_vars.into_iter().rev() {
+        builtins::restore_var(jobs, var);
+    }
+    status
 }
 
 /// The value of the expression of a (( )) command or a for (( )), or None if Ctrl-C
@@ -544,9 +829,11 @@ fn exec_simple(
     assigns: &[Assign],
     redirects: &[Redirect],
     jobs: &mut Jobs,
+    mut no_functions: bool,
 ) -> i32 {
     for assign in assigns {
         match expand_text(&assign.value, jobs) {
+            Ok(_) if !builtins::writable(jobs, assign.name.as_ref()) => return 1,
             Ok(value) => unsafe { env::set_var(&assign.name, value) },
             Err(err) => return report(err),
         }
@@ -554,8 +841,24 @@ fn exec_simple(
     if let Err(err) = apply_redirects(redirects, jobs, None) {
         return report(err);
     }
+    let (skip, prefixed) = command_prefix(argv);
+    no_functions |= prefixed;
+    let mut argv = &argv[skip..];
+    if argv.first().is_some_and(|name| name == "exec") {
+        argv = &argv[1..];
+        if argv.first().is_some_and(|word| word == "--") {
+            argv = &argv[1..];
+        }
+        return Sys::exec_argv(argv);
+    }
     if argv.is_empty() {
         return jobs.take_subst_status().unwrap_or(0);
+    }
+    if let Some(function) = jobs
+        .function(&argv[0].to_string_lossy())
+        .filter(|_| !no_functions)
+    {
+        return call_function(&function, argv, &[], &[], jobs);
     }
     if let Some(status) = run_builtin(argv, jobs) {
         return status;
@@ -570,18 +873,27 @@ fn run_builtin_here(
     assigns: &[Assign],
     redirects: &[Redirect],
     jobs: &mut Jobs,
+    after_command: bool,
 ) -> i32 {
-    let special = SPECIAL_BUILTINS.contains(&&*argv[0].to_string_lossy());
-    let mut old_env = Vec::new();
+    // `command` takes a special built-in's special properties away (POSIX 2.14).
+    let special =
+        !after_command && builtins::POSIX_SPECIAL_BUILTINS.contains(&&*argv[0].to_string_lossy());
+    let mut old_vars = Vec::new();
     let mut saved = Vec::new();
     let mut run = |jobs: &mut Jobs| {
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
-            if special {
-                builtins::set_var(jobs, assign.name.clone().into(), value.into());
+            let set = if special {
+                builtins::set_var(jobs, assign.name.clone().into(), value.into())
             } else {
-                old_env.push((&assign.name, env::var_os(&assign.name)));
-                unsafe { env::set_var(&assign.name, value) };
+                // Exported while it runs, then the variable is as it was (even if the built-in
+                // set it: y=1 read y keeps the old y, as in sh).
+                let local = jobs.local_here(OsStr::new(&assign.name));
+                old_vars.push((builtins::save_var(jobs, &assign.name), local));
+                builtins::set_exported(jobs, assign.name.clone().into(), value.into())
+            };
+            if set != 0 {
+                return Ok(1);
             }
         }
         apply_redirects(redirects, jobs, Some(&mut saved))?;
@@ -589,10 +901,15 @@ fn run_builtin_here(
     };
     let status = run(jobs).unwrap_or_else(report);
     restore_fds(saved);
-    for (name, value) in old_env.into_iter().rev() {
-        match value {
-            Some(value) => unsafe { env::set_var(name, value) },
-            None => unsafe { env::remove_var(name) },
+    // x=1 local x=2: the local stays (as in bash and dash), not the variable from before.
+    let declares = argv[0] == "local";
+    for (var, was_local) in old_vars.into_iter().rev() {
+        if declares && jobs.local_here(&var.name) {
+            if !was_local {
+                builtins::keep_new_local(jobs, var);
+            }
+        } else {
+            builtins::restore_var(jobs, var);
         }
     }
     status
@@ -678,6 +995,7 @@ fn interrupted(jobs: &mut Jobs) -> bool {
 /// An expansion failed: report it, unless Ctrl-C interrupted a $(...) in it (the error is then
 /// a result of that: `$(( 2 + $(sleep 5) ))`).
 fn expansion_failed(err: String, jobs: &mut Jobs) -> i32 {
+    abort_if_deep(jobs);
     if interrupted(jobs) {
         128 + libc::SIGINT
     } else {

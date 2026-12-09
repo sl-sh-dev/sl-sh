@@ -87,6 +87,6 @@ echo $_a1
 readonly r=1
 r=2
 echo not reached
-## slosh-fails: Phase 4: readonly
+## slosh-fails: Phase 5: an assignment error exits the shell
 ## status: nonzero
 ## stderr: nonempty
