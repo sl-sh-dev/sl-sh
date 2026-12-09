@@ -146,6 +146,17 @@ impl Job {
         self.stop_signal
     }
 
+    /// After a foreground job: if a signal killed it (its last process), other than SIGINT
+    /// and SIGPIPE, say so on stderr, as dash (`Killed: 9`).
+    pub fn report_killed(&self) {
+        if let Some(PidStatus::Signaled(_, signal)) = self.pids.last()
+            && *signal != nix::libc::SIGINT
+            && *signal != nix::libc::SIGPIPE
+        {
+            errln!("{}", Sys::signal_description(*signal));
+        }
+    }
+
     /// True if a process of the job was killed by a signal.
     pub fn signaled(&self) -> bool {
         self.pids
@@ -349,6 +360,9 @@ pub struct Jobs {
     frame_options: Vec<Option<Options>>,
     /// See defer_monitor.
     deferred_monitor: Option<bool>,
+    /// See may_leave: it warned of stopped jobs in this command, or in the one before.
+    stopped_warned: bool,
+    stopped_warned_before: bool,
     /// How many `.` (source) files are running (`return` leaves one).
     sourcing: usize,
     /// Variables made readonly.
@@ -455,6 +469,8 @@ impl Jobs {
             frames: Vec::new(),
             frame_options: Vec::new(),
             deferred_monitor: None,
+            stopped_warned: false,
+            stopped_warned_before: false,
             sourcing: 0,
             readonly: HashSet::new(),
             export_when_set: HashSet::new(),
@@ -1158,6 +1174,35 @@ impl Jobs {
             }
             self.cap_term();
         }
+    }
+
+    /// A command line starts running (see may_leave).
+    pub fn command_starts(&mut self) {
+        self.stopped_warned_before = std::mem::take(&mut self.stopped_warned);
+    }
+
+    /// `exit`, or Ctrl-D at the prompt, in an interactive shell with job control: if jobs are
+    /// stopped, the first time say so and stay, as bash (they would be killed); leave if it
+    /// comes right after that (the next command, or another Ctrl-D).
+    pub fn may_leave(&mut self) -> bool {
+        if !self.interactive
+            || !self.job_control
+            || self.stopped_warned
+            || self.stopped_warned_before
+        {
+            return true;
+        }
+        self.update_jobs();
+        if !self
+            .jobs
+            .iter()
+            .any(|job| job.status() == JobStatus::Stopped && !job.stealth)
+        {
+            return true;
+        }
+        errln!("There are stopped jobs.");
+        self.stopped_warned = true;
+        false
     }
 
     /// `-m` or `+m` on the command line of a shell that will be interactive on a terminal:

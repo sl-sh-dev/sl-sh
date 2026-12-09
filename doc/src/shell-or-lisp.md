@@ -182,8 +182,12 @@ Shell commands follow POSIX sh, with a few bash extensions:
   say to use `exit` (after ten in a row, the next exits), and `-m` turns job control on and off (in a
   script too, as bash: each job then gets its own process group and a foreground one the
   terminal, whose settings stay as a job that exits left them (`stty`), and are put back
-  after one a signal killed or stopped; without a terminal it stays off, as dash; `-m` and
-  `+m` on the command line of an interactive shell apply after it takes the terminal). `-o vi` and `-o emacs` choose
+  after one a signal killed or stopped; without a terminal it stays off, as dash, and in
+  the background the shell first waits to be in the foreground, as bash and dash; `-m` and
+  `+m` on the command line of an interactive shell apply after it takes the terminal). With
+  job control at the prompt, `exit` or Ctrl-D with stopped jobs only says so the first time,
+  as bash. A command a signal killed (other than SIGINT and SIGPIPE) is reported, as dash
+  (`Killed: 9`). `-o vi` and `-o emacs` choose
   the line editor's keys (slosh starts with vi keys, the `shell` binary with emacs keys).
   `-b`, `-h` and `-o nolog` are accepted and shown, and change nothing.
 - **`trap 'command' INT TERM ...`** runs command when the shell gets one of the signals (a

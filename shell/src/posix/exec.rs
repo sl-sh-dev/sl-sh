@@ -544,6 +544,7 @@ pub fn capture_text(text: &str, jobs: &mut Jobs) -> Result<String, ParseError> {
 /// Run a program (a whole command line or script unit): a break, continue or Ctrl-C that
 /// reaches the top ends here.
 pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
+    jobs.command_starts();
     // Forget a Ctrl-C from before (while Lisp code ran, for instance).
     if jobs.interactive() {
         crate::signals::take_interrupt();

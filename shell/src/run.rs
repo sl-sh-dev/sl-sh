@@ -95,6 +95,7 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
         // wait_job only returns None for a job with no processes.
         let status = Sys::wait_job(&mut job).unwrap_or(0);
         jobs.terminal_back(&job);
+        job.report_killed();
         if job.killed_by(nix::libc::SIGINT) {
             crate::signals::note_interrupt();
             interrupt_script(jobs);

@@ -46,22 +46,10 @@ pub fn wake_fd() -> Option<RawFd> {
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return None;
     }
-    // Out of the way of the fds scripts use (exec 10>file): 255 and up, or (a lower fd limit,
-    // 256 is common) the highest free ones under it.  Not at all if those are below 64.
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let top = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
-        limit.rlim_cur.saturating_sub(1).min(255) as libc::c_int
-    } else {
-        255
-    };
+    // Out of the way of the fds scripts use (see dup_high); not at all if that would be below
+    // 64.
     let [read, write] = fds.map(|fd| {
-        let high = (64..=top)
-            .rev()
-            .map(|min| unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
-            .find(|high| *high >= 0);
+        let high = dup_high(fd, 64);
         unsafe { libc::close(fd) };
         if let Some(high) = high {
             unsafe {
@@ -81,6 +69,26 @@ pub fn wake_fd() -> Option<RawFd> {
     // Last: a handler only writes once the pipe is complete.
     WAKE_WRITE.store(write, Ordering::Relaxed);
     Some(read)
+}
+
+/// A close-on-exec copy of fd for the shell's own use, out of the way of the fds scripts use
+/// (exec 10>file): 255 and up, as bash, or with a lower fd limit (256 is common, 64 some) the
+/// highest free one under it, but not below floor.  None if there is none.
+pub(crate) fn dup_high(fd: RawFd, floor: libc::c_int) -> Option<RawFd> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let top = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        limit.rlim_cur.saturating_sub(1).min(255) as libc::c_int
+    } else {
+        255
+    };
+    // (F_DUPFD gives the lowest free fd from min up.)
+    (floor..=top)
+        .rev()
+        .map(|min| unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
+        .find(|high| *high >= 0)
 }
 
 /// Empty the wake pipe.

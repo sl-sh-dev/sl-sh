@@ -65,6 +65,9 @@ thread_local! {
     // Lisp has run in this process: its open files (buffered) must be closed by the VM, so
     // the last command can't replace the process (see run_command's last).
     static LISP_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A trap that StdinScript ran while it waited for input had an error that ends a script
+    /// (see run_units).
+    static TRAP_ABORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -943,8 +946,10 @@ fn run_shell_tty() -> i32 {
             Err(err) => match err.kind() {
                 // Ctrl-D: exit with the last status, as sh does (but see ignore_eof).
                 ErrorKind::UnexpectedEof => {
-                    if SHELL_ENV.with(|jobs| shell::startup::ignore_eof(&jobs.borrow(), &mut eofs))
-                    {
+                    if SHELL_ENV.with(|jobs| {
+                        let mut jobs = jobs.borrow_mut();
+                        shell::startup::ignore_eof(&jobs, &mut eofs) || !jobs.may_leave()
+                    }) {
                         continue;
                     }
                     break;
@@ -1284,14 +1289,17 @@ impl BufRead for StdinScript {
                     self.buf.clear();
                     // A trapped signal came while the shell waited for more of its input (a
                     // pipe, a FIFO): its command runs now (see run_pending_at_read; an error
-                    // in it that ends a script leaves the shell aborted, for run_units).
-                    // read_until then reads again.
+                    // in it that ends a script is noted for run_units).  read_until then
+                    // reads again.
                     if err.kind() == ErrorKind::Interrupted
                         && shell::signals::pending_trap().is_some()
                     {
                         SHELL_ENV.with(|jobs| {
-                            if let Ok(mut jobs) = jobs.try_borrow_mut() {
-                                shell::traps::run_pending_at_read(&mut jobs);
+                            if let Ok(mut jobs) = jobs.try_borrow_mut()
+                                && shell::traps::run_pending_at_read(&mut jobs)
+                            {
+                                jobs.take_aborted();
+                                TRAP_ABORTED.set(true);
                             }
                         });
                     }
@@ -1394,10 +1402,9 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         }
         // A trap that ran while this line was awaited (see StdinScript) had an error that ends
         // a script: the line doesn't run.
-        let trap_error = SHELL_ENV.with(|jobs| {
-            let mut jobs = jobs.borrow_mut();
-            jobs.take_aborted().then(|| jobs.last_status())
-        });
+        let trap_error = TRAP_ABORTED
+            .take()
+            .then(|| SHELL_ENV.with(|jobs| jobs.borrow().last_status()));
         if let Some(trap_status) = trap_error
             && !interactive
         {

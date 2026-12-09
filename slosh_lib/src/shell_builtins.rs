@@ -98,6 +98,8 @@ fn sh_run(
         }
         let before = jobs.last_background_pid();
         let mut status = shell::posix::exec::run_program(&program, jobs);
+        // An error that ends a script (POSIX 2.8.1) ends only this command here: Lisp goes on.
+        jobs.take_aborted();
         // The shell gives a background job status 0 (as sh does), but this function is
         // documented to return the job's PID (if one started: not for `false && x &`).
         if program.0.last().is_some_and(|item| item.background)

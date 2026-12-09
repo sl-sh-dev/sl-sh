@@ -31,8 +31,9 @@ pub trait Platform {
     fn terminal() -> FileDesc;
     /// Put the shell's process group back in the terminal's foreground (settings unchanged).
     fn take_terminal() -> Result<(), io::Error>;
-    /// stdin, or else stderr, if it is a terminal whose foreground process group is the
-    /// shell's: the terminal `set -m` in a script can use.
+    /// stdin, or else stderr, if it is the controlling terminal: the terminal `set -m` in a
+    /// script can use.  If the shell is in the background, it first stops until it is in the
+    /// foreground (see terminal_foreground), as bash and dash.
     fn foreground_terminal() -> Option<FileDesc>;
     /// Return the input and output file descriptors for an anonymous pipe.
     fn anon_pipe() -> Result<(FileDesc, FileDesc), io::Error>;

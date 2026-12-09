@@ -155,6 +155,18 @@ $SH l 2>/dev/null
 ## skip: bash dash shell
 ## stdout: after
 
+
+#### ... nor one read from stdin or given with -c
+printf '(sh "readonly zz=1; zz=2")\n(prn "after")\necho shell\n' | $SH 2>/dev/null
+$SH -c '(sh "readonly zz=1; zz=2") (prn "after-c")' 2>/dev/null
+## skip: bash dash shell
+## stdout:
+1
+after
+shell
+1
+after-c
+
 #### $LINENO counts the script's lines
 cat > l.sh <<'EOF'
 echo "line $LINENO"

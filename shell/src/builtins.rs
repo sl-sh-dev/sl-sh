@@ -1997,6 +1997,7 @@ fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let status = match Sys::foreground_job(&mut job) {
         Ok(status) => {
             jobs.terminal_back(&job);
+            job.report_killed();
             if job.killed_by(libc::SIGINT) {
                 crate::signals::note_interrupt();
                 crate::run::interrupt_script(jobs);
@@ -2274,6 +2275,12 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         return 2;
     }
     let cont = Sys::signal_number("CONT").unwrap_or(0);
+    // A stopped job is continued after TERM or HUP (as bash), so it can act on them; not after
+    // others (kill -STOP %1 on a stopped job leaves it stopped).
+    let wakes = [
+        Sys::signal_number("TERM").unwrap_or(0),
+        Sys::signal_number("HUP").unwrap_or(0),
+    ];
     let mut status = 0;
     for target in rest {
         let result = if target.starts_with('%') {
@@ -2281,7 +2288,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             match jobs.find_job(target) {
                 Ok(id) => match jobs.get_job_mut(id) {
                     Some(job) => {
-                        let stopped = job.status() == JobStatus::Stopped;
+                        let stopped = job.status() == JobStatus::Stopped && wakes.contains(&signal);
                         let pids: Vec<i32> = if job.interactive() {
                             vec![-i32::from(job.pgid())]
                         } else {
@@ -2294,7 +2301,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                         let mut result = Ok(());
                         for pid in pids {
                             result = result.and(Sys::send_signal(pid, signal));
-                            if stopped && signal != cont {
+                            if stopped {
                                 let _ = Sys::send_signal(pid, cont);
                             }
                         }
@@ -2478,6 +2485,9 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// exit [n]: exit the shell with status n (default the last command's status).
 fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    if !jobs.may_leave() {
+        return 1;
+    }
     let status = match args.as_slice() {
         [] => {
             let last = jobs.last_status();

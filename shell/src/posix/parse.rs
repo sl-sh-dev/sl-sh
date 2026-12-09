@@ -67,12 +67,18 @@ pub fn incomplete_at_boundary() -> bool {
 /// gives the answer as before.  A parse by itself of text after a boundary is never wrong: a
 /// word that ends the list it is in (`fi`, `esac`, `;;`, `}`, `)`...) is an error by itself,
 /// and nothing else a parse keeps (aliases, here-documents, line continuations) carries over a
-/// boundary.
+/// boundary.  Except arithmetic: try_arith reads `((` or `$((` as arithmetic if that ends,
+/// otherwise as commands, and later text can change which, so there is no boundary in or
+/// after one that ran out of text (see Parser::arith_fell_back).
 #[derive(Debug, Default)]
 pub struct LineByLine {
     /// Where in the text a parse ran out at a command boundary, innermost last.
     marks: Vec<usize>,
 }
+
+/// More marks than this (compound commands nested this deep) and the whole text is parsed
+/// again: a parse after a mark starts shallow, and would not find nesting too deep.
+const MAX_MARKS: usize = 100;
 
 impl LineByLine {
     /// True if text (the text checked before, with more lines after it) certainly still needs
@@ -90,9 +96,13 @@ impl LineByLine {
                     self.marks.push(text.len());
                     return true;
                 }
-                Some(Err(true)) => {
+                Some(Err(true)) if self.marks.len() < MAX_MARKS => {
                     self.marks.push(text.len());
                     return true;
+                }
+                Some(Err(true)) => {
+                    self.marks.clear();
+                    return false;
                 }
                 Some(Err(false)) => return true,
                 // An error by itself: it may end something from before the mark.
@@ -353,6 +363,11 @@ struct Parser<'a> {
     /// a whole line, nothing pending): see LineByLine.  Only for the Incomplete that is the
     /// parse's result (try_arith, which reads text again after one, clears it).
     at_boundary: bool,
+    /// How many `((` try_arith is reading as arithmetic (no boundary in one: see LineByLine).
+    in_arith: usize,
+    /// try_arith read a `((` as commands because the text ran out in it: more text may make it
+    /// arithmetic, so the parse has no boundary, and waits for no here-document.
+    arith_fell_back: bool,
     /// How many $(...) the parser is inside.
     depth: usize,
     /// Parsing the value of an assignment (x=...): in ${x-word} there, a ~ after a : is expanded
@@ -415,6 +430,8 @@ impl<'a> Parser<'a> {
             arith_squotes: 0,
             not_arith: std::collections::HashSet::new(),
             at_boundary: false,
+            in_arith: 0,
+            arith_fell_back: false,
             depth: 0,
             assign_value: false,
         }
@@ -680,6 +697,8 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 None if close.is_some() || !ends.is_empty() => {
                     self.at_boundary = !self.whole
+                        && self.in_arith == 0
+                        && !self.arith_fell_back
                         && self.pending.is_empty()
                         && !self.continued_at_end
                         && !self.moved_to_end
@@ -1683,7 +1702,10 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.pos += 2;
-        match self.arith_expr(false) {
+        self.in_arith += 1;
+        let result = self.arith_expr(false);
+        self.in_arith -= 1;
+        match result {
             Ok((expr, _)) => Ok(Some(expr)),
             // Not arithmetic.  Nor if it never ends after a `'`: that quotes in a command
             // (`$((echo ')') )`), and is an error in arithmetic anyway.
@@ -1699,6 +1721,9 @@ impl<'a> Parser<'a> {
                 set_heredoc_wait(None);
                 self.arith_squotes = squotes;
                 self.at_boundary = false;
+                self.arith_fell_back |= matches!(err, ParseError::Incomplete)
+                    || self.continued_at_end
+                    || self.moved_to_end;
                 self.pos = start;
                 self.pending.truncate(pending);
                 self.bodies.truncate(bodies);
@@ -2068,6 +2093,10 @@ impl<'a> Parser<'a> {
     /// the lines (backslash-newlines out) that the line where the text ends (or the next one)
     /// goes on from.
     fn wait_for(&self, heredoc: &PendingHereDoc, joined: &str) -> ParseError {
+        if self.arith_fell_back {
+            // The lines may make a `((` before it arithmetic, without this here-document.
+            return ParseError::Incomplete;
+        }
         set_heredoc_wait(Some(HereDocWait {
             delimiter: heredoc.delimiter.clone(),
             strip_tabs: heredoc.strip_tabs,
@@ -2949,6 +2978,36 @@ mod tests {
         };
         let script = "if true; then\n  echo a\n  nothing\n  two\n  begin\n    echo b\n  end\n  echo c\nend\necho after\nbegin\necho x; end\n";
         assert!(line_by_line_with(script, &aliases) > 3);
+    }
+
+    #[test]
+    fn line_by_line_arithmetic() {
+        // try_arith reads earlier text again when later text changes how a `((` reads: no
+        // boundary inside one, or after one that ran out of text and fell back to commands.
+        for script in [
+            "echo $(( <<E # $(\n'\nE\n)) #' ; echo $(( ' ))\nread x\n",
+            "echo $(( ; $(\n(( ' ))\nread x\n",
+            "(( $' '\n' )) #'\nread x\n",
+            "if true; then\n  (( $' '\n  echo a\n' )) #'\nfi\nread x\n",
+        ] {
+            line_by_line(script);
+        }
+        // Nor does it wait for a here-document after such a `((`: the next line may end it as
+        // arithmetic.
+        assert!(matches!(
+            parse_first("(( <<'E' \n", &|_| None, 1, false),
+            Err(ParseError::Incomplete)
+        ));
+        assert_eq!(heredoc_wait(), None);
+        assert!(parse_first("(( <<'E' \nx )) ; echo hi\n", &|_| None, 1, false).is_ok());
+    }
+
+    #[test]
+    fn line_by_line_deep() {
+        // Past MAX_MARKS the whole text is parsed: nesting too deep is found where it was.
+        let depth = MAX_MARKS + 20;
+        let script = format!("{}{}", "{\n".repeat(depth), "}\n".repeat(depth));
+        assert!(line_by_line(&script) >= MAX_MARKS);
     }
 
     #[test]

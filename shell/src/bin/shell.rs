@@ -216,7 +216,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
             let prompt = shell::startup::prompt(kind, commands, jobs);
             let Some(read) = read_line(&mut con, prompt, jobs) else {
                 if text.is_empty() {
-                    if shell::startup::ignore_eof(jobs, &mut eofs) {
+                    if shell::startup::ignore_eof(jobs, &mut eofs) || !jobs.may_leave() {
                         continue;
                     }
                     // Ctrl-D at $PS1: exit with the last status, as sh does.

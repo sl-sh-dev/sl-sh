@@ -126,19 +126,20 @@ design, a limitation, or open.
   wake pipe for signals), as in bash. A script that closes or reuses them
   (`exec 256>file`) can break the shell; a high fd for `read -u` (1024 and
   up) can't be watched, so a signal can wait for input there. Under an fd
-  limit below 256, the wake pipe takes the highest free fds (none if those
-  are below 64), and the script being read goes to 10 and up, where `exec
-  10>f` is then refused ("in use by the shell").
+  limit below 256, they take the highest free fds under it (the wake pipe
+  none if those are below 64).
 - **Copies of fds a redirection replaces are kept at 10 and up** while the
   command runs, so a script using fds 10 and up inside a redirected group
   (`{ exec 10>f; ...; } 3>/dev/null`) can collide with them. POSIX only
   promises fds 0 to 9; bash is also odd here.
-- **A quote or `$(...)` that goes on for many lines, read from stdin** (a
-  pipe), is parsed again from where it starts for each line, so a very
-  long one is slow (quadratic). Long compound commands (a function, an
-  `if`) and here-documents are linear, as are script files and `-c` text,
-  though parsing is slower than bash's (about half a second per MB in a
-  release build).
+- **Some long commands read from stdin are parsed again for each line**
+  (a pipe), from where they start, so a very long one is slow
+  (quadratic): a quote or `$(...)` that goes on for many lines, a `case`
+  with many arms, an `if` with many `elif`s, lines ending in `|` or `&&`
+  (1000 one-line `case` arms: 12 s in a debug build). Other long compound
+  commands (a function, an `if`, a loop) and here-documents are linear, as
+  are script files and `-c` text, though parsing is slower than bash's
+  (about half a second per MB in a release build).
 - **A trap that runs a built-in while another built-in waits** (`fg`,
   `wait`) clears a write error the outer one had recorded, so it doesn't
   report it. **Open**, edge case.

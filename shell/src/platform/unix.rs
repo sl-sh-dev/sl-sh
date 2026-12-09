@@ -119,22 +119,9 @@ impl Platform for Sys {
     }
 
     fn keep_terminal(terminal: UnixFileDesc) {
-        // High, out of the way of fds a user redirects (as bash does: 255, or the highest the
-        // fd limit allows), and closed in children (close_cloexec_fds).
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let high = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
-            (limit.rlim_cur.saturating_sub(1)).clamp(10, 255) as libc::c_int
-        } else {
-            255
-        };
-        let mut copy = unsafe { libc::fcntl(terminal.0, libc::F_DUPFD_CLOEXEC, high) };
-        if copy < 0 {
-            copy = unsafe { libc::fcntl(terminal.0, libc::F_DUPFD_CLOEXEC, 10) };
-        }
-        if copy >= 0 {
+        // High, out of the way of fds a user redirects (see dup_high), and closed in children
+        // (close_cloexec_fds).
+        if let Some(copy) = crate::signals::dup_high(terminal.0, 10) {
             let old = TERMINAL.swap(copy, Ordering::Relaxed);
             if old > 2 {
                 unsafe { libc::close(old) };
@@ -152,10 +139,13 @@ impl Platform for Sys {
     }
 
     fn foreground_terminal() -> Option<UnixFileDesc> {
+        // The controlling terminal (it has a foreground group); in the background, stop until
+        // in its foreground (as bash and dash).
         [libc::STDIN_FILENO, libc::STDERR_FILENO]
             .into_iter()
             .map(UnixFileDesc)
-            .find(|&fd| unistd::tcgetpgrp(fd) == Ok(unistd::getpgrp()))
+            .find(|&fd| unistd::tcgetpgrp(fd).is_ok())
+            .filter(|&fd| Self::terminal_foreground(fd))
     }
 
     /// Return the input and output file descriptors for an anonymous pipe.
@@ -311,11 +301,10 @@ impl Platform for Sys {
     }
 
     fn dup_fd_high(fd: UnixFileDesc) -> Result<UnixFileDesc, io::Error> {
-        // 255 and up, as bash, out of the way of fds scripts use (exec 10>file); 10 and up if
-        // the fd limit is lower.
-        let new = cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 255) })
-            .or_else(|_| cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 10) }))?;
-        Ok(UnixFileDesc(new))
+        // Out of the way of fds scripts use (see dup_high).
+        crate::signals::dup_high(fd.0, 10)
+            .map(UnixFileDesc)
+            .ok_or_else(io::Error::last_os_error)
     }
 
     fn stack_lowest_address() -> usize {
