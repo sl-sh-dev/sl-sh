@@ -107,8 +107,8 @@ Shell commands follow POSIX sh, with a few bash extensions:
   backslash escapes only `$`, `` ` ``, `"`, `\` and newline, so `"\n"` is a backslash and an
   `n`. Use `$'\n'` for a newline (bash's `$'...'` escapes).
 - **Variables** expand when the command runs, so `x=1; echo $x` prints 1. `NAME=value cmd`
-  sets `NAME` only for `cmd`. `$?`, `$$`, `$!`, `$0`, `$#` and `${...}` (`:-`, `:=`, `:?`, `:+`,
-  `#`, `##`, `%`, `%%`, `${#x}`) work as in sh.
+  sets `NAME` only for `cmd`. `$?`, `$$`, `$!`, `$0`, `$#`, `$PPID` and `${...}` (`:-`, `:=`,
+  `:?`, `:+`, `#`, `##`, `%`, `%%`, `${#x}`) work as in sh.
 - **Unquoted `$x` and `$(...)`** are split into words (on `$IFS`) and globbed, as in sh. Quote
   them to keep the value as one word: `"$x"`.
 - **Redirections:** `<<` starts a here-document and `<<<` is a here string. `&>` and `&>>` send
@@ -172,8 +172,33 @@ Shell commands follow POSIX sh, with a few bash extensions:
   not found` (for `-c`, its `$0`: `slosh: line 3: ...` without one). A `.` file's errors,
   and those of a function defined in one, name the file and its line. At the prompt messages
   start with `slosh:`, and `$LINENO` counts the lines typed.
-- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...: `set -e` says so but doesn't end
-  a script) and `trap`.
+- **Options** (`set -u`, `set +u`, `set -o nounset`, `set -o` to list them, `set +o` as
+  commands, `$-` for the letters on): `-a` (export what is set), `-C` (`>` doesn't overwrite
+  a file, `>|` does), `-f` (no pathname expansion), `-n` (read, don't run; ignored at the
+  prompt), `-u` (an unset parameter is an error, as `${x?}`), `-v` (write input as it is
+  read), `-x` (write each command after `$PS4`, as bash shows it), `-e` (exit when a command
+  fails; not in a condition, a `&&` or `||` list but its last command, under `!`, or anything
+  run from those; a compound command other than `( )` only fails through its commands; `$(...)`
+  and subshells have it too, as bash), `-o pipefail` (a pipeline's status is that of its last
+  command that failed). `-e` applies to Lisp's `(sh ...)` too: a command failing there exits
+  slosh, as `exit` there does. `-b`, `-h`, `-m`, `-o ignoreeof`, `-o nolog` and `-o vi` are
+  accepted and shown, and change nothing.
+- **`trap 'command' INT TERM ...`** runs command when the shell gets one of the signals (a
+  name, with or without `SIG`, in any case, or a number), and `trap 'command' EXIT` (or `0`)
+  when it exits: `exit`, `set -e`, the end of a script, `-c` text or piped input, a syntax
+  error that ends a script, Ctrl-D at the prompt, a Lisp script's end, Lisp's `(exit)`. A
+  subshell runs its own EXIT trap; `exit` or `return` without a status in a trap use `$?`
+  from before it, and `set -e` applies in it wherever the signal came. `trap '' SIG` ignores the signal (in the
+  commands slosh starts too), `trap - SIG` (or `trap SIG`, or a number first) puts back what
+  it did before. `trap` lists the traps as commands (in `$(trap)`, the shell's, as bash),
+  `trap -p [SIG...]` too, and `trap -l` lists the signals. A command runs after the command
+  that was running when the signal came (a foreground program, at the prompt before the line
+  typed), with `$?` kept; `wait` and `read` are interrupted by it (status 128 plus the
+  signal; not `read` by CHLD). With an INT trap, Ctrl-C runs it and the line goes on (as
+  bash), Ctrl-C while typing at the prompt too. A CHLD trap doesn't run again for its own
+  commands' ends (`echo` is a program in slosh). Subshells and the commands slosh starts get the signal's default action, as sh.
+  KILL and STOP can't be trapped (not an error); a signal ignored when a script started stays
+  ignored.
 
 ## Scripts, `-c` and piped input
 
@@ -199,7 +224,10 @@ Shell commands follow POSIX sh, with a few bash extensions:
   (a line starting with `(` is a subshell) or all Lisp.
 - **Options** work as in sh, so other programs can start slosh as they start sh or bash:
   `-c`, `-i`, `-l`/`--login`, `-s`, combined (`-lc`, `-ilc`) or after `-c` (`slosh -c -l
-  'cmd'`), and a login shell from a program name starting with `-`.
+  'cmd'`), and a login shell from a program name starting with `-`. `set`'s options can be
+  given too (`slosh -eu script`, `-o pipefail`, `+x`); `-v` and `-h` alone are still the
+  version and help, so verbose and hashall are `-o verbose`, `-o hashall` or in a group
+  (`-ev`).
 - **Lisp results are printed.** In both cases, a Lisp form that returns a value other than
   `nil` prints it, as at the prompt.
 - **The exit status** is that of the last shell command. A Lisp form that works leaves the

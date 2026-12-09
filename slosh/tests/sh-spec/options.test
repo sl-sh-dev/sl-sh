@@ -1,0 +1,243 @@
+# set's options (-a -C -e -f -n -u -v -x, -o pipefail), $- and the command line's options.
+
+#### set -u: an unset parameter is an error, unless an operator gives a value
+set -u
+echo ${x-d} ${x:-e} ${x+f} "$@" $#
+(echo $x; echo not reached) 2>/dev/null || echo failed
+(echo ${#x}) 2>/dev/null || echo failed
+(echo $((y + 1))) 2>/dev/null || echo failed
+(echo $1) 2>/dev/null || echo failed
+## skip: dash
+## stdout:
+d e 0
+failed
+failed
+failed
+failed
+
+#### set -u ends a script
+printf 'set -u\necho $nosuch\necho after\n' > u.sh
+$SH u.sh 2>/dev/null || echo ended
+## stdout: ended
+
+#### set -f: no pathname expansion
+set -f
+echo /*
+set +f
+echo /bi[n]
+## stdout:
+/*
+/bin
+
+#### set -C: > doesn't overwrite a file, >| does
+set -C
+echo a > clob
+echo b > clob
+echo "st=$?"
+echo c >| clob
+cat clob
+echo d > /dev/null
+echo ok
+## stdout:
+st=1
+c
+ok
+## skip: dash
+## stderr: nonempty
+
+#### set -a exports what is set
+set -a
+v=1
+sh -c 'echo v=$v'
+## stdout: v=1
+
+#### set -n reads commands without running them
+set -n
+echo not
+exit 3
+## stdout:
+## status: 0
+
+#### set -v writes the input as it is read
+printf 'echo a\nset -v\necho b; echo c\nx=1\n' > v.sh
+$SH v.sh 2>&1
+## stdout:
+a
+echo b; echo c
+b
+c
+x=1
+
+#### set -x shows commands as they run
+printf 'x=1\necho "a b" $x "it'"'"'s"\ny=2 true\necho $(echo in)\n[ a = b ]\ncase a in a) :;; esac\n' > x.sh
+$SH -x x.sh 2>&1 >/dev/null
+## skip: dash
+## stdout:
++ x=1
++ echo 'a b' 1 'it'\''s'
++ y=2
++ true
+++ echo in
++ echo in
++ '[' a = b ']'
++ case a in
++ :
+
+#### set -x shows exec
+printf 'set -x\nexec 3>/dev/null\ncommand exec 4>/dev/null\nexec echo hi\n' > x.sh
+$SH x.sh 2>&1
+## stdout:
++ exec
++ command exec
++ exec echo hi
+hi
+
+#### set -x uses $PS4, expanded
+cat > p.sh <<'EOF'
+PS4='[$x] '
+x=7
+set -x
+: hi
+EOF
+$SH p.sh 2>&1
+## stdout: [7] : hi
+
+#### $- has the options on
+set -eu
+echo $- | tr -d hBc
+set +eu -C
+echo $- | tr -d hBc
+## skip: dash
+## stdout:
+eu
+C
+
+#### set -o lists the options, set +o as commands
+set -o pipefail
+set -o | grep -E '^(pipefail|errexit) '
+set +o | grep pipefail
+## skip: dash
+## stdout:
+errexit        	off
+pipefail       	on
+set -o pipefail
+
+#### an invalid option is an error
+(set -o nosuch; echo not reached) 2>/dev/null || echo failed
+(set -q; echo not reached) 2>/dev/null || echo failed
+## skip: bash
+## stdout:
+failed
+failed
+
+#### options and parameters together
+set -- a b
+set -f
+echo "$#"
+set +f -- c
+echo "$# $1"
+## stdout:
+2
+1 c
+
+#### options on the command line
+$SH -f -c 'echo /*'
+$SH -o noglob -c 'echo /*; set +o noglob; echo /bi[n]'
+$SH +f -c 'echo /bi[n]'
+## skip: dash
+## stdout:
+/*
+/*
+/bin
+/bin
+
+#### set -e exits when a command fails
+t() { printf 'set -e\n%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null; echo "[$?]"; }
+t 'false'
+t '(false)'
+t 'x=$(false)'
+t 'true && false'
+t 'for i in 1; do false; done'
+t 'if true; then false; fi'
+t 'f() { return 3; }; f'
+t 'eval false'
+t '(( 0 ))'
+t 'false & wait $!'
+t 'f() { false && true; }; f'
+t '{ echo in; } > /nonexist/x'
+## skip: dash
+## stdout:
+[1]
+[1]
+[1]
+[1]
+[1]
+[1]
+[3]
+[1]
+[1]
+[1]
+[1]
+[1]
+
+#### set -e is ignored in conditions, && and || lists and under !
+set -e
+false && true
+{ false && true; }
+{ false; } || true
+f() { false; echo in-f; }
+f || true
+if f; then :; fi
+while false; do :; done
+until false; do break; done
+! true
+! f
+false | true
+echo $(exit 2) done
+echo end
+## stdout:
+in-f
+in-f
+in-f
+done
+end
+
+#### set -e is inherited by $(...) and subshells
+printf 'set -e\nx=$(false; echo not)\necho "x=$x"\n' > e.sh
+$SH e.sh; echo "[$?]"
+printf 'set -e\n(false; echo not)\necho after\n' > e.sh
+$SH e.sh; echo "[$?]"
+## stdout:
+[1]
+[1]
+
+#### set +e turns it off
+set -e
+set +e
+false
+echo after
+## stdout: after
+
+#### set -o pipefail: a pipeline's status is its last failing command's
+set -o pipefail
+true | false | true; echo "st=$?"
+sh -c 'exit 3' | sh -c 'exit 2' | true; echo "st=$?"
+! false | true; echo "b=$?"
+x=$(false | true); echo "s=$?"
+false | true & wait $!; echo "w=$?"
+set +o pipefail
+false | true; echo "off=$?"
+## skip: dash
+## stdout:
+st=1
+st=2
+b=0
+s=1
+w=1
+off=0
+
+#### set -e with pipefail
+printf 'set -eo pipefail\nfalse | true\necho after\n' > e.sh
+$SH e.sh; echo "[$?]"
+## skip: dash
+## stdout: [1]

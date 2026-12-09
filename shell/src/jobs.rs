@@ -1,4 +1,5 @@
 use crate::builtins::sh_quote;
+use crate::options::{Opt, Options};
 use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
 use crate::posix::ast::Command;
 use std::collections::{HashMap, HashSet};
@@ -85,6 +86,8 @@ pub struct Job {
     interactive: bool,
     background: bool,
     stealth: bool, // If true don't report when background job ends.
+    /// set -o pipefail when it started: its status is that of its last process that failed.
+    pipefail: bool,
 }
 
 impl Job {
@@ -100,6 +103,7 @@ impl Job {
             interactive,
             background: false,
             stealth: false,
+            pipefail: false,
         }
     }
 
@@ -188,9 +192,18 @@ impl Job {
     }
 
     /// The exit status of a finished job: the status of its last process, as sh does for a
-    /// pipeline.
+    /// pipeline; with pipefail, of its last process that failed (0 if none did).
     pub fn exit_status(&self) -> i32 {
-        self.pids.last().map(PidStatus::exit_status).unwrap_or(0)
+        if self.pipefail {
+            self.pids
+                .iter()
+                .rev()
+                .map(PidStatus::exit_status)
+                .find(|status| *status != 0)
+                .unwrap_or(0)
+        } else {
+            self.pids.last().map(PidStatus::exit_status).unwrap_or(0)
+        }
     }
 
     /// Reverse the list of pids in the job.
@@ -324,6 +337,14 @@ pub struct Jobs {
     getopts: (usize, usize),
     /// The last program run (run_program) was stopped by Jump::Abort (see take_aborted).
     aborted: bool,
+    /// The options set (`set -e`, ...).
+    options: Options,
+    /// How many command substitutions this process is in (for set -x's prefix).
+    substitutions: usize,
+    /// How many places that ignore set -e are running (a condition, ...; see
+    /// exec::errexit_ignored).
+    errexit_ignored: usize,
+    traps: crate::traps::Traps,
 }
 
 /// A variable's value before a function's `local` (or an assignment in front of a function
@@ -361,6 +382,18 @@ pub enum Jump {
     Abort,
 }
 
+/// $PPID: the shell's parent (a subshell's is the same, as sh).  A shell variable, unless the
+/// environment has one: that is set to it (the environment's value would win).
+fn parent_pid_var() -> HashMap<OsString, OsString> {
+    let ppid = std::os::unix::process::parent_id().to_string();
+    if std::env::var_os("PPID").is_some() {
+        // Safety: at startup, before the shell starts threads.
+        unsafe { std::env::set_var("PPID", &ppid) };
+        return HashMap::new();
+    }
+    HashMap::from([(OsString::from("PPID"), OsString::from(ppid))])
+}
+
 impl Jobs {
     /// Create the shell's job state.  interactive turns on job control (each job gets its own
     /// process group and the terminal); it should only be true for an interactive shell on a
@@ -379,7 +412,7 @@ impl Jobs {
             interactive,
             term_settings,
             alias: HashMap::new(),
-            local_vars: HashMap::new(),
+            local_vars: parent_pid_var(),
             last_background_pid: None,
             last_status: 0,
             arg0: crate::shell_name(),
@@ -396,6 +429,10 @@ impl Jobs {
             nesting: 0,
             getopts: (1, 0),
             aborted: false,
+            options: Options::default(),
+            substitutions: 0,
+            errexit_ignored: 0,
+            traps: Default::default(),
         }
     }
 
@@ -615,6 +652,61 @@ impl Jobs {
         self.jump = jump;
     }
 
+    /// Enter (true) or leave (false) a place where set -e is ignored.
+    pub fn ignore_errexit(&mut self, entering: bool) {
+        if entering {
+            self.errexit_ignored += 1;
+        } else {
+            self.errexit_ignored -= 1;
+        }
+    }
+
+    /// The shell's traps (see traps).
+    pub fn traps(&mut self) -> &mut crate::traps::Traps {
+        &mut self.traps
+    }
+
+    /// Leave every place where set -e is ignored (to run a trap command), returning how many
+    /// there were for restore_errexit_ignored.
+    pub fn take_errexit_ignored(&mut self) -> usize {
+        std::mem::take(&mut self.errexit_ignored)
+    }
+
+    /// Back in the places take_errexit_ignored left.
+    pub fn restore_errexit_ignored(&mut self, ignored: usize) {
+        self.errexit_ignored = ignored;
+    }
+
+    /// Does set -e make the shell exit when a command fails here?
+    pub fn errexit(&self) -> bool {
+        self.errexit_ignored == 0 && self.option(Opt::Errexit)
+    }
+
+    /// Now in a command substitution (in its child).
+    pub fn enter_substitution(&mut self) {
+        self.substitutions += 1;
+    }
+
+    /// How many command substitutions this process is in.
+    pub fn substitutions(&self) -> usize {
+        self.substitutions
+    }
+
+    /// Is the option on (`set -o`)?
+    pub fn option(&self, opt: Opt) -> bool {
+        self.options.get(opt)
+    }
+
+    /// The options (for `$-` and `set -o`).
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
+    /// Turn an option on or off (`set -e`, `set +e`).
+    pub fn set_option(&mut self, opt: Opt, on: bool) {
+        self.options.set(opt, on);
+    }
+
     /// Was the last program run stopped by an error that ends a script (Jump::Abort: an
     /// expansion or assignment error, a special built-in's error, nesting too deep)?  Clears it.
     pub fn take_aborted(&mut self) -> bool {
@@ -680,7 +772,9 @@ impl Jobs {
 
     /// Create a new job.  It has no job number until it goes on the jobs list (push_job).
     pub fn new_job(&mut self) -> Job {
-        Job::new(self.shell_pid, self.interactive)
+        let mut job = Job::new(self.shell_pid, self.interactive);
+        job.pipefail = self.option(Opt::Pipefail);
+        job
     }
 
     /// Put a job on the jobs list (a background or stopped job) and return its job number.  A

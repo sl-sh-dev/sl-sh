@@ -642,6 +642,13 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             set_shell_builtins(&mut env);
             env.unpause_gc();
         });
+        // Shell options from the command line (slosh -e script, -o pipefail).
+        SHELL_ENV.with(|jobs| {
+            let mut jobs = jobs.borrow_mut();
+            for (opt, on) in &config.options {
+                jobs.set_option(*opt, *on);
+            }
+        });
         let posix = config
             .script
             .as_deref()
@@ -726,6 +733,8 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 }
             });
         }
+        // The shell is exiting: its EXIT trap.
+        status = SHELL_ENV.with(|jobs| shell::traps::run_exit_trap(status, &mut jobs.borrow_mut()));
     }
     status
 }
@@ -758,6 +767,8 @@ fn run_shell_tty() -> i32 {
     SHELL_ENV.with(|jobs| {
         let mut jobs = jobs.borrow_mut();
         jobs.set_interactive(true);
+        // Job control (set -m) is on at the prompt.
+        jobs.set_option(shell::options::Opt::Monitor, true);
         jobs.cap_term();
     });
     let mut status = 0;
@@ -765,9 +776,25 @@ fn run_shell_tty() -> i32 {
     let mut next_line = 1;
     loop {
         SHELL_ENV.with(|jobs| {
-            jobs.borrow_mut().reap_procs();
+            let mut jobs = jobs.borrow_mut();
+            // Traps of signals that came while Lisp ran.
+            shell::traps::run_pending(&mut jobs);
+            jobs.reap_procs();
+        });
+        // The prompt's own commands ($sh "git ...") aren't traced by set -x.
+        let xtrace = SHELL_ENV.with(|jobs| {
+            let mut jobs = jobs.borrow_mut();
+            let on = jobs.option(shell::options::Opt::Xtrace);
+            jobs.set_option(shell::options::Opt::Xtrace, false);
+            on
         });
         let prompt = ENV.with(|env| get_prompt(&mut env.borrow_mut()));
+        SHELL_ENV.with(|jobs| {
+            let mut jobs = jobs.borrow_mut();
+            if xtrace && !jobs.option(shell::options::Opt::Xtrace) {
+                jobs.set_option(shell::options::Opt::Xtrace, true);
+            }
+        });
         let res = match con.read_line(Prompt::from(prompt), get_color_closure()) {
             Ok(input) => {
                 input_errors = 0;
@@ -777,6 +804,8 @@ fn run_shell_tty() -> i32 {
                 // Ctrl-D: exit with the last status, as sh does.
                 ErrorKind::UnexpectedEof => break,
                 ErrorKind::Interrupted => {
+                    // Ctrl-C (read as a key): an INT trap runs, as for the signal in bash.
+                    shell::signals::note_ctrl_c();
                     continue;
                 }
                 _ => {
@@ -797,6 +826,8 @@ fn run_shell_tty() -> i32 {
             },
         };
 
+        // Traps of signals that came while the line was read (liner reads on after them).
+        SHELL_ENV.with(|jobs| shell::traps::run_pending(&mut jobs.borrow_mut()));
         // $LINENO counts the lines typed (as bash, empty ones too), from the line this one
         // starts on.
         let line = next_line;
@@ -1072,6 +1103,9 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         if !unit.trim().is_empty() {
             let syntax_error;
             shell::set_lineno(unit_line);
+            if SHELL_ENV.with(|jobs| jobs.borrow().option(shell::options::Opt::Verbose)) {
+                shell::posix::exec::verbose(&unit);
+            }
             (status, syntax_error) = run_unit(unit.trim_end_matches(['\n', '\r']), status, mode);
             // As in sh, a syntax error or an error such as ${x?} ends a script.
             if syntax_error {

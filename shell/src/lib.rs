@@ -19,12 +19,14 @@ pub mod builtins;
 pub mod config;
 pub mod glob;
 pub mod jobs;
+pub mod options;
 pub mod platform;
 pub mod posix;
 pub mod run;
 pub mod signals;
 pub mod stack;
 pub mod test_builtin;
+pub mod traps;
 
 /// The name to start error messages with, as sh and bash do ("bash: foo: command not found").
 /// This is the file name of the running program (argv\[0\]), or "slosh" if that is not available.

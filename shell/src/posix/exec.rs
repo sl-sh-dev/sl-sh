@@ -8,6 +8,7 @@ use super::expand::{
 use super::parse::{ParseError, parse_at, parse_first};
 use crate::builtins::{self, run_builtin};
 use crate::jobs::{Job, Jobs, Jump};
+use crate::options::Opt;
 use crate::platform::{Platform, Sys};
 use crate::run::finish_run;
 use nix::libc;
@@ -49,6 +50,9 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
                 // (A line always takes some text; if not, stop rather than run it forever.)
                 Ok(Some((_, 0))) => break,
                 Ok(Some((program, used))) => {
+                    if jobs.option(Opt::Verbose) {
+                        verbose(&rest[..used]);
+                    }
                     line += rest[..used].matches('\n').count();
                     at += used;
                     if !program.0.is_empty() {
@@ -118,6 +122,16 @@ fn parse_window(
             result => return result.map(Some),
         }
         want = want.min(rest.len());
+    }
+}
+
+/// set -v: write input to standard error as it is read.
+pub fn verbose(text: &str) {
+    let _ = io::stdout().flush();
+    if text.ends_with('\n') {
+        eprint!("{text}");
+    } else {
+        eprintln!("{text}");
     }
 }
 
@@ -306,6 +320,10 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
 fn run_list(program: &Program, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     for item in &program.0 {
+        // set -n: read commands, but don't run them (not at the prompt, as sh).
+        if jobs.option(Opt::Noexec) && !jobs.interactive() {
+            break;
+        }
         status = if item.background {
             run_background(&item.and_or, jobs)
         } else {
@@ -324,16 +342,71 @@ fn run_list(program: &Program, jobs: &mut Jobs) -> i32 {
 }
 
 fn run_and_or(and_or: &AndOr, jobs: &mut Jobs) -> i32 {
-    let mut status = run_pipeline(&and_or.first, jobs, false);
-    for (op, pipeline) in &and_or.rest {
+    // set -e is ignored for each pipeline but the last (POSIX 2.8.1).
+    let last = and_or.rest.len();
+    let run = |i: usize, pipeline: &Pipeline, jobs: &mut Jobs| {
+        if i < last {
+            return errexit_ignored(jobs, |jobs| run_pipeline(pipeline, jobs, false));
+        }
+        let status = run_pipeline(pipeline, jobs, false);
+        if errexit_applies(pipeline) {
+            errexit_check(status, jobs);
+        }
+        status
+    };
+    let mut status = run(0, &and_or.first, jobs);
+    for (i, (op, pipeline)) in and_or.rest.iter().enumerate() {
         if jobs.jump().is_some() {
             break;
         }
         if (*op == AndOrOp::And) == (status == 0) {
-            status = run_pipeline(pipeline, jobs, false);
+            status = run(i + 1, pipeline, jobs);
         }
     }
     status
+}
+
+/// Run f with set -e ignored: in a condition (if, while, until), a pipeline of an and-or list
+/// but the last, a `!` pipeline, and in all they run (functions called there too).
+fn errexit_ignored<T>(jobs: &mut Jobs, f: impl FnOnce(&mut Jobs) -> T) -> T {
+    jobs.ignore_errexit(true);
+    let result = f(jobs);
+    jobs.ignore_errexit(false);
+    result
+}
+
+/// Does set -e look at this pipeline's status?  Not a `!` pipeline's, and not a compound
+/// command's other than a subshell: it fails only for a command in it that failed where set -e
+/// is ignored (`{ false && true; }`), as the others end the shell themselves.
+fn errexit_applies(pipeline: &Pipeline) -> bool {
+    !pipeline.bang
+        && !matches!(
+            pipeline.commands.as_slice(),
+            [Command {
+                kind: CommandKind::Group(_)
+                    | CommandKind::If { .. }
+                    | CommandKind::Loop { .. }
+                    | CommandKind::For { .. }
+                    | CommandKind::ArithFor { .. }
+                    | CommandKind::Case { .. },
+                ..
+            }]
+        )
+}
+
+/// set -e: a command failed with status; exit with it, unless set -e is ignored here (or is
+/// off).  Not for a Ctrl-C or an error that is already ending things.
+fn errexit_check(status: i32, jobs: &mut Jobs) {
+    if status != 0 && jobs.errexit() && matches!(jobs.jump(), None | Some(Jump::Return(_))) {
+        exit_shell(status, jobs);
+    }
+}
+
+/// Exit the shell (exit, set -e) with status, after its EXIT trap.
+pub fn exit_shell(status: i32, jobs: &mut Jobs) -> ! {
+    let status = crate::traps::run_exit_trap(status, jobs);
+    let _ = io::stdout().flush();
+    std::process::exit(status);
 }
 
 /// Start program in the background for Lisp, connected to pipes: each (fd, pipe) puts the pipe
@@ -432,6 +505,9 @@ fn pipeline_text(pipeline: &Pipeline) -> String {
 }
 
 fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
+    if pipeline.bang && !background {
+        jobs.ignore_errexit(true);
+    }
     let status = if pipeline.commands.len() == 1 && !background {
         run_command(&pipeline.commands[0], jobs)
     } else {
@@ -455,6 +531,9 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
     if !background && jobs.interactive() && crate::signals::take_interrupt() {
         jobs.set_jump(Some(Jump::Interrupt));
     }
+    if pipeline.bang && !background {
+        jobs.ignore_errexit(false);
+    }
     // A command stopped by an error (a script ends) is not made a success by !.
     let status = if pipeline.bang && !background && jobs.jump() != Some(Jump::Abort) {
         i32::from(status == 0)
@@ -462,6 +541,10 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
         status
     };
     jobs.set_last_status(status);
+    // Run the traps of signals that came meanwhile, with $? this pipeline's status.
+    if crate::signals::pending_trap().is_some() {
+        crate::traps::run_pending(jobs);
+    }
     status
 }
 
@@ -568,13 +651,15 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         return 128 + libc::SIGINT;
     }
     let (skip, no_functions) = command_prefix(&argv);
+    let words = &argv[..];
     let argv = &argv[skip..];
     let Some(name) = argv.first() else {
         return assign_only(assigns, &command.redirects, jobs);
     };
     let name = name.to_string_lossy();
     if name == "exec" {
-        exec_builtin(&argv[1..], assigns, &command.redirects, jobs, no_functions)
+        let redirects = &command.redirects;
+        exec_builtin(&argv[1..], words, assigns, redirects, jobs, no_functions)
     } else if let Some(function) = jobs.function(&name).filter(|_| !no_functions) {
         call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::BUILTIN_NAMES.contains(&&*name) {
@@ -629,6 +714,7 @@ fn command_prefix(argv: &[OsString]) -> (usize, bool) {
 /// redirections stay for the rest of the shell (and the assignments set shell variables).
 fn exec_builtin(
     args: &[OsString],
+    words: &[OsString],
     assigns: &[Assign],
     redirects: &[Redirect],
     jobs: &mut Jobs,
@@ -653,6 +739,7 @@ fn exec_builtin(
             Ok(value) => value,
             Err(err) => return expansion_failed(err, jobs),
         };
+        trace_assign(&assign.name, &value, jobs);
         if args.is_empty() && after_command {
             // command exec: no special built-in, so the assignments don't stay.
             continue;
@@ -670,6 +757,8 @@ fn exec_builtin(
             return 1;
         }
     }
+    // set -x: the words as given (command exec ...).
+    trace(words, jobs);
     // As a special built-in's, a redirection error ends a script (not under command).
     let redirect_failed = |err: String, jobs: &mut Jobs| {
         if !after_command && !jobs.interactive() {
@@ -733,7 +822,14 @@ fn run_compound_here(command: &Command, jobs: &mut Jobs) -> i32 {
     let mut saved = Vec::new();
     let status = match apply_redirects(&command.redirects, jobs, Some(&mut saved)) {
         Ok(()) => run_compound(&command.kind, jobs),
-        Err(err) => report(err),
+        Err(err) => {
+            // Not looked at by run_and_or for a compound command (errexit_applies), but this
+            // failure is the command's own.
+            let status = report(err);
+            restore_fds(std::mem::take(&mut saved));
+            errexit_check(status, jobs);
+            status
+        }
     };
     restore_fds(saved);
     status
@@ -767,7 +863,7 @@ fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
             otherwise,
         } => Ok(run_if(branches, otherwise.as_ref(), jobs)),
         CommandKind::Loop { until, cond, body } => Ok(run_loop(jobs, |jobs| {
-            let status = run_list(cond, jobs);
+            let status = errexit_ignored(jobs, |jobs| run_list(cond, jobs));
             if jobs.jump().is_none() && (status == 0) == *until {
                 return None;
             }
@@ -781,6 +877,11 @@ fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
         CommandKind::FuncDef { name, body } => define_function(name, body, jobs),
         // ((expr)): 0 if the value is not 0, else 1.
         CommandKind::Arith(expr) => {
+            if jobs.option(Opt::Xtrace)
+                && let Some(text) = super::ast::try_text(expr)
+            {
+                trace_line(&format!("(( {text} ))"), jobs);
+            }
             arith_command(expr, jobs).map(|value| value.map_or(130, |value| i32::from(value == 0)))
         }
         CommandKind::ArithFor {
@@ -797,7 +898,7 @@ fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
 /// that of the body run, or 0 if none was.
 fn run_if(branches: &[(Program, Program)], otherwise: Option<&Program>, jobs: &mut Jobs) -> i32 {
     for (cond, body) in branches {
-        let status = run_list(cond, jobs);
+        let status = errexit_ignored(jobs, |jobs| run_list(cond, jobs));
         if jobs.jump().is_some() {
             return status;
         }
@@ -852,10 +953,21 @@ fn run_for(
         }
         None => jobs.positional().iter().map(OsString::from).collect(),
     };
+    // set -x shows the loop each time round, as bash.
+    let header = jobs.option(Opt::Xtrace).then(|| {
+        let words: Vec<String> = values
+            .iter()
+            .map(|value| trace_quote(&value.to_string_lossy()))
+            .collect();
+        format!("for {name} in {}", words.join(" "))
+    });
     let mut values = values.into_iter();
     let mut failed = false;
     let status = run_loop(jobs, |jobs| {
         let value = values.next()?;
+        if let Some(header) = &header {
+            trace_line(header, jobs);
+        }
         if builtins::set_var(jobs, name.into(), value) != 0 {
             // An assignment error (POSIX 2.8.1), as in assign_only.
             jobs.set_jump(Some(Jump::Abort));
@@ -894,11 +1006,13 @@ fn call_function(
     let mut set_up = |jobs: &mut Jobs| {
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
+            trace_assign(&assign.name, &value, jobs);
             old_vars.push(builtins::save_var(jobs, &assign.name));
             if builtins::set_exported(jobs, assign.name.clone().into(), value.into()) != 0 {
                 return Ok(false);
             }
         }
+        trace(argv, jobs);
         apply_redirects(redirects, jobs, Some(&mut saved_fds))?;
         Ok(true)
     };
@@ -1006,6 +1120,9 @@ fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, Strin
     if interrupted(jobs) {
         return Ok(128 + libc::SIGINT);
     }
+    if jobs.option(Opt::Xtrace) {
+        trace_line(&format!("case {} in", trace_quote(&word)), jobs);
+    }
     for arm in arms {
         for pattern in &arm.patterns {
             if crate::glob::matches(&expand_pattern(pattern, jobs)?, &word) {
@@ -1028,10 +1145,14 @@ fn exec_simple(
     for assign in assigns {
         match expand_text(&assign.value, jobs) {
             Ok(_) if !builtins::writable(jobs, assign.name.as_ref()) => return 1,
-            Ok(value) => unsafe { env::set_var(&assign.name, value) },
+            Ok(value) => {
+                trace_assign(&assign.name, &value, jobs);
+                unsafe { env::set_var(&assign.name, value) }
+            }
             Err(err) => return report(err),
         }
     }
+    trace(argv, jobs);
     if let Err(err) = apply_redirects(redirects, jobs, None) {
         return report(err);
     }
@@ -1079,6 +1200,7 @@ fn run_builtin_here(
     let mut run = |jobs: &mut Jobs| {
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
+            trace_assign(&assign.name, &value, jobs);
             let set = if special {
                 builtins::set_var(jobs, assign.name.clone().into(), value.into())
             } else {
@@ -1093,6 +1215,7 @@ fn run_builtin_here(
                 return Ok(1);
             }
         }
+        trace(argv, jobs);
         apply_redirects(redirects, jobs, Some(&mut saved))?;
         Ok::<i32, String>(run_builtin(argv, jobs).unwrap_or(127))
     };
@@ -1127,6 +1250,7 @@ fn assign_only(assigns: &[Assign], redirects: &[Redirect], jobs: &mut Jobs) -> i
     for assign in assigns {
         match expand_text(&assign.value, jobs) {
             Ok(value) => {
+                trace_assign(&assign.name, &value, jobs);
                 if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
                     // An assignment error stops the command (and a script, POSIX 2.8.1).
                     jobs.set_jump(Some(Jump::Abort));
@@ -1156,6 +1280,7 @@ pub fn capture(program: &Program, jobs: &mut Jobs) -> String {
     let started = Sys::anon_pipe().and_then(|(read, write)| {
         let (read, write): (RawFd, RawFd) = (read.into(), write.into());
         let result = fork(&mut job, jobs, "$(...)", &[write], |jobs| {
+            jobs.enter_substitution();
             if write != 1 {
                 unsafe {
                     libc::dup2(write, 1);
@@ -1207,6 +1332,85 @@ fn expansion_failed(err: String, jobs: &mut Jobs) -> i32 {
         128 + libc::SIGINT
     } else {
         report(err)
+    }
+}
+
+/// set -x: write $PS4 and the words of a command to standard error, quoted so they could be
+/// read back, as it is about to run (after the expansions, before the redirections).
+fn trace(words: &[OsString], jobs: &mut Jobs) {
+    if jobs.option(Opt::Xtrace) {
+        let words: Vec<String> = words
+            .iter()
+            .map(|word| trace_quote(&word.to_string_lossy()))
+            .collect();
+        trace_line(&words.join(" "), jobs);
+    }
+}
+
+/// set -x: an assignment, as it is made.
+fn trace_assign(name: &str, value: &str, jobs: &mut Jobs) {
+    if jobs.option(Opt::Xtrace) {
+        trace_line(&format!("{name}={}", trace_quote(value)), jobs);
+    }
+}
+
+/// set -x: write $PS4 (expanded; "+ " if unset) and text to standard error.
+fn trace_line(text: &str, jobs: &mut Jobs) {
+    let prefix = match super::expand::param_value(jobs, "PS4") {
+        None => "+ ".to_string(),
+        Some(ps4) => {
+            // Without tracing what expanding it runs; an error in it leaves it as it is.
+            let jump = jobs.jump();
+            jobs.set_option(Opt::Xtrace, false);
+            let expanded = super::parse::parse_expandable(&ps4)
+                .ok()
+                .and_then(|word| expand_text(&word, jobs).ok());
+            jobs.set_option(Opt::Xtrace, true);
+            jobs.set_jump(jump);
+            expanded.unwrap_or(ps4)
+        }
+    };
+    // Its first char again for each $(...) it is in (bash: ++ echo in).
+    let prefix = match prefix.chars().next() {
+        Some(first) => first.to_string().repeat(jobs.substitutions()) + &prefix,
+        None => prefix,
+    };
+    let _ = io::stdout().flush();
+    errln!("{prefix}{text}");
+}
+
+/// A word as set -x shows it: as it is if that reads back the same, else in single quotes.
+fn trace_quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word.chars().all(|ch| {
+            ch.is_alphanumeric()
+                || matches!(
+                    ch,
+                    '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-'
+                )
+        });
+    if plain {
+        word.to_string()
+    } else if word.chars().any(char::is_control) {
+        // $'...' (bash), which can show a tab or newline as \t, \n.
+        let mut quoted = String::from("$'");
+        for ch in word.chars() {
+            match ch {
+                '\t' => quoted.push_str("\\t"),
+                '\n' => quoted.push_str("\\n"),
+                '\r' => quoted.push_str("\\r"),
+                '\\' | '\'' => {
+                    quoted.push('\\');
+                    quoted.push(ch);
+                }
+                ch if ch.is_control() => quoted.push_str(&format!("\\{:03o}", ch as u32)),
+                ch => quoted.push(ch),
+            }
+        }
+        quoted.push('\'');
+        quoted
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
     }
 }
 
@@ -1294,6 +1498,37 @@ fn dup_to(
     Ok(())
 }
 
+/// Open path for `>` with set -C (noclobber): a new file, or one that isn't a regular file
+/// (/dev/null, a FIFO), but not a regular file that exists.
+fn open_new(path: &OsString) -> Result<RawFd, String> {
+    let failed =
+        |err: io::Error| format!("{}: {}", path.to_string_lossy(), crate::error_reason(&err));
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => Ok(file.into_raw_fd()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            // Opened without O_CREAT, so it can't make a regular file now; one there already
+            // is checked on the fd opened (not by name, which could change in between).  A
+            // symlink to nothing exists too (as bash says).
+            let exists = || format!("{}: cannot overwrite existing file", path.to_string_lossy());
+            let file = OpenOptions::new().write(true).open(path).map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    exists()
+                } else {
+                    failed(err)
+                }
+            })?;
+            if file.metadata().map_err(failed)?.is_file() {
+                return Err(format!(
+                    "{}: cannot overwrite existing file",
+                    path.to_string_lossy()
+                ));
+            }
+            Ok(file.into_raw_fd())
+        }
+        Err(err) => Err(failed(err)),
+    }
+}
+
 /// Do the redirections in order.  If saved is given, the fds they change are saved there first
 /// (to be put back with restore_fds).
 fn apply_redirects(
@@ -1312,8 +1547,12 @@ fn apply_redirects(
             Ok::<RawFd, String>(file.into_raw_fd())
         };
         let mut options = OpenOptions::new();
+        let noclobber = jobs.option(crate::options::Opt::Noclobber);
         let source = match redirect.op {
             RedirOp::In => open(&expand_target(&redirect.target, jobs)?, options.read(true))?,
+            RedirOp::Out | RedirOp::OutErr if noclobber => {
+                open_new(&expand_target(&redirect.target, jobs)?)?
+            }
             RedirOp::Out | RedirOp::Clobber | RedirOp::OutErr => {
                 let path = expand_target(&redirect.target, jobs)?;
                 open(&path, options.write(true).create(true).truncate(true))?
@@ -1349,10 +1588,12 @@ fn apply_redirects(
                     }
                     // >&file (without an fd) is &>file, as in bash.
                     Err(_) if redirect.op == RedirOp::DupOut && redirect.fd.is_none() => {
-                        let source = open(
-                            &target.into(),
-                            options.write(true).create(true).truncate(true),
-                        )?;
+                        let target = OsString::from(target);
+                        let source = if noclobber {
+                            open_new(&target)?
+                        } else {
+                            open(&target, options.write(true).create(true).truncate(true))?
+                        };
                         dup_to(source, 1, true, &mut saved)?;
                         dup_to(1, 2, false, &mut saved)?;
                         continue;

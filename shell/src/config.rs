@@ -1,3 +1,4 @@
+use crate::options::Opt;
 use std::env;
 use std::ffi::OsString;
 
@@ -21,6 +22,8 @@ pub struct Config {
     /// it, -c and stdin decide for each command (shell or Lisp) and a script is Lisp unless
     /// its `#!` line or extension says POSIX.
     pub mode: Option<ScriptMode>,
+    /// Shell options to turn on or off, in order (`-e`, `+x`, `-o pipefail`), as `set` would.
+    pub options: Vec<(Opt, bool)>,
 }
 
 /// What a script is written in.
@@ -80,7 +83,8 @@ pub const VERSION_STRING: &str = env!("VERSION_STRING");
 const HELP: &str = r#"slosh - Simple Lisp Shell
 
 USAGE:
-    slosh [-ils] [--posix|--lisp] [-c command [name [arg...]]] [script [arg...]]
+    slosh [-ils] [-abCefmnux] [-o option] [--posix|--lisp] [-c command [name [arg...]]]
+          [script [arg...]]
 
 OPTIONS:
     -c command     Run command (shell commands or Lisp) instead of entering the REPL.
@@ -90,6 +94,9 @@ OPTIONS:
     -i             Interactive: read the startup file (init.slosh) even with -c.
     -l, --login    Login shell (slosh has no separate login startup file).
     -s             Read commands from stdin.
+    -abCefmnux     Shell options, as set takes them (-e: exit when a command fails, -x:
+    -o option      show commands as they run, -o pipefail ...); +e, +o option turn one off.
+                   In a group, v and h are set's -v and -h (-ev).
     -v, --version  Print the version, platform and revision then exit.
     -h, --help     Print help (this) and exit.
 
@@ -115,7 +122,9 @@ pub fn get_config() -> Option<Config> {
         Err(ConfigExit::Done) => None,
         Err(ConfigExit::Usage(msg)) => {
             eprintln!("{}: {msg}", crate::shell_name());
-            eprintln!("Usage: slosh [-ils] [-c command [arg...]] [script [arg...]]");
+            eprintln!(
+                "Usage: slosh [-ils] [-abCefmnux] [-o option] [-c command [arg...]] [script [arg...]]"
+            );
             std::process::exit(2);
         }
     }
@@ -132,10 +141,12 @@ pub fn parse_args(args: Vec<OsString>) -> Result<Config, ConfigExit> {
     };
     let mut command_flag = false;
     let mut operands = Vec::new();
-    for arg in args.by_ref() {
-        let arg = arg
-            .into_string()
-            .map_err(|arg| ConfigExit::Usage(format!("{}: not UTF-8", arg.to_string_lossy())))?;
+    let utf8 = |arg: OsString| {
+        arg.into_string()
+            .map_err(|arg| ConfigExit::Usage(format!("{}: not UTF-8", arg.to_string_lossy())))
+    };
+    while let Some(arg) = args.next() {
+        let arg = utf8(arg)?;
         match arg.as_str() {
             "--" => break,
             "-" => break,
@@ -153,14 +164,34 @@ pub fn parse_args(args: Vec<OsString>) -> Result<Config, ConfigExit> {
             _ if arg.starts_with("--") => {
                 return Err(ConfigExit::Usage(format!("{arg}: invalid option")));
             }
-            _ if arg.starts_with('-') => {
+            // Options: slosh's own (-c, -i, -l, -s) and the shell options set takes (-e, +e,
+            // -o name, combined: -ec, -eo pipefail).  -v and -h alone are the version and help.
+            _ if arg.len() > 1 && (arg.starts_with('-') || arg.starts_with('+')) => {
+                let on = arg.starts_with('-');
+                let sign = if on { '-' } else { '+' };
                 for ch in arg[1..].chars() {
                     match ch {
-                        'c' => command_flag = true,
-                        'i' => config.interactive = true,
-                        'l' => config.login = true,
-                        's' => config.stdin = true,
-                        _ => return Err(ConfigExit::Usage(format!("-{ch}: invalid option"))),
+                        'c' if on => command_flag = true,
+                        'i' if on => config.interactive = true,
+                        'l' if on => config.login = true,
+                        's' if on => config.stdin = true,
+                        'o' => {
+                            let name = args.next().map(utf8).transpose()?.ok_or_else(|| {
+                                ConfigExit::Usage(format!("{sign}o: option requires an argument"))
+                            })?;
+                            let opt = Opt::from_name(&name).ok_or_else(|| {
+                                ConfigExit::Usage(format!("{name}: invalid option name"))
+                            })?;
+                            config.options.push((opt, on));
+                        }
+                        _ => match Opt::from_letter(ch) {
+                            Some(opt) => config.options.push((opt, on)),
+                            None => {
+                                return Err(ConfigExit::Usage(format!(
+                                    "{sign}{ch}: invalid option"
+                                )));
+                            }
+                        },
                     }
                 }
             }
@@ -171,10 +202,7 @@ pub fn parse_args(args: Vec<OsString>) -> Result<Config, ConfigExit> {
         }
     }
     for arg in args {
-        let arg = arg
-            .into_string()
-            .map_err(|arg| ConfigExit::Usage(format!("{}: not UTF-8", arg.to_string_lossy())))?;
-        operands.push(arg);
+        operands.push(utf8(arg)?);
     }
     let mut operands = operands.into_iter();
     if command_flag {
@@ -266,6 +294,31 @@ mod tests {
     }
 
     #[test]
+    fn shell_options() {
+        let config = parse(&["slosh", "-eu", "+x", "-o", "pipefail", "-c", "ls"]).unwrap();
+        assert_eq!(
+            config.options,
+            [
+                (Opt::Errexit, true),
+                (Opt::Nounset, true),
+                (Opt::Xtrace, false),
+                (Opt::Pipefail, true)
+            ]
+        );
+        assert_eq!(config.command.as_deref(), Some("ls"));
+        let config = parse(&["slosh", "-ec", "ls", "name"]).unwrap();
+        assert_eq!(config.options, [(Opt::Errexit, true)]);
+        assert_eq!(config.args, ["name"]);
+        // -v alone is the version; in a group it is set's -v.
+        assert_eq!(parse(&["slosh", "-v"]), Err(ConfigExit::Done));
+        assert_eq!(parse(&["slosh", "-xv", "s"]).unwrap().options.len(), 2);
+        assert!(parse(&["slosh", "-o"]).is_err());
+        assert!(parse(&["slosh", "-o", "nosuch"]).is_err());
+        assert!(parse(&["slosh", "+c", "ls"]).is_err());
+        assert!(parse(&["slosh", "-q"]).is_err());
+    }
+
+    #[test]
     fn modes() {
         assert_eq!(
             parse(&["slosh", "--posix", "x"]).unwrap().mode,
@@ -303,7 +356,7 @@ mod tests {
     #[test]
     fn errors() {
         assert!(matches!(parse(&["slosh", "-c"]), Err(ConfigExit::Usage(_))));
-        assert!(matches!(parse(&["slosh", "-x"]), Err(ConfigExit::Usage(_))));
+        assert!(matches!(parse(&["slosh", "-y"]), Err(ConfigExit::Usage(_))));
         assert!(matches!(
             parse(&["slosh", "--nope"]),
             Err(ConfigExit::Usage(_))

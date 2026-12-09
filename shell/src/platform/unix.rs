@@ -9,7 +9,7 @@ use std::ptr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use crate::jobs::{Job, JobStatus, Jobs, PidStatus};
+use crate::jobs::{Job, JobStatus, Jobs};
 pub use crate::platform::unix::umask::mode_t;
 use crate::platform::{FromFileDesc, Platform, RLimit, RLimitVals};
 use crate::signals::{note_interrupt, test_clear_sigint};
@@ -166,7 +166,12 @@ impl Platform for Sys {
         // the shell's process group, which has the terminal: Ctrl-Z must not stop it (the
         // shell, waiting for it, could never continue it), so it ignores the stop signals.
         let ignore_stops = jobs.interactive() && !job.interactive();
-        let pid = unsafe { cvt(libc::fork())? };
+        crate::signals::block_trapped(true);
+        let pid = unsafe { cvt(libc::fork()) };
+        if !matches!(pid, Ok(0)) {
+            crate::signals::block_trapped(false);
+        }
+        let pid = pid?;
         if pid == 0 {
             // Join the process group and take the terminal while SIGTTOU is still ignored.
             setup_group_term(UnixPid(unistd::getpid().into()), job);
@@ -176,12 +181,17 @@ impl Platform for Sys {
                 }
             }
             reset_child_signals();
+            // A trapped signal that came since the fork now gets its default action here.
+            crate::signals::block_trapped(false);
+            jobs.traps().enter_subshell();
             close_cloexec_fds(keep);
             // The shell's copy of the terminal was closed; a child has no job control.
             TERMINAL.store(libc::STDIN_FILENO, Ordering::Relaxed);
             jobs.set_interactive(false);
             jobs.set_no_tty();
             let status = child(jobs);
+            // A subshell that ends runs its EXIT trap.
+            let status = crate::traps::run_exit_trap(status, jobs);
             let _ = io::Write::flush(&mut io::stdout());
             unsafe { libc::_exit(status) };
         }
@@ -224,16 +234,19 @@ impl Platform for Sys {
 
     fn exec_shell(argv: &[OsString]) -> i32 {
         let mut old = Vec::new();
-        for sig in crate::signals::CHILD_SIGNALS {
+        let sigs = crate::signals::CHILD_SIGNALS
+            .iter()
+            .map(|sig| *sig as libc::c_int);
+        for sig in sigs.chain(crate::signals::trapped()) {
             let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
-            if unsafe { libc::sigaction(sig as libc::c_int, ptr::null(), &mut action) } == 0 {
+            if unsafe { libc::sigaction(sig, ptr::null(), &mut action) } == 0 {
                 old.push((sig, action));
             }
         }
         reset_child_signals();
         let status = Self::exec_argv(argv);
         for (sig, action) in old {
-            unsafe { libc::sigaction(sig as libc::c_int, &action, ptr::null_mut()) };
+            unsafe { libc::sigaction(sig, &action, ptr::null_mut()) };
         }
         status
     }
@@ -536,6 +549,14 @@ fn reset_child_signals() {
         };
         let _ = unsafe { signal::signal(sig, handler) };
     }
+    // The other trapped ones too (their handler is the shell's).
+    for sig in crate::signals::trapped() {
+        if let Ok(sig) = Signal::try_from(sig)
+            && !crate::signals::CHILD_SIGNALS.contains(&sig)
+        {
+            let _ = unsafe { signal::signal(sig, SigHandler::SigDfl) };
+        }
+    }
 }
 
 /// Wait for every process in the job to exit or stop.
@@ -570,6 +591,10 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
             // SIGINT interrupts waitpid (the handler is installed without SA_RESTART).  A
             // SIGINT that arrives between this check and the waitpid call is seen with the
             // next one.
+            // A trapped signal interrupts wait too (its trap runs after it).
+            if interruptible && crate::signals::pending_trap().is_some() {
+                return None;
+            }
             if test_clear_sigint() {
                 if interruptible {
                     return None;
@@ -601,7 +626,7 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
     if stop_status.is_some() {
         return stop_status;
     }
-    job.pids().last().map(PidStatus::exit_status)
+    job.pids().last().map(|_| job.exit_status())
 }
 
 /// Wait for pid and record what happened to it in job.

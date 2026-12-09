@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 /// Print an error from a builtin the way bash does: "slosh: cd: /x: No such file or directory".
-fn builtin_error(builtin: &str, msg: impl Display) {
+pub(crate) fn builtin_error(builtin: &str, msg: impl Display) {
     note_error();
     errln!("{}: {builtin}: {msg}", crate::msg_prefix());
 }
@@ -20,7 +20,7 @@ fn builtin_error(builtin: &str, msg: impl Display) {
 /// Print an error as builtin_error does, for one that doesn't end a script even from a special
 /// built-in (as bash: a count out of range, too many arguments; but not a count that isn't a
 /// number).
-fn builtin_warning(builtin: &str, msg: impl Display) {
+pub(crate) fn builtin_warning(builtin: &str, msg: impl Display) {
     errln!("{}: {builtin}: {msg}", crate::msg_prefix());
 }
 
@@ -46,6 +46,14 @@ pub fn is_var_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// set an option.  -n is ignored by an interactive shell (as bash): it would stop its
+/// subshells and $(...), which aren't interactive, from running anything.
+fn set_option(jobs: &mut Jobs, opt: crate::options::Opt, on: bool) {
+    if opt != crate::options::Opt::Noexec || !jobs.interactive() {
+        jobs.set_option(opt, on);
+    }
 }
 
 /// Quote text so sh reads it back unchanged: it's -> 'it'\''s'.
@@ -766,6 +774,11 @@ fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                     crate::signals::note_interrupt();
                     return 128 + libc::SIGINT;
                 }
+                // A trapped signal ends read, and its trap runs (after read); not SIGCHLD (a
+                // background job ending), as bash.
+                if let Some(sig) = crate::signals::pending_trap_but(libc::SIGCHLD) {
+                    return 128 + sig;
+                }
                 continue;
             }
             builtin_error("read", format!("read error: {fd}: {err}"));
@@ -1064,10 +1077,10 @@ pub(crate) fn restore_var(jobs: &mut Jobs, saved: SavedVar) {
 }
 
 /// set: with no arguments, print the shell variables (and environment variables) so they can
-/// be read back.  `set [--] args` replaces the positional parameters.  Options (`-e`, `-o
-/// pipefail` ...) are not supported yet.
+/// be read back.  `set [--] args` replaces the positional parameters.  `set -e`, `set +e`,
+/// `set -o pipefail` ... turn options on and off (see crate::options).
 fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
-    let Some(first) = args.first() else {
+    if args.is_empty() {
         let mut vars: Vec<(String, String)> = env::vars_os()
             .chain(jobs.local_vars().map(|(k, v)| (k.clone(), v.clone())))
             .map(|(name, val)| {
@@ -1081,34 +1094,82 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             outln!("{name}={}", sh_quote(&val));
         }
         return 0;
-    };
-    let first = first.to_string_lossy();
-    let skip = match &*first {
-        // set - and set + alone change nothing.
-        "-" | "+" if args.len() == 1 => return 0,
-        // set + -- args: options go on after +, so -- ends them (after -, it is an argument).
-        "+" if args.get(1).is_some_and(|arg| arg == "--") => 2,
-        "--" | "-" | "+" => 1,
-        opt if opt.len() > 1 && (opt.starts_with('-') || opt.starts_with('+')) => {
-            // sh's options aren't done yet: say so, without ending a script that sets them.
-            if opt[1..].chars().all(|ch| "abCefhmnuvxo".contains(ch)) {
-                errln!(
-                    "{}: set: {opt}: options are not supported yet",
-                    crate::msg_prefix()
-                );
-            } else {
-                builtin_error("set", format!("{opt}: invalid option"));
+    }
+    // Options (-e, +e, -o name, +o name, combined: -eu, -eo pipefail), then the positional
+    // parameters if any follow (after --, -, or the first word that isn't an option).
+    let mut i = 0;
+    let mut params = None;
+    while let Some(arg) = args.get(i) {
+        let arg = arg.to_string_lossy().into_owned();
+        i += 1;
+        let on = match arg.chars().next() {
+            Some('-') => true,
+            Some('+') => false,
+            _ => {
+                params = Some(i - 1);
+                break;
             }
-            return 2;
+        };
+        match &*arg {
+            "--" => {
+                params = Some(i);
+                break;
+            }
+            // set - ends the options too (set - alone changes nothing).
+            "-" => {
+                if i < args.len() {
+                    params = Some(i);
+                }
+                break;
+            }
+            "+" => continue,
+            _ => {}
         }
-        _ => 0,
-    };
-    let positional = args[skip..]
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    jobs.replace_positional(positional);
+        for letter in arg[1..].chars() {
+            if letter == 'o' {
+                // -o name; -o alone lists the options (+o as commands that set them again).
+                let Some(name) = args.get(i) else {
+                    print_options(jobs, on);
+                    continue;
+                };
+                i += 1;
+                let name = name.to_string_lossy();
+                match crate::options::Opt::from_name(&name) {
+                    Some(opt) => set_option(jobs, opt, on),
+                    None => {
+                        builtin_error("set", format!("{name}: invalid option name"));
+                        return 2;
+                    }
+                }
+            } else if let Some(opt) = crate::options::Opt::from_letter(letter) {
+                set_option(jobs, opt, on);
+            } else {
+                let sign = if on { '-' } else { '+' };
+                builtin_error("set", format!("{sign}{letter}: invalid option"));
+                return 2;
+            }
+        }
+    }
+    if let Some(start) = params {
+        let positional = args[start..]
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        jobs.replace_positional(positional);
+    }
     0
+}
+
+/// set -o (on): each option and whether it is on, as bash shows them; set +o (not on): the
+/// commands that set them as they are.
+fn print_options(jobs: &Jobs, on: bool) {
+    for (name, set) in jobs.options().list() {
+        if on {
+            outln!("{name:<15}\t{}", if set { "on" } else { "off" });
+        } else {
+            outln!("set {}o {name}", if set { '-' } else { '+' });
+        }
+    }
 }
 
 /// shift [n]: drop the first n positional parameters (1 without n).
@@ -1389,7 +1450,10 @@ fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         return 1;
     }
     let status = match args.as_slice() {
-        [] => jobs.last_status(),
+        [] => {
+            let (last, depth) = (jobs.last_status(), jobs.function_depth());
+            jobs.traps().exit_status(last, Some(depth))
+        }
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             // As bash: the low 8 bits (return -1 is 255).
             Ok(n) => (n & 0xff) as i32,
@@ -1468,7 +1532,7 @@ pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
         );
         return 1;
     }
-    let export = jobs.export_when_set(&key);
+    let export = jobs.export_when_set(&key) || jobs.option(crate::options::Opt::Allexport);
     var_changed(jobs, &key);
     if export || env::var_os(&key).is_some() {
         // Not also a shell variable (Lisp's set-env can leave one behind).
@@ -1725,10 +1789,16 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 }
             }
             None => {
+                jobs.push_job(job);
+                // A trapped signal: wait returns 128 plus it, and its trap runs (after wait).
+                if let Some(sig) = crate::signals::pending_trap()
+                    && sig != libc::SIGINT
+                {
+                    return 128 + sig;
+                }
                 // Interrupted (SIGINT); the job keeps running, and the shell stops what it
                 // is running (a loop, the rest of the line).
                 crate::signals::note_interrupt();
-                jobs.push_job(job);
                 return 130;
             }
         }
@@ -1737,7 +1807,7 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 }
 
 /// Print the signal names for `kill -l`, as bash does (` 1) SIGHUP` in columns).
-fn print_signal_names() {
+pub(crate) fn print_signal_names() {
     let names = Sys::signal_names();
     for row in names.chunks(5) {
         let line: Vec<String> = row
@@ -1901,6 +1971,7 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         },
         "unset" => unset(args.collect(), jobs),
         "set" => set(args.collect(), jobs),
+        "trap" => crate::traps::trap(args.collect(), jobs),
         "readonly" => readonly(args.collect(), jobs),
         "read" => read(args.collect(), jobs),
         "getopts" => getopts(args.collect(), jobs),
@@ -1997,7 +2068,10 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// exit [n]: exit the shell with status n (default the last command's status).
 fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let status = match args.as_slice() {
-        [] => jobs.last_status(),
+        [] => {
+            let last = jobs.last_status();
+            jobs.traps().exit_status(last, None)
+        }
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             Ok(n) => (n & 0xff) as i32,
             Err(_) => {
@@ -2013,16 +2087,15 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             return 2;
         }
     };
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    std::process::exit(status);
+    crate::posix::exec::exit_shell(status, jobs);
 }
 
 /// The names of the shell's built-in commands (the ones run_builtin runs).
 pub const BUILTIN_NAMES: &[&str] = &[
     ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "eval", "exec",
     "exit", "export", "false", "fg", "getopts", "jobs", "kill", "local", "read", "readonly",
-    "return", "set", "shift", "source", "test", "true", "type", "ulimit", "umask", "unalias",
-    "unset", "wait",
+    "return", "set", "shift", "source", "test", "trap", "true", "type", "ulimit", "umask",
+    "unalias", "unset", "wait",
 ];
 
 /// POSIX's special built-ins (2.14), which a function can't replace.

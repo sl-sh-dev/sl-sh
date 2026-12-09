@@ -213,6 +213,23 @@ impl<'a> Fields<'a> {
             return Ok(());
         }
         let value = param_value(self.jobs, name);
+        // set -u: an unset parameter is an error, unless an operator gives a value for it
+        // (${x-word}, ${x+word}, ${x=word}, ${x?word}).
+        if value.is_none()
+            && self.jobs.option(crate::options::Opt::Nounset)
+            && param
+                .op
+                .as_ref()
+                .is_none_or(|(op, _)| matches!(op.as_str(), "#" | "##" | "%" | "%%"))
+        {
+            // As bash: $1: unbound variable, x: unbound variable.
+            let dollar = if crate::builtins::is_var_name(name) {
+                ""
+            } else {
+                "$"
+            };
+            return Err(format!("{dollar}{name}: unbound variable"));
+        }
         if param.length {
             let len = if all_args {
                 self.jobs.positional().len()
@@ -272,8 +289,9 @@ impl<'a> Fields<'a> {
             self.done.push(field);
         }
         let mut words = Vec::new();
+        let noglob = self.jobs.option(crate::options::Opt::Noglob);
         for field in self.done {
-            let matches = if field.glob {
+            let matches = if field.glob && !noglob {
                 crate::glob::glob_paths(&field.pattern)
             } else {
                 Vec::new()
@@ -302,7 +320,14 @@ pub fn param_value(jobs: &Jobs, name: &str) -> Option<String> {
         "$" => Some(jobs.shell_pid().to_string()),
         "!" => jobs.last_background_pid().map(|pid| pid.to_string()),
         "#" => Some(positional.len().to_string()),
-        "-" => Some(if jobs.interactive() { "i" } else { "" }.to_string()),
+        // The options on, by letter (and i in an interactive shell).
+        "-" => {
+            let mut letters = jobs.options().letters();
+            if jobs.interactive() {
+                letters.push('i');
+            }
+            Some(letters)
+        }
         "0" => Some(jobs.arg0().to_string()),
         // Set if there are parameters (for ${@-word}); "$@" itself is expanded by Fields::param.
         "@" | "*" => (!positional.is_empty()).then(|| positional.join(" ")),
@@ -567,6 +592,10 @@ struct ShellVars<'a>(&'a mut Jobs);
 impl super::arith::Vars for ShellVars<'_> {
     fn get(&self, name: &str) -> Option<String> {
         param_value(self.0, name)
+    }
+
+    fn nounset(&self) -> bool {
+        self.0.option(crate::options::Opt::Nounset)
     }
 
     fn set(&mut self, name: &str, value: i64) -> Result<(), String> {

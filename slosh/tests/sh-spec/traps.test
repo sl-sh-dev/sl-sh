@@ -1,0 +1,206 @@
+# trap: commands run on a signal or when the shell exits.
+
+#### trap lists the traps as commands
+trap 'echo hi' INT
+trap '' QUIT
+trap "echo it's" EXIT
+trap
+trap - EXIT
+## skip: dash
+## stdout:
+trap -- 'echo it'\''s' EXIT
+trap -- 'echo hi' INT
+trap -- '' QUIT
+
+#### the EXIT trap runs when the shell exits
+printf 'trap "echo end \\$?" EXIT\necho body\nfalse\n' > s.sh
+$SH s.sh; echo "st=$?"
+$SH -c 'trap "echo e" EXIT; exit 2'; echo "st=$?"
+$SH -c 'trap "echo e; exit 5" EXIT; exit 2'; echo "st=$?"
+$SH -c 'trap "echo e \$?" 0; eval "exit 4"'; echo "st=$?"
+$SH -c 'set -e; trap "echo e" EXIT; false; echo no'; echo "st=$?"
+## stdout:
+body
+end 1
+st=1
+e
+st=2
+e
+st=5
+e 4
+st=4
+e
+st=1
+
+#### the EXIT trap runs after a syntax error ends a script
+printf 'trap "echo end" EXIT\necho a\nif then\n' > s.sh
+$SH s.sh 2>/dev/null; echo "st=$?"
+## stdout:
+a
+end
+st=2
+
+#### a trapped signal runs its command; $? is kept
+trap 'echo "got $?"; false' USR1
+false
+kill -USR1 $$
+echo "after $?"
+trap 'echo t; echo i' TERM
+kill -TERM $$
+## stdout:
+got 0
+after 0
+t
+i
+
+#### a trap runs after the foreground command; wait is interrupted
+trap 'echo T' TERM
+(sleep 0.2; kill -TERM $$) & sleep 1; echo "fg=$?"
+wait
+sleep 2 & p=$!
+(sleep 0.2; kill -TERM $$) &
+wait $p; echo "w=$?"
+kill $p
+## stdout:
+T
+fg=0
+T
+w=143
+
+#### trap - and a number reset a trap; '' ignores
+trap 'echo a' INT USR1
+trap - INT
+trap 10 2>/dev/null
+trap 30 2>/dev/null
+trap
+trap '' USR1
+kill -USR1 $$
+echo alive
+## stdout:
+alive
+
+#### a subshell resets the traps but keeps ignored signals ignored
+trap 'echo parent' EXIT
+trap 'echo u' USR1
+(trap 'echo sub' EXIT; echo in)
+(sh -c 'kill -USR1 $PPID'; echo not-reached)
+[ $? -gt 128 ] && echo killed
+trap '' USR1
+(sh -c 'kill -USR1 $PPID'; echo sub-alive)
+sh -c 'kill -USR1 $$; echo child-alive'
+## stdout:
+in
+sub
+killed
+sub-alive
+child-alive
+parent
+
+#### a command started from the shell gets the default action for a trapped signal
+trap 'echo u' USR1
+sh -c 'kill -USR1 $$; echo not-reached'
+[ $? -gt 128 ] && echo killed
+## stdout: killed
+
+#### $(trap) lists the shell's traps
+trap 'echo e' EXIT
+x=$(trap)
+echo "[$x]"
+## skip: dash
+## stdout:
+[trap -- 'echo e' EXIT]
+e
+
+#### return and break in a trap act where the shell was
+f() { trap 'echo in-trap; return 7' USR1; kill -USR1 $$; echo not; }
+f; echo "f=$?"
+trap - USR1
+for i in 1 2 3; do
+  trap "echo t$i; break" USR1
+  [ $i = 2 ] && kill -USR1 $$
+  echo "i=$i"
+done
+echo end
+## stdout:
+in-trap
+f=7
+i=1
+t2
+end
+
+#### an unknown signal is an error, KILL is not
+trap 'x' FOO 2>/dev/null; echo "st=$?"
+trap 'x' KILL; echo "st=$?"
+trap 'x' sigint 2>/dev/null; echo "st=$?"
+## skip: dash
+## stdout:
+st=1
+st=0
+st=0
+
+#### trap -p
+trap 'echo a' INT TERM
+trap -p INT
+## skip: dash
+## stdout: trap -- 'echo a' INT
+
+#### a CHLD trap doesn't run again for its own commands
+trap 'echo c' CHLD
+/usr/bin/true
+:
+trap - CHLD
+## stdout: c
+
+#### exit and return without a status in a trap use $? from before it
+$SH -c 'trap "false; exit" EXIT; exit 4'; echo "st=$?"
+$SH -c 'trap "false; exit" EXIT; true'; echo "st=$?"
+$SH -c 'trap "echo \$?; exit" EXIT; (exit 6)'; echo "st=$?"
+$SH -c 'trap "false; exit" USR1; kill -USR1 $$'; echo "st=$?"
+f() { kill -USR1 $$; }
+trap 'false; return' USR1
+f; echo "f=$?"
+g() { false; return; }
+trap 'g; echo "g=$?"' USR1
+kill -USR1 $$
+## stdout:
+st=4
+st=0
+6
+st=6
+st=0
+f=0
+g=1
+
+#### set -e applies in a trap wherever the signal came
+$SH -c 'set -e; trap "false; echo in-trap" USR1; if kill -USR1 $$; then echo y; fi; echo end'; echo "st=$?"
+$SH -c 'set -e; trap "false; echo in-trap" EXIT; f() { exit 0; }; f || :'; echo "st=$?"
+## stdout:
+st=1
+st=1
+
+#### traps run in a subshell started by a trap, and other traps run during one
+trap 'trap - USR1; ( trap "echo sub-usr2" USR2; sh -c "kill -USR2 \$PPID"; echo after-kill )' USR1
+kill -USR1 $$
+trap 'kill -USR2 $$; sleep 0.2 & wait $!; echo "wait=$?"' USR1
+trap 'echo usr2' USR2
+kill -USR1 $$
+## stdout:
+sub-usr2
+after-kill
+usr2
+wait=0
+
+#### a background job killed right away gets the signal, though the shell traps it
+trap 'echo t' TERM
+i=0
+while [ $i -lt 50 ]; do (sleep 2; echo leaked) & kill $!; i=$((i+1)); done
+wait
+echo done
+## skip: dash
+## stdout: done
+
+#### set -C refuses a symlink to nothing
+ln -s /nonexistent/x dangling
+set -C
+(echo x > dangling) 2>/dev/null || echo refused
+## stdout: refused
