@@ -1,0 +1,153 @@
+# Starting the shell: options, startup files, -i without a terminal, sh as the program name.
+# $SH is the shell being tested; ./sh, a link some cases make, is it under the name sh (bash and
+# slosh act as sh then: slosh is POSIX first).
+
+#### +c is -c
+$SH +c 'echo hi'
+## stdout: hi
+
+#### -v and -x before a script are set's options
+echo 'echo a' > s.sh
+$SH -x -v s.sh 2>&1
+## stdout:
+echo a
++ echo a
+a
+
+#### -v with -c shows the text
+$SH -v -c 'echo x' 2>&1
+# dash doesn't show -c's text.
+## skip: dash
+## stdout:
+echo x
+x
+
+#### - and -- end the options
+echo 'echo $1' > s.sh
+$SH - s.sh one
+$SH -- s.sh two
+## stdout:
+one
+two
+
+#### -o alone lists the options
+$SH -o </dev/null | grep -c '^errexit'
+## stdout: 1
+
+#### +o alone lists the options as commands
+$SH +o </dev/null | grep -c '^set +o errexit'
+## stdout: 1
+# dash lists them differently.
+## skip: dash
+
+#### +i +m are accepted
+$SH +i +m -c 'echo ok'
+## stdout: ok
+
+#### PATH is set if it is unset
+set -- $SH
+p=$(command -v $1)
+shift
+unset PATH
+$p "$@" -c 'case :$PATH: in *:/usr/bin:*:/bin:*) echo yes ;; esac'
+## stdout: yes
+
+#### -i without a terminal: an error doesn't end it
+printf 'echo ${x?}\necho after\n' | $SH -i 2>/dev/null
+## stdout: after
+# dash exits (POSIX says an interactive shell doesn't).
+## skip: dash
+
+#### -i with -c is interactive
+set -- $SH
+ln -s "$(command -v $1)" sh
+./sh -i -c 'case $- in *i*) echo yes ;; esac' 2>/dev/null
+## stdout: yes
+
+#### -i without a terminal: SIGTERM doesn't kill it
+printf 'kill -s TERM $$\necho alive\n' | $SH -i 2>/dev/null
+## stdout: alive
+
+#### -i without a terminal: prompts go to stderr
+set -- $SH
+ln -s "$(command -v $1)" sh
+printf 'echo one\nif true\nthen echo two\nfi\n' | PS1='P1 ' PS2='P2 ' ./sh -i 2>err
+grep -o 'P[12]' err | paste -sd ' ' -
+# dash shows only the first.
+## skip: dash
+## stdout:
+one
+two
+P1 P1 P2 P2 P1
+
+#### a login shell named sh reads ~/.profile
+set -- $SH
+ln -s "$(command -v $1)" sh
+echo 'echo profile' > .profile
+HOME=$PWD ./sh -l -c 'echo cmd' 2>&1 | grep -v '^/etc'
+## stdout:
+profile
+cmd
+
+#### an interactive shell named sh reads $ENV
+set -- $SH
+ln -s "$(command -v $1)" sh
+echo 'echo envfile' > e
+echo 'echo cmd' | ENV='$PWD/e' ./sh -i 2>/dev/null
+ENV=$PWD/e ./sh -c 'echo not-interactive'
+## stdout:
+envfile
+cmd
+not-interactive
+
+#### a shell named sh runs ( as a subshell
+set -- $SH
+ln -s "$(command -v $1)" sh
+./sh -c '(echo sub)'
+echo '(echo from-stdin)' | ./sh
+## stdout:
+sub
+from-stdin
+
+#### a shell named sh runs a script without .sh as sh
+set -- $SH
+ln -s "$(command -v $1)" sh
+echo 'echo $((1 + 2))' > s
+./sh s
+## stdout: 3
+
+#### -c's last command replaces the shell
+$SH -c 'sh -c "echo \$PPID"' > ppid
+[ "$(cat ppid)" = $$ ] && echo exec
+## stdout: exec
+
+#### a trap keeps the shell for the last command
+$SH -c 'trap "echo bye" EXIT; sh -c "echo \$PPID"' > out
+[ "$(head -1 out)" != $$ ] && echo forked
+tail -1 out
+## stdout:
+forked
+bye
+
+#### the last command of $(...) replaces its shell
+x=$(sh -c 'echo $PPID')
+[ "$x" = $$ ] && echo same
+## stdout: same
+
+#### a shell writing to a closed pipe dies of SIGPIPE
+$SH -c 'while :; do umask; done' | head -1 >/dev/null
+echo done
+## stdout: done
+
+#### set -m without a terminal turns no job control on
+$SH -c 'set -m; sleep 0.1 & fg >/dev/null 2>&1; echo $?; wait'
+## stdout: 1
+# bash and dash run fg without a terminal.
+## skip: bash dash
+
+#### -i -c writes no prompt
+set -- $SH
+ln -s "$(command -v $1)" sh
+PS1='P1 ' ./sh -i -c 'echo hi' 2>&1 | grep -c P1
+## status: 1
+## stdout: 0

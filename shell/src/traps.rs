@@ -32,11 +32,30 @@ pub struct Traps {
 }
 
 impl Traps {
+    /// The actions of the traps set (the empty string for an ignored condition).
+    pub(crate) fn actions(&self) -> impl Iterator<Item = &String> {
+        self.actions.values()
+    }
+
+    /// Is a trap (a command, or ignoring) set for sig?
+    pub fn has_trap(&self, sig: i32) -> bool {
+        self.actions.contains_key(&sig)
+    }
+
     /// In a new subshell (a forked child): the traps with a command are reset (their handlers
     /// were reset in the child), the ignored ones stay.
     pub fn enter_subshell(&mut self) {
         signals::forget_traps();
         self.context = None;
+        // What trap - puts back is what a child of the shell gets (see reset_child_signals),
+        // not the shell's own action (an interactive shell's SIGINT handler, its ignored
+        // SIGQUIT).
+        for (action, kept) in self.saved.values_mut() {
+            *action = signals::default_action();
+            if *kept {
+                action.sa_sigaction = libc::SIG_IGN;
+            }
+        }
         if self.actions.values().all(String::is_empty) {
             return;
         }
@@ -205,10 +224,27 @@ fn set(sig: i32, action: &Action, jobs: &mut Jobs) -> Result<(), nix::errno::Err
         };
         return Ok(());
     }
-    traps
-        .saved
-        .entry(sig)
-        .or_insert_with(|| (signals::signal_action(sig), signals_kept_ignored(sig)));
+    traps.saved.entry(sig).or_insert_with(|| {
+        let action = signals::signal_action(sig);
+        // In an interactive shell and its subshells (ignored_on_entry is cleared then), trap -
+        // gives the default for a signal ignored when the shell started, not the ignoring
+        // (POSIX lets an interactive shell change that); except the interactive shell's own
+        // (SIGINT, SIGTERM ...), which stay as it set them.
+        // An asynchronous list's ignored SIGINT and SIGQUIT are the shell's doing too: trap -
+        // gives the default (POSIX 2.11).
+        if signals::async_ignored(sig) && action.sa_sigaction == libc::SIG_IGN {
+            return (signals::default_action(), false);
+        }
+        if signals::ignored_at_startup(sig) && !signals::ignored_on_entry(sig) {
+            if action.sa_sigaction == libc::SIG_IGN && !(interactive && interactive_own(sig)) {
+                (signals::default_action(), false)
+            } else {
+                (action, false)
+            }
+        } else {
+            (action, signals_kept_ignored(sig))
+        }
+    });
     match action {
         Action::Reset => {
             if let Some((old, kept)) = traps.saved.remove(&sig) {
@@ -232,6 +268,20 @@ fn set(sig: i32, action: &Action, jobs: &mut Jobs) -> Result<(), nix::errno::Err
         }
     }
     Ok(())
+}
+
+/// The signals an interactive shell sets up itself (see startup::interactive_signals and
+/// run::setup_shell_tty).
+fn interactive_own(sig: i32) -> bool {
+    matches!(
+        sig,
+        libc::SIGINT
+            | libc::SIGQUIT
+            | libc::SIGTERM
+            | libc::SIGTSTP
+            | libc::SIGTTIN
+            | libc::SIGTTOU
+    )
 }
 
 fn signals_kept_ignored(sig: i32) -> bool {

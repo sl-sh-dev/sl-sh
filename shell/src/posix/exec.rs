@@ -30,6 +30,16 @@ pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
     Ok(run_program(&program, jobs))
 }
 
+/// run_text for the last text the shell runs before it exits (the end of `sh -c`'s text): its
+/// last command, a program, replaces the shell rather than being forked (see run_program_last).
+pub fn run_text_last(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
+    let program = {
+        let jobs = &*jobs;
+        parse_at(text, &|name| jobs.get_alias(name), crate::lineno())?
+    };
+    Ok(run_program_last(&program, jobs))
+}
+
 /// Run a script read from input as sh runs one: a command line at a time, reading only as
 /// far as the next line needs (so it isn't read again and again for a long here-document or
 /// function, and what comes after an `exit` isn't read).  A syntax error (status 2) or an
@@ -316,10 +326,33 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
     status
 }
 
+/// run_program for the last thing a shell process does before it exits (`sh -c`'s text, a
+/// forked `$(...)`): the program its last command runs replaces the shell instead of being
+/// forked, as in dash and bash (`sh -c 'cmd'` is one process, not two).  Not with a trap set,
+/// which still has to run (see run_command).
+pub fn run_program_last(program: &Program, jobs: &mut Jobs) -> i32 {
+    if jobs.interactive() {
+        crate::signals::take_interrupt();
+    }
+    crate::stack::take_hit();
+    let status = run_list_tail(program, jobs, true);
+    if jobs.jump() == Some(Jump::Abort) {
+        jobs.set_aborted();
+    }
+    jobs.set_jump(None);
+    status
+}
+
 /// Run a list, stopping early for a jump (break, continue, Ctrl-C).
 fn run_list(program: &Program, jobs: &mut Jobs) -> i32 {
+    run_list_tail(program, jobs, false)
+}
+
+/// run_list; tail: the list is the last thing the shell does (see run_program_last).
+fn run_list_tail(program: &Program, jobs: &mut Jobs, tail: bool) -> i32 {
     let mut status = 0;
-    for item in &program.0 {
+    let count = program.0.len();
+    for (i, item) in program.0.iter().enumerate() {
         // set -n: read commands, but don't run them (not at the prompt, as sh).
         if jobs.option(Opt::Noexec) && !jobs.interactive() {
             break;
@@ -327,7 +360,7 @@ fn run_list(program: &Program, jobs: &mut Jobs) -> i32 {
         status = if item.background {
             run_background(&item.and_or, jobs)
         } else {
-            run_and_or(&item.and_or, jobs)
+            run_and_or(&item.and_or, jobs, tail && i + 1 == count)
         };
         // Something failed for running out of stack: stop, as for too deep recursion (going
         // on would fail the same way, perhaps over and over).
@@ -341,13 +374,16 @@ fn run_list(program: &Program, jobs: &mut Jobs) -> i32 {
     status
 }
 
-fn run_and_or(and_or: &AndOr, jobs: &mut Jobs) -> i32 {
+/// Run an and-or list; tail: it is the last thing the shell does (see run_program_last), so
+/// its last pipeline is too.
+fn run_and_or(and_or: &AndOr, jobs: &mut Jobs, tail: bool) -> i32 {
     // set -e is ignored for each pipeline but the last (POSIX 2.8.1).
     let last = and_or.rest.len();
     let run = |i: usize, pipeline: &Pipeline, jobs: &mut Jobs| {
         if i < last {
             return errexit_ignored(jobs, |jobs| run_pipeline(pipeline, jobs, false));
         }
+        jobs.set_exec_tail(tail);
         let status = run_pipeline(pipeline, jobs, false);
         if errexit_applies(pipeline) {
             errexit_check(status, jobs);
@@ -474,7 +510,8 @@ fn run_background(and_or: &AndOr, jobs: &mut Jobs) -> i32 {
             if !job_control {
                 background_child_setup(true);
             }
-            run_and_or(and_or, jobs)
+            // The child exits after it: its last command can replace it.
+            run_and_or(and_or, jobs, true)
         });
         match started {
             Ok(()) => finish_run(true, job, jobs),
@@ -505,10 +542,14 @@ fn pipeline_text(pipeline: &Pipeline) -> String {
 }
 
 fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
+    // The last thing the shell does (see run_and_or) is a command that can replace it: one
+    // command, not negated.
+    let tail = jobs.take_exec_tail();
     if pipeline.bang && !background {
         jobs.ignore_errexit(true);
     }
     let status = if pipeline.commands.len() == 1 && !background {
+        jobs.set_exec_tail(tail && !pipeline.bang);
         run_command(&pipeline.commands[0], jobs)
     } else {
         let mut job = jobs.new_job();
@@ -604,8 +645,8 @@ fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> io::R
 /// read from /dev/null.
 fn background_child_setup(stdin: bool) {
     // Kept ignored in the commands it runs too (a subshell forks again).
-    crate::signals::keep_ignored(nix::sys::signal::Signal::SIGINT);
-    crate::signals::keep_ignored(nix::sys::signal::Signal::SIGQUIT);
+    crate::signals::async_ignore(nix::sys::signal::Signal::SIGINT);
+    crate::signals::async_ignore(nix::sys::signal::Signal::SIGQUIT);
     if stdin && let Ok(null) = File::open("/dev/null") {
         // null is closed when dropped (it is fd 0 only if 0 was closed, then dup2 does nothing).
         if null.as_raw_fd() != 0 {
@@ -633,6 +674,11 @@ fn fork(
 /// Run a command (not in a pipeline) in the foreground.
 fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     crate::set_lineno(command.line);
+    // The last thing the shell does, with no trap that still has to run: a program replaces the
+    // shell rather than being forked (see run_program_last).
+    let tail = jobs.take_exec_tail()
+        && !jobs.interactive()
+        && jobs.traps().actions().all(|action| action.is_empty());
     let (assigns, words) = match &command.kind {
         CommandKind::Simple { assigns, words } => (assigns, words),
         CommandKind::Subshell(_) => {
@@ -664,9 +710,13 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::BUILTIN_NAMES.contains(&&*name) {
         run_builtin_here(argv, assigns, &command.redirects, jobs, no_functions)
+    } else if tail {
+        // Output still buffered would be lost.
+        let _ = io::stdout().flush();
+        exec_simple(argv, assigns, &command.redirects, jobs, no_functions, true)
     } else {
         fork_and_wait(command, jobs, |jobs| {
-            exec_simple(argv, assigns, &command.redirects, jobs, no_functions)
+            exec_simple(argv, assigns, &command.redirects, jobs, no_functions, false)
         })
     }
 }
@@ -806,12 +856,28 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
         CommandKind::Simple { assigns, words } => {
             jobs.take_subst_status();
             match expand_words(words, jobs) {
-                Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs, false),
+                Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs, false, false),
                 Err(err) => report(err),
             }
         }
         kind => match apply_redirects(&command.redirects, jobs, None) {
-            Ok(_) => run_compound(kind, jobs),
+            // The child exits after a subshell's or group's list: its last command can replace
+            // it (see run_program_last).
+            Ok(_) => match kind {
+                CommandKind::Subshell(program) => {
+                    if !jobs.check_stack("(") {
+                        return 1;
+                    }
+                    run_list_tail(program, jobs, true)
+                }
+                CommandKind::Group(program) => {
+                    if !jobs.check_stack("{") {
+                        return 1;
+                    }
+                    run_list_tail(program, jobs, true)
+                }
+                _ => run_compound(kind, jobs),
+            },
             Err(err) => report(err),
         },
     }
@@ -1135,12 +1201,16 @@ fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, Strin
 
 /// In a forked child: set the assignments in the environment, redirect, then run a built-in or
 /// exec the program.
+/// Run a simple command in a process of its own: a forked child, or (in_shell) the shell, as
+/// the last thing it does (see run_program_last).  A program replaces the process; a function
+/// or built-in runs in it.
 fn exec_simple(
     argv: &[OsString],
     assigns: &[Assign],
     redirects: &[Redirect],
     jobs: &mut Jobs,
     mut no_functions: bool,
+    in_shell: bool,
 ) -> i32 {
     for assign in assigns {
         match expand_text(&assign.value, jobs) {
@@ -1178,7 +1248,12 @@ fn exec_simple(
     if let Some(status) = run_builtin(argv, jobs) {
         return status;
     }
-    Sys::exec_argv(argv)
+    if in_shell {
+        // The shell's own signal actions (traps, an ignored SIGINT) aren't the program's.
+        Sys::exec_shell(argv)
+    } else {
+        Sys::exec_argv(argv)
+    }
 }
 
 /// Run a built-in in the shell: its redirections and (for a regular built-in) assignments last
@@ -1287,7 +1362,7 @@ pub fn capture(program: &Program, jobs: &mut Jobs) -> String {
                     libc::close(write);
                 }
             }
-            run_program(program, jobs)
+            run_program_last(program, jobs)
         });
         unsafe { libc::close(write) };
         let mut file = unsafe { File::from_raw_fd(read) };
@@ -1358,17 +1433,7 @@ fn trace_assign(name: &str, value: &str, jobs: &mut Jobs) {
 fn trace_line(text: &str, jobs: &mut Jobs) {
     let prefix = match super::expand::param_value(jobs, "PS4") {
         None => "+ ".to_string(),
-        Some(ps4) => {
-            // Without tracing what expanding it runs; an error in it leaves it as it is.
-            let jump = jobs.jump();
-            jobs.set_option(Opt::Xtrace, false);
-            let expanded = super::parse::parse_expandable(&ps4)
-                .ok()
-                .and_then(|word| expand_text(&word, jobs).ok());
-            jobs.set_option(Opt::Xtrace, true);
-            jobs.set_jump(jump);
-            expanded.unwrap_or(ps4)
-        }
+        Some(ps4) => expand_quietly(&ps4, jobs),
     };
     // Its first char again for each $(...) it is in (bash: ++ echo in).
     let prefix = match prefix.chars().next() {
@@ -1377,6 +1442,22 @@ fn trace_line(text: &str, jobs: &mut Jobs) {
     };
     let _ = io::stdout().flush();
     errln!("{prefix}{text}");
+}
+
+/// Expand text as a prompt is (PS1, PS4, $ENV): parameters, `$(...)` and `$((...))`, without
+/// tracing what that runs (set -x) and leaving $? alone.  An error leaves the text as it is.
+pub fn expand_quietly(text: &str, jobs: &mut Jobs) -> String {
+    let jump = jobs.jump();
+    let xtrace = jobs.option(Opt::Xtrace);
+    let status = jobs.last_status();
+    jobs.set_option(Opt::Xtrace, false);
+    let expanded = super::parse::parse_expandable(text)
+        .ok()
+        .and_then(|word| expand_text(&word, jobs).ok());
+    jobs.set_option(Opt::Xtrace, xtrace);
+    jobs.set_last_status(status);
+    jobs.set_jump(jump);
+    expanded.unwrap_or_else(|| text.to_string())
 }
 
 /// A word as set -x shows it: as it is if that reads back the same, else in single quotes.

@@ -405,3 +405,10 @@ printf 'echo `cat <<E\nx`' > w.sh
 $SH w.sh 2>&1 | grep -c warning
 ## skip: dash
 ## stdout: 1
+
+#### a program last in -c text doesn't replace slosh after Lisp ran (its files are written)
+$SH -c '(def f (fopen "x.txt" :create :truncate)) (fpr f "data")
+/usr/bin/true' >/dev/null
+cat x.txt; echo
+## skip: bash dash
+## stdout: data

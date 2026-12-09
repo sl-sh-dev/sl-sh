@@ -5,6 +5,8 @@ use std::io;
 
 pub fn setup_shell_tty(shell_terminal: FileDesc) {
     Sys::terminal_foreground(shell_terminal);
+    // An interactive shell can trap what was ignored when it started.
+    crate::signals::forget_entry_ignored();
 
     mask_signals();
 

@@ -298,7 +298,11 @@ pub struct Jobs {
     /// the one before it the previous job, `%-`).
     recent: Vec<u32>,
     shell_pid: Pid,
+    /// The shell is interactive (a prompt, or -i): errors don't end it, Ctrl-C stops a command.
     interactive: bool,
+    /// Job control (set -m): jobs get their own process group and the terminal.  Only with a
+    /// terminal.
+    job_control: bool,
     term_settings: Option<TermSettings>,
     /// Alias name to its text (substituted as text when a command is parsed).
     alias: HashMap<String, String>,
@@ -337,6 +341,8 @@ pub struct Jobs {
     getopts: (usize, usize),
     /// The last program run (run_program) was stopped by Jump::Abort (see take_aborted).
     aborted: bool,
+    /// The command about to run is the last thing this shell does (see take_exec_tail).
+    exec_tail: bool,
     /// The options set (`set -e`, ...).
     options: Options,
     /// How many command substitutions this process is in (for set -x's prefix).
@@ -410,6 +416,7 @@ impl Jobs {
             recent: vec![],
             shell_pid,
             interactive,
+            job_control: interactive,
             term_settings,
             alias: HashMap::new(),
             local_vars: parent_pid_var(),
@@ -429,6 +436,7 @@ impl Jobs {
             nesting: 0,
             getopts: (1, 0),
             aborted: false,
+            exec_tail: false,
             options: Options::default(),
             substitutions: 0,
             errexit_ignored: 0,
@@ -683,6 +691,19 @@ impl Jobs {
     }
 
     /// Now in a command substitution (in its child).
+    /// Mark the command about to run as the last thing the shell does (the end of -c's text,
+    /// of a subshell or `$(...)`): a program it runs then replaces the shell instead of being
+    /// forked (as dash and bash).
+    pub(crate) fn set_exec_tail(&mut self, tail: bool) {
+        self.exec_tail = tail;
+    }
+
+    /// Was the command about to run marked the last (set_exec_tail)?  Clears it, so what that
+    /// command runs in turn ($(...) in its words) is not.
+    pub(crate) fn take_exec_tail(&mut self) -> bool {
+        std::mem::take(&mut self.exec_tail)
+    }
+
     pub fn enter_substitution(&mut self) {
         self.substitutions += 1;
     }
@@ -705,6 +726,11 @@ impl Jobs {
     /// Turn an option on or off (`set -e`, `set +e`).
     pub fn set_option(&mut self, opt: Opt, on: bool) {
         self.options.set(opt, on);
+        // set -m turns job control on or off, in a shell on a terminal (cap_term): elsewhere
+        // jobs taking the terminal would stop the shell (SIGTTOU).
+        if opt == Opt::Monitor && self.term_settings.is_some() {
+            self.job_control = on;
+        }
     }
 
     /// Was the last program run stopped by an error that ends a script (Jump::Abort: an
@@ -772,7 +798,7 @@ impl Jobs {
 
     /// Create a new job.  It has no job number until it goes on the jobs list (push_job).
     pub fn new_job(&mut self) -> Job {
-        let mut job = Job::new(self.shell_pid, self.interactive);
+        let mut job = Job::new(self.shell_pid, self.job_control);
         job.pipefail = self.option(Opt::Pipefail);
         job
     }
@@ -839,14 +865,25 @@ impl Jobs {
         self.term_settings = None;
     }
 
-    /// Sets whether we are interactive (job control) or not.
+    /// Sets whether the shell is interactive (see interactive).
     pub fn set_interactive(&mut self, interactive: bool) {
         self.interactive = interactive;
     }
 
-    /// Is job control on?
+    /// Is the shell interactive (a prompt, or -i): errors don't end it, Ctrl-C stops what it
+    /// runs, SIGTERM doesn't kill it.
     pub fn interactive(&self) -> bool {
         self.interactive
+    }
+
+    /// Turn job control on or off (it needs a terminal).
+    pub fn set_job_control(&mut self, on: bool) {
+        self.job_control = on;
+    }
+
+    /// Is job control on (jobs in their own process groups, fg and bg)?
+    pub fn job_control(&self) -> bool {
+        self.job_control
     }
 
     /// The saved terminal settings of the shell (when it is interactive).

@@ -212,3 +212,10 @@ echo st=$?
 ## stdout:
 #<Lambda>
 called
+
+#### sh --lisp runs Lisp with the core library
+ln -s "$(command -v $SH)" sh
+./sh --lisp -c '(defn f () 7) (prn (f))'
+## stdout:
+#<Lambda>
+7

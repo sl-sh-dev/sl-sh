@@ -25,6 +25,7 @@ pub mod posix;
 pub mod run;
 pub mod signals;
 pub mod stack;
+pub mod startup;
 pub mod test_builtin;
 pub mod traps;
 
