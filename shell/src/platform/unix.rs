@@ -379,7 +379,7 @@ impl Platform for Sys {
     }
 
     fn is_tty(terminal: UnixFileDesc) -> bool {
-        unistd::isatty(terminal.0).unwrap_or(false)
+        unistd::isatty(terminal).unwrap_or(false)
     }
 
     fn set_rlimit(rlimit: RLimit, values: RLimitVals) -> Result<(), io::Error> {

@@ -7,14 +7,14 @@ edition = "2024"
 [dependencies]
 clap = "*"
 semver = "*"
-mdbook-preprocessor = "0.5"
+mdbook-preprocessor = "0.5.4"
 anyhow = "*"
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 env_logger = "*"
 log = "*"
-pulldown-cmark = "0.13"
-pulldown-cmark-to-cmark = "21"
+pulldown-cmark = "0.13.6"
+pulldown-cmark-to-cmark = "23"
 slosh_lib = { path = "../../slosh_lib" }
 slosh_test_lib = { path = "../../slosh_test_lib" }
 builtins = { path = "../../builtins" }
@@ -24,6 +24,6 @@ slvm = { path = "../../vm" }
 sl-compiler = { path = "../../compiler" }
 
 [build-dependencies]
-chrono = "0.4.38"
+chrono = "0.4.45"
 
 [workspace]

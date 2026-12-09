@@ -6,14 +6,14 @@ edition = "2024"
 
 [features]
 default = []
-lisp-test = ["dep:regex", "dep:lazy_static", "dep:mdbook", "dep:env_logger"]
+lisp-test = ["dep:regex", "dep:lazy_static", "dep:env_logger"]
 
 [dependencies]
 unicode_reader = { workspace = true }
 sl-compiler = { workspace = true }
 bridge_adapters = { path = "../bridge_adapters" }
 slosh_lib = { path = "../slosh_lib" }
-sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git" }
+sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git", branch = "modernize-2024" }
 slvm = { workspace = true }
 builtins = { path = "../builtins" }
 compile_state = { workspace = true }
@@ -24,17 +24,15 @@ glob = { workspace = true }
 # lisp-test dependencies
 regex = { workspace = true, optional = true }
 lazy_static = { workspace = true, optional = true }
-mdbook = { workspace = true, optional = true }
 env_logger = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 temp-env = { workspace = true }
 criterion = { workspace = true }
-iai-callgrind = { workspace = true }
+gungraun = { workspace = true }
 bench_utils = { path = "bench_utils" }
 compiler_test_utils = { workspace = true }
-mdbook = { workspace = true }
 
 
 [build-dependencies]

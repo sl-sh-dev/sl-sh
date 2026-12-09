@@ -1,7 +1,9 @@
 use bench_utils::{
     eval_pol, run_continuation_search_script, run_float_script, run_recursive_search_script,
 };
-use iai_callgrind::{LibraryBenchmarkConfig, library_benchmark, library_benchmark_group, main};
+use gungraun::{
+    Callgrind, LibraryBenchmarkConfig, library_benchmark, library_benchmark_group, main,
+};
 use std::hint::black_box;
 
 #[library_benchmark]
@@ -71,7 +73,7 @@ fn continuation_vec_search_ten_thousand() {
 library_benchmark_group!(
     name = recursion_and_continuations;
     config = LibraryBenchmarkConfig::default()
-        .callgrind_args(["--cache-sim=yes"]);
+        .tool(Callgrind::with_args(["--cache-sim=yes"]));
     benchmarks = recursive_vec_search_one_hundred,
     recursive_vec_search_one_thousand,
     recursive_vec_search_ten_thousand,
@@ -83,7 +85,7 @@ library_benchmark_group!(
 library_benchmark_group!(
     name = float;
     config = LibraryBenchmarkConfig::default()
-        .callgrind_args(["--cache-sim=yes"]);
+        .tool(Callgrind::with_args(["--cache-sim=yes"]));
     benchmarks = float_one_hundred,
     float_one_thousand,
     float_ten_thousand,

@@ -34,8 +34,11 @@ pub fn debug(env: &mut SloshVm) {
                     continue;
                 }
                 _ => {
-                    eprintln!("Error on input: {err}");
-                    continue;
+                    // Input can't be read (for instance there is no terminal), so retrying
+                    // would spin forever.  Leave debug mode the same way :abort does.
+                    eprintln!("Error on input: {err}, leaving debug mode.");
+                    env.reset();
+                    return;
                 }
             },
         };
