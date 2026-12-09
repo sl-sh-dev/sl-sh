@@ -11,6 +11,16 @@ as they do in sh or bash, while anything starting with `(` is Lisp.
   command, it runs as a shell command. So a pasted subshell such as `(cd src && make)` works.
   A form that uses a special form (`if`, `def`, `let`, `car`, `+`...) or a macro (`defn`,
   `when`...) anywhere is always Lisp: no shell command looks like that.
+- A line that starts with bash's arithmetic command, `(( expression ))`, is a **shell
+  command**: `((n > 3)) && echo big`, and `((1 +))` (to show the arithmetic error). Two
+  kinds stay **Lisp**:
+  - a line that is only `((f))` or `((f args))`, where `f` names a Lisp function and is no
+    shell variable: `((make-counter))` calls what `(make-counter)` returns, and so does
+    `((make-adder 5))`. With arguments the text must also not be valid arithmetic
+    (`((f + 1))` is arithmetic). `((verbose))`, `((max))` (with `max` set in the shell) and
+    `((f)) && echo yes` are arithmetic;
+  - text that is not valid arithmetic and has parentheses of its own, such as
+    `((fn () (prn "hi")))`. `((fn (x) (* x 2)) 21)` is no arithmetic command at all.
 
 ```
 λ > (prn (+ 1 2))           ; Lisp
@@ -120,7 +130,12 @@ Shell commands follow POSIX sh, with a few bash extensions:
   outside goes on. So `for i in 1 2; do (break; echo no); echo $i; done` prints 1 and 2.
   bash ignores them there (the subshell is not in a loop of its own) and prints `no` too.
   POSIX leaves this unspecified.
-- **Not yet:** functions and `$((...))`.
+- **Arithmetic:** `$((...))` as in sh: C's integer operators on 64-bit numbers (they wrap),
+  variables with or without `$` (unset is 0), assignments (`$((x += 2))`), `?:`, and hex and
+  octal constants (`0x1f`, `010`). bash's extras work too: `++`, `--`, `**`, `,`, `base#n`,
+  a variable holding an expression, the `((...))` command (status 0 if the value is not 0)
+  and the `for ((i = 0; i < n; i++))` loop.
+- **Not yet:** functions.
 
 ## Scripts, `-c` and piped input
 

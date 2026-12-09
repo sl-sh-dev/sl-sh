@@ -168,3 +168,47 @@ true
 true; (cd /)
 case $PWD in /) echo moved;; *) echo stayed;; esac
 ## stdout: stayed
+
+#### a line starting with (( )) is a shell arithmetic command
+((5 > 3)) && echo gt
+n=1
+((n == 1)) && echo one
+## stdout:
+gt
+one
+
+#### Lisp that starts with (( stays Lisp
+((fn (x) (prn x)) 1)
+## stdout: 1
+
+#### (( )) around Lisp that isn't an expression stays Lisp
+((fn () (prn "hi")))
+## stdout: hi
+
+#### ((name)) is Lisp if name is a Lisp function, else shell
+(def f (fn () (fn () (prn "inner"))))
+((f))
+verbose=1
+((verbose)) && echo on
+## stdout:
+#<Lambda>
+inner
+on
+
+#### ((name)) is shell when name is a shell variable, even a Lisp builtin's name
+max=1
+((max)) && echo shell
+## stdout: shell
+
+#### invalid arithmetic in (( )) is shell, to show the error
+((1 +))
+echo st=$?
+## stdout: st=1
+## stderr: nonempty
+
+#### ((f)) calls a hyphenated Lisp function's result
+(defn make-counter () (fn () (prn "called")))
+((make-counter))
+## stdout:
+#<Lambda>
+called

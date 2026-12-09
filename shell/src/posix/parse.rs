@@ -306,6 +306,13 @@ impl<'a> Parser<'a> {
                 self.pos += word.chars().count();
                 self.compound(word)?
             }
+            // (( expression )) (bash), unless it is a subshell in a subshell: ((a) | b).
+            Some('(')
+                if self.peek_at(1) == Some('(')
+                    && let Some(expr) = self.try_arith()? =>
+            {
+                CommandKind::Arith(expr)
+            }
             Some('(') => {
                 self.pos += 1;
                 let program = self.program(Some(')'), &[])?;
@@ -449,9 +456,42 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `for (( init; cond; step ))` after the `((`, then `do list; done`.
+    fn arith_for(&mut self) -> Result<CommandKind> {
+        let mut exprs = Vec::new();
+        for i in 0..3 {
+            // A third `;` is an error too.
+            let (expr, at_semicolon) = self.arith_expr(true)?;
+            if at_semicolon != (i < 2) {
+                return Err(syntax_near(if at_semicolon { ";" } else { "))" }));
+            }
+            exprs.push(expr);
+        }
+        self.skip_blanks();
+        if self.peek() == Some(';') {
+            self.pos += 1;
+        }
+        self.expect("do")?;
+        let body = self.body(&["done"])?;
+        self.expect("done")?;
+        let step = exprs.pop().unwrap_or_default();
+        let cond = exprs.pop().unwrap_or_default();
+        let init = exprs.pop().unwrap_or_default();
+        Ok(CommandKind::ArithFor {
+            init,
+            cond,
+            step,
+            body,
+        })
+    }
+
     /// `for name [in word...]; do list; done` after the `for`.
     fn for_loop(&mut self) -> Result<CommandKind> {
         self.skip_blanks();
+        if self.looking_at("((") {
+            self.pos += 2;
+            return self.arith_for();
+        }
         let Some(end) = self.plain_word_end() else {
             return match self.peek() {
                 None => Err(ParseError::Incomplete),
@@ -879,18 +919,11 @@ impl<'a> Parser<'a> {
             })
         };
         Ok(match self.peek() {
-            Some('(') if self.peek_at(1) == Some('(') => {
-                let start = self.pos;
-                self.pos += 2;
-                match self.arithmetic() {
-                    // $((cmd) ...) is a command substitution of a subshell, as in bash.
-                    Err(ParseError::Syntax(_)) => {
-                        self.pos = start;
-                        self.command_subst()?
-                    }
-                    result => result?,
-                }
-            }
+            // $((cmd) ...) is a command substitution of a subshell, as in bash.
+            Some('(') if self.peek_at(1) == Some('(') => match self.try_arith()? {
+                Some(expr) => WordPart::Arith(expr),
+                None => self.command_subst()?,
+            },
             Some('(') => self.command_subst()?,
             Some('{') => {
                 self.pos += 1;
@@ -929,26 +962,114 @@ impl<'a> Parser<'a> {
         Ok(WordPart::CmdSubst(program?))
     }
 
-    /// $(( expression )) after the $((: the text up to the matching )).
-    fn arithmetic(&mut self) -> Result<WordPart> {
-        let start = self.pos;
-        let mut depth = 0;
-        loop {
-            match self.peek() {
-                None => return Err(ParseError::Incomplete),
-                Some('(') => depth += 1,
-                Some(')') if depth > 0 => depth -= 1,
-                Some(')') if self.peek_at(1) == Some(')') => {
-                    let expr = self.text(start, self.pos);
-                    self.pos += 2;
-                    return Ok(WordPart::Arith(expr));
-                }
-                Some(')') if self.peek_at(1).is_none() => return Err(ParseError::Incomplete),
-                Some(')') => return Err(syntax_near(")")),
-                _ => {}
+    /// `(( expression ))` at a `((` (of `$((` or the `((` command), if it is one: None, with
+    /// nothing consumed, if bash would read it as a subshell (an unmatched `)` before the
+    /// `))`).
+    fn try_arith(&mut self) -> Result<Option<Word>> {
+        let (start, pending, bodies, continued) = (
+            self.pos,
+            self.pending.len(),
+            self.bodies.len(),
+            self.continued_at_end,
+        );
+        self.pos += 2;
+        match self.arith_expr(false) {
+            Ok((expr, _)) => Ok(Some(expr)),
+            Err(ParseError::Syntax(_)) => {
+                // Forget here-documents met on the way: they are read again.
+                self.pos = start;
+                self.pending.truncate(pending);
+                self.bodies.truncate(bodies);
+                self.continued_at_end = continued;
+                Ok(None)
             }
-            self.pos += 1;
+            Err(err) => Err(err),
         }
+    }
+
+    /// An arithmetic expression up to the matching `))` (consumed), or (semicolon set, in
+    /// `for ((a; b; c))`) up to a `;` (consumed) or the `))`.  Returns it, and true if it ended
+    /// at a `;`.  It is read as in "...", but a `"` is removed (2.6.4).  A `)` with no `(` that
+    /// is not `))` is a syntax error: the caller can then read `$((a) b)` as a command
+    /// substitution.
+    fn arith_expr(&mut self, semicolon: bool) -> Result<(Word, bool)> {
+        let mut parts = Vec::new();
+        let mut text = String::new();
+        let mut depth = 0;
+        let ended_at_semicolon = loop {
+            let Some(ch) = self.peek() else {
+                return Err(ParseError::Incomplete);
+            };
+            let part = match ch {
+                '(' => {
+                    depth += 1;
+                    text.push(ch);
+                    self.pos += 1;
+                    continue;
+                }
+                ')' if depth > 0 => {
+                    depth -= 1;
+                    text.push(ch);
+                    self.pos += 1;
+                    continue;
+                }
+                ')' if self.peek_at(1) == Some(')') => {
+                    self.pos += 2;
+                    break false;
+                }
+                ')' if self.peek_at(1).is_none() => return Err(ParseError::Incomplete),
+                ')' => return Err(syntax_near(")")),
+                ';' if semicolon && depth == 0 => {
+                    self.pos += 1;
+                    break true;
+                }
+                // Quotes are removed, but what they quote stays quoted (a `)` or `;` in them
+                // ends nothing).
+                '"' => {
+                    self.pos += 1;
+                    WordPart::DQuoted(self.dquoted(false)?)
+                }
+                // As in "...": \$ \` \\ \" are the character; another backslash stays, with the
+                // character after it (an escaped paren doesn't nest).  Either is a Quoted part
+                // of its own, so Display can write it back.
+                '\\' => match self.peek_at(1) {
+                    Some('\n') => {
+                        self.pos += 2;
+                        continue;
+                    }
+                    Some(next @ ('$' | '`' | '\\' | '"')) => {
+                        self.pos += 2;
+                        WordPart::Quoted(next.to_string())
+                    }
+                    Some(next) => {
+                        self.pos += 2;
+                        WordPart::Quoted(format!("\\{next}"))
+                    }
+                    None => return Err(ParseError::Incomplete),
+                },
+                '$' => self.dollar(true)?,
+                '`' => self.backquote(true)?,
+                _ => {
+                    text.push(ch);
+                    self.pos += 1;
+                    continue;
+                }
+            };
+            if !text.is_empty() {
+                parts.push(WordPart::Lit(std::mem::take(&mut text)));
+            }
+            parts.push(part);
+        };
+        if !text.is_empty() {
+            parts.push(WordPart::Lit(text));
+        }
+        // Only blanks is an empty expression (`for (( ; ; ))` has no condition).
+        if let [WordPart::Lit(text)] = parts.as_slice()
+            && text.trim().is_empty()
+        {
+            parts.clear();
+        }
+        Ok((Word(parts), ended_at_semicolon))
     }
 
     /// ${...} after the ${.  dquoted: it is inside "...".
@@ -1276,6 +1397,7 @@ impl<'a> Parser<'a> {
                 op: Some((_, word)),
                 ..
             }) => self.fill_heredocs_word(word),
+            WordPart::Arith(word) => self.fill_heredocs_word(word),
             _ => Ok(()),
         }
     }
@@ -1291,6 +1413,10 @@ fn command_words(command: &mut Command) -> impl Iterator<Item = &mut Word> {
             words: Some(words), ..
         } => (&mut [], words.iter_mut().collect(), &mut []),
         CommandKind::Case { word, arms } => (&mut [], vec![word], arms),
+        CommandKind::Arith(expr) => (&mut [], vec![expr], &mut []),
+        CommandKind::ArithFor {
+            init, cond, step, ..
+        } => (&mut [], vec![init, cond, step], &mut []),
         _ => (&mut [], Vec::new(), &mut []),
     };
     assigns
@@ -1489,6 +1615,57 @@ mod tests {
         };
         let target = &branches[0].1.0[0].and_or.first.commands[0].redirects[0].target;
         assert_eq!(target.to_string(), "\"body\n\"");
+    }
+
+    #[test]
+    fn arithmetic() {
+        check("echo $((1 + 2))", "echo $((1 + 2))");
+        check(
+            "echo $(( $x * ${y} + $(z) ))",
+            "echo $(( $x * ${y} + $(z) ))",
+        );
+        check("echo $((\"3\" + 4))", "echo $((\"3\" + 4))");
+        check(
+            "for ((a; \"1;2\"; )); do b; done",
+            "for ((a; \"1;2\";)); do b; done",
+        );
+        check("echo \"$((a))\"", "echo \"$((a))\"");
+        check("echo $(( (1) + (2) ))", "echo $(( (1) + (2) ))");
+        // $((a) b) is a command substitution of a subshell.
+        check("echo $((a) | b)", "echo $( (a) | b)");
+        check("((x = 1)) >f", "((x = 1)) >f");
+        check("((a) | b)", "( (a) | b)");
+        check("( (a) )", "( (a))");
+        // Escapes inside an expression print back as they were.
+        check("echo $(( \\( 1 ))", "echo $(( \\( 1 ))");
+        check("echo $(( 1 \\) ))", "echo $(( 1 \\) ))");
+        check("echo $(( \\\\ \\$x \\\" ))", "echo $(( \\\\ \\$x \\\" ))");
+        check(
+            "for ((a; \\; ; )); do b; done",
+            "for ((a; \\; ;)); do b; done",
+        );
+        check(
+            "for ((i = 0; i < 3; i++)); do a; done",
+            "for ((i = 0; i < 3; i++)); do a; done",
+        );
+        check("for ((;;))\ndo a; done", "for ((;;)); do a; done");
+        check("for (( ; ; )) do a; done", "for ((;;)); do a; done");
+        for input in [
+            "echo $((1 +",
+            "((1",
+            "for ((i = 0; i < 3",
+            "for ((;;)); do a",
+        ] {
+            assert_eq!(error(input), ParseError::Incomplete, "{input:?}");
+        }
+        assert!(matches!(
+            error("for ((a)); do b; done"),
+            ParseError::Syntax(_)
+        ));
+        assert!(matches!(
+            error("for ((a; b; c; d)); do b; done"),
+            ParseError::Syntax(_)
+        ));
     }
 
     #[test]

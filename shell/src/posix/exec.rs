@@ -2,7 +2,9 @@
 //! redirections undone afterwards; everything else runs in forked children.
 
 use super::ast::*;
-use super::expand::{expand_pattern, expand_target, expand_text, expand_words};
+use super::expand::{
+    arith_value, expand_arith, expand_pattern, expand_target, expand_text, expand_words,
+};
 use super::parse::{ParseError, parse};
 use crate::builtins::{self, run_builtin};
 use crate::jobs::{Job, Jobs, Jump};
@@ -301,7 +303,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     jobs.take_subst_status();
     let argv = match expand_words(words, jobs) {
         Ok(argv) => argv,
-        Err(err) => return report(err),
+        Err(err) => return expansion_failed(err, jobs),
     };
     if interrupted(jobs) {
         return 128 + libc::SIGINT;
@@ -380,8 +382,18 @@ fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
         })),
         CommandKind::For { name, words, body } => run_for(name, words.as_deref(), body, jobs),
         CommandKind::Case { word, arms } => run_case(word, arms, jobs),
+        // ((expr)): 0 if the value is not 0, else 1.
+        CommandKind::Arith(expr) => {
+            arith_command(expr, jobs).map(|value| value.map_or(130, |value| i32::from(value == 0)))
+        }
+        CommandKind::ArithFor {
+            init,
+            cond,
+            step,
+            body,
+        } => run_arith_for(init, cond, step, body, jobs),
     };
-    result.unwrap_or_else(report)
+    result.unwrap_or_else(|err| expansion_failed(err, jobs))
 }
 
 /// if: the body of the first branch whose condition succeeds, else the else body.  The status is
@@ -451,6 +463,61 @@ fn run_for(
         }
         Some(run_list(body, jobs))
     }))
+}
+
+/// The value of the expression of a (( )) command or a for (( )), or None if Ctrl-C
+/// interrupted a $(...) in it.  Its errors have bash's `((: ` in front (not the errors of its
+/// expansions).
+fn arith_command(expr: &Word, jobs: &mut Jobs) -> Result<Option<i64>, String> {
+    let text = expand_arith(expr, jobs);
+    if interrupted(jobs) {
+        return Ok(None);
+    }
+    arith_value(&text?, jobs)
+        .map(Some)
+        .map_err(|err| format!("((: {err}"))
+}
+
+/// for ((init; cond; step)): init once, then the body while cond is not 0 (an empty cond is
+/// 1), with step after each pass (also after continue).
+fn run_arith_for(
+    init: &Word,
+    cond: &Word,
+    step: &Word,
+    body: &Program,
+    jobs: &mut Jobs,
+) -> Result<i32, String> {
+    const INTERRUPTED: i32 = 128 + libc::SIGINT;
+    if arith_command(init, jobs)?.is_none() {
+        return Ok(INTERRUPTED);
+    }
+    let mut first = true;
+    let mut stop = None;
+    let status = run_loop(jobs, |jobs| {
+        // None: Ctrl-C in a $(...) of the step or condition.
+        let mut test = || -> Result<Option<bool>, String> {
+            if !std::mem::take(&mut first) && arith_command(step, jobs)?.is_none() {
+                return Ok(None);
+            }
+            if cond.0.is_empty() {
+                return Ok(Some(true));
+            }
+            Ok(arith_command(cond, jobs)?.map(|value| value != 0))
+        };
+        match test() {
+            Ok(Some(true)) => Some(run_list(body, jobs)),
+            Ok(Some(false)) => None,
+            Ok(None) => {
+                stop = Some(Ok(INTERRUPTED));
+                None
+            }
+            Err(err) => {
+                stop = Some(Err(err));
+                None
+            }
+        }
+    });
+    stop.unwrap_or(Ok(status))
 }
 
 /// case: run the body of the first arm with a pattern matching the word.  The status is the
@@ -542,7 +609,7 @@ fn assign_only(assigns: &[Assign], redirects: &[Redirect], jobs: &mut Jobs) -> i
                     return 1;
                 }
             }
-            Err(err) => return report(err),
+            Err(err) => return expansion_failed(err, jobs),
         }
     }
     let mut saved = Vec::new();
@@ -605,6 +672,16 @@ fn interrupted(jobs: &mut Jobs) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// An expansion failed: report it, unless Ctrl-C interrupted a $(...) in it (the error is then
+/// a result of that: `$(( 2 + $(sleep 5) ))`).
+fn expansion_failed(err: String, jobs: &mut Jobs) -> i32 {
+    if interrupted(jobs) {
+        128 + libc::SIGINT
+    } else {
+        report(err)
     }
 }
 
