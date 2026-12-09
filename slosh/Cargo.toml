@@ -49,3 +49,7 @@ harness = false
 [[test]]
 name = "lisp-scripts"
 harness = false
+
+[[test]]
+name = "sh-spec"
+harness = false

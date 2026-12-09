@@ -1,0 +1,93 @@
+#### simple pipe
+echo hello | tr a-z A-Z
+## stdout: HELLO
+
+#### three stage pipe
+printf 'b\na\nc\n' | sort | head -2
+## stdout:
+a
+b
+
+#### status of a pipe is the last command
+false | true
+## status: 0
+
+#### status of a pipe ending in failure
+true | false
+## status: 1
+
+#### pipe continued on the next line
+echo piped |
+tr a-z A-Z
+## stdout: PIPED
+
+#### bang on a pipe
+! true | false && echo yes
+## slosh-fails: Phase 1: !
+## stdout: yes
+
+#### pipe into a builtin
+echo a | read x
+echo done
+## stdout: done
+
+#### builtin output into a pipe
+export -p | grep -c ' PATH=' > /dev/null && echo found
+## slosh-fails: Phase 1: built-ins in pipes (F6)
+## stdout: found
+
+#### cd output into a pipe
+cd / && pwd | cat
+## stdout: /
+
+#### a pipe and an and list
+echo a | grep -q a && echo matched
+## stdout: matched
+
+#### a pipe in an or list
+echo a | grep -q b || echo no match
+## stdout: no match
+
+#### a big pipe does not block
+yes | head -3
+## stdout:
+y
+y
+y
+
+#### stderr is not piped
+nosuchcommand_xyz 2>/dev/null | echo after
+## stdout: after
+
+#### a subshell in a pipe
+(echo a; echo b) | wc -l | tr -d ' '
+## slosh-fails: Phase 1: subshell in a pipe
+## stdout: 2
+
+#### a group in a pipe
+{ echo a; echo b; } | wc -l | tr -d ' '
+## slosh-fails: Phase 2: { } group
+## stdout: 2
+
+#### variables set in a pipe stay in the pipe
+x=1
+echo | x=2
+echo $x
+## stdout: 1
+
+#### the first command of a pipe reads the shell's stdin
+cat | wc -c | tr -d ' '
+## stdout: 0
+
+#### a background command blocked on a FIFO does not block the shell
+mkfifo f
+cat < f &
+echo through-fifo > f
+wait
+## stdout: through-fifo
+
+#### an alias that uses its own name in a pipe
+alias ls='ls | cat'
+touch a b
+ls | wc -l | tr -d ' '
+## stdout: 2

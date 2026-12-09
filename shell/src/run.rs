@@ -1,10 +1,10 @@
 use crate::builtins::run_builtin;
 use crate::command_data::{CommandWithArgs, Run};
-use crate::jobs::{Job, Jobs};
+use crate::jobs::{Job, JobStatus, Jobs};
 use crate::parse::parse_line;
 use crate::platform::{FileDesc, Platform, Sys};
 use crate::signals::{install_sigint_handler, mask_signals};
-use std::{env, io};
+use std::io;
 
 pub fn setup_shell_tty(shell_terminal: FileDesc) {
     Sys::terminal_foreground(shell_terminal);
@@ -27,40 +27,48 @@ pub fn setup_shell_tty(shell_terminal: FileDesc) {
 
 /// Finish a job run.
 ///
-/// If not a background job will wait for proc to end and return the exit status
-/// or -66 if the wait fails.  If it is a background job then return the pid of
-/// the last proc in the job.
-/// Also sets the LAST_STATUS env var to the exit status (if not background) or
-/// 0 if a background job.
+/// For a foreground job, wait for it and return its exit status (128 plus the signal number if
+/// it was killed by a signal).  If it stops (Ctrl-Z) it goes on the jobs list and the status is
+/// 128 plus the stop signal, as in sh.  A background job goes on the jobs list and the status is
+/// 0, as in sh; its last pid is recorded (see Jobs::last_background_pid).
 fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32 {
     job.mark_running();
-    let status = if !background {
-        if let Some(status) = Sys::wait_job(&mut job) {
-            unsafe {
-                env::set_var("LAST_STATUS", format!("{}", status));
+    let status = if background {
+        let last_pid = job.pids().last().map(|pid| pid.pid());
+        let stealth = job.stealth();
+        let id = jobs.push_job(job);
+        if let Some(pid) = last_pid {
+            jobs.set_last_background_pid(pid);
+            // An interactive shell shows the job number and pid: [1] 12345
+            if jobs.interactive() && !stealth {
+                eprintln!("[{id}] {pid}");
             }
-            status
-        } else {
-            unsafe {
-                env::set_var("LAST_STATUS", format!("{}", -66));
-            }
-            jobs.push_job(job);
-            -66
         }
+        0
     } else {
-        unsafe {
-            env::set_var("LAST_STATUS", format!("{}", 0));
+        // wait_job only returns None for a job with no processes.
+        let status = Sys::wait_job(&mut job).unwrap_or(0);
+        if job.status() == JobStatus::Stopped {
+            let id = jobs.push_job(job);
+            // The terminal shows ^Z, start a new line for the report.
+            if jobs.interactive() {
+                eprintln!();
+            }
+            jobs.report_job(id);
         }
-        let pid = if let Some(p) = job.pids().last() {
-            p.pid().into()
-        } else {
-            0
-        };
-        jobs.push_job(job);
-        pid
+        status
     };
     jobs.restore_terminal();
     status
+}
+
+/// Run one element of a list (;, && or ||).  As in sh, an error stops only that element: it is
+/// reported and counts as status 1, and the rest of the list still runs.
+fn run_list_element(run: &Run, jobs: &mut Jobs, force_background: bool) -> i32 {
+    run_job(run, jobs, force_background).unwrap_or_else(|err| {
+        eprintln!("{}: {err}", crate::shell_name());
+        1
+    })
 }
 
 fn run_command(
@@ -90,6 +98,7 @@ fn run_command(
                 None => {
                     let mut job = jobs.new_job();
                     job.set_stealth(stealth);
+                    job.set_background(background);
                     match Sys::fork_exec(command, &mut job, jobs) {
                         Ok(()) => finish_run(background, job, jobs),
                         Err(err) => {
@@ -113,6 +122,10 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
         Run::Pipe(pipe) => {
             let mut job = jobs.new_job();
             job.set_stealth(force_background);
+            // The pipeline is in the background if its last command ends with &.  This has
+            // to be known before the first process starts, so it doesn't take the terminal.
+            let background = matches!(pipe.last(), Some(Run::BackgroundCommand(_)));
+            job.set_background(force_background || background);
             match run_pipe(&pipe[..], &mut job, jobs) {
                 Ok(background) => finish_run(force_background || background, job, jobs),
                 Err(err) => {
@@ -125,7 +138,7 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
         Run::Sequence(seq) => {
             let mut status = 0;
             for r in seq {
-                status = run_job(r, jobs, force_background)?;
+                status = run_list_element(r, jobs, force_background);
             }
             status
         }
@@ -133,7 +146,7 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
             // XXXX should background == true be an error?
             let mut status = 0;
             for r in seq {
-                status = run_job(r, jobs, force_background)?;
+                status = run_list_element(r, jobs, force_background);
                 if status != 0 {
                     break;
                 }
@@ -144,7 +157,7 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
             // XXXX should background == true be an error?
             let mut status = 0;
             for r in seq {
-                status = run_job(r, jobs, force_background)?;
+                status = run_list_element(r, jobs, force_background);
                 if status == 0 {
                     break;
                 }
@@ -154,8 +167,9 @@ pub fn run_job(run: &Run, jobs: &mut Jobs, force_background: bool) -> Result<i32
         Run::Subshell(sub_run) => {
             let mut job = jobs.new_job();
             job.set_stealth(force_background);
+            job.set_background(force_background);
             match Sys::fork_run(sub_run, &mut job, jobs) {
-                Ok(()) => finish_run(false, job, jobs),
+                Ok(()) => finish_run(force_background, job, jobs),
                 Err(err) => {
                     // Make sure we restore the terminal...
                     jobs.restore_terminal();
@@ -186,7 +200,11 @@ fn pipe_command(
     let mut command = command.clone();
     if let Some(command_name) = command.command(jobs) {
         let command_name = command_name?;
-        if let Some(mut alias_run) = jobs.get_alias(command_name.to_string_lossy()) {
+        let name = command_name.to_string_lossy().to_string();
+        if let Some(init_alias_run) = jobs.remove_alias(&name) {
+            // Remove the alias while it runs, so an alias that uses its own name (alias
+            // ls='ls | cat') runs the command instead of expanding again (forever, in a subshell).
+            let mut alias_run = init_alias_run.clone();
             alias_run.push_stdin_front(next_in);
             alias_run.push_stdout_front(next_out);
             for arg in command.args_iter() {
@@ -195,14 +213,14 @@ fn pipe_command(
             if let Some(stdios) = command.stdios() {
                 alias_run.extend_redirs_end(stdios)
             }
-            match alias_run {
+            let result = match alias_run {
                 Run::Command(command) | Run::BackgroundCommand(command) => {
-                    Sys::fork_exec(&command, job, jobs)?;
+                    Sys::fork_exec(&command, job, jobs)
                 }
-                _ => {
-                    Sys::fork_run(&alias_run, job, jobs)?;
-                }
-            }
+                _ => Sys::fork_run(&alias_run, job, jobs),
+            };
+            jobs.add_alias_run(name, init_alias_run);
+            result?;
         } else {
             command.push_stdin_front(next_in);
             command.push_stdout_front(next_out);
@@ -235,10 +253,9 @@ fn run_pipe(new_job: &[Run], job: &mut Job, jobs: &mut Jobs) -> Result<bool, io:
                 program.push_stdin_front(next_in);
                 program.push_stdout_front(next_out);
                 if let Run::Subshell(sub_run) = &mut program {
+                    // The job keeps the terminal until it is done (finish_run gives it back).
                     match Sys::fork_run(&*sub_run, job, jobs) {
-                        Ok(()) => {
-                            jobs.restore_terminal();
-                        }
+                        Ok(()) => {}
                         Err(err) => {
                             // Make sure we restore the terminal...
                             jobs.restore_terminal();
@@ -256,8 +273,10 @@ fn run_pipe(new_job: &[Run], job: &mut Job, jobs: &mut Jobs) -> Result<bool, io:
             }
             Run::Empty => {}
         }
+        // The next command (going backwards) writes into the pipe this one reads.  It reads
+        // from a new pipe, unless it is the first command of the pipeline.
         next_out = Some(upcoming_out);
-        if i < (progs - 1) {
+        if i + 2 < progs {
             let (p_in, p_out) = Sys::anon_pipe()?;
             upcoming_out = p_out;
             next_in = Some(p_in);

@@ -884,7 +884,10 @@ fn parse_line_inner(
         }
         let next_char = *chars.peek().unwrap_or(&' ');
         if ch.is_whitespace() {
-            if state.last_ch == '\\' {
+            if ch == '\n' && state.last_ch == '\\' {
+                // Backslash-newline is a line continuation: both are removed.
+                state.last_ch = ' ';
+            } else if state.last_ch == '\\' {
                 state.token().push(ch);
                 state.last_ch = ch;
             } else {

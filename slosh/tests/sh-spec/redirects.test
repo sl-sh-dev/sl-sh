@@ -1,0 +1,160 @@
+#### output to a file
+echo hi > out
+cat out
+## stdout: hi
+
+#### append to a file
+echo a > out
+echo b >> out
+cat out
+## stdout:
+a
+b
+
+#### input from a file
+printf 'x\n' > in
+tr x y < in
+## stdout: y
+
+#### redirect with no space
+echo hi >out
+cat <out
+## stdout: hi
+
+#### stderr to a file
+ls /nonexistent_xyz 2> err
+test -s err && echo has error
+## stdout: has error
+
+#### stderr to stdout
+ls /nonexistent_xyz 2>&1 | grep -c nonexistent_xyz
+## stdout: 1
+
+#### stdout to stderr
+echo to-err >&2
+## stderr: nonempty
+
+#### redirect order matters
+ls /nonexistent_xyz 2>&1 > /dev/null | wc -l | tr -d ' '
+## stdout: 1
+
+#### redirect before the command
+> out echo first
+cat out
+## stdout: first
+
+#### redirect in the middle of the arguments
+echo a > out b
+cat out
+## stdout: a b
+
+#### clobber operator
+echo a > out
+echo b >| out
+cat out
+## slosh-fails: Phase 3: >|
+## stdout: b
+
+#### read and write open
+echo abc > f
+cat <> f
+## stdout: abc
+
+#### here document
+cat <<EOF
+line 1
+line 2
+EOF
+## slosh-fails: Phase 3: here-documents
+## stdout:
+line 1
+line 2
+
+#### here document expands variables
+x=val
+cat <<EOF
+x is $x and $(echo sub)
+EOF
+## slosh-fails: Phase 3: here-documents
+## stdout: x is val and sub
+
+#### quoted here document delimiter does not expand
+x=val
+cat <<'EOF'
+x is $x
+EOF
+## slosh-fails: Phase 3: here-documents
+## stdout: x is $x
+
+#### here document with tabs stripped
+cat <<-EOF
+	indented
+	EOF
+## slosh-fails: Phase 3: here-documents
+## stdout: indented
+
+#### here document then more commands
+cat <<EOF
+doc
+EOF
+echo after
+## slosh-fails: Phase 3: here-documents
+## stdout:
+doc
+after
+
+#### redirect to a file that cannot be opened
+echo hi > /nonexistent_dir_xyz/f
+## status: 1
+## skip: dash
+## stderr: nonempty
+
+#### redirect error skips the command
+echo hi > /nonexistent_dir_xyz/f && echo no
+echo next
+## stdout: next
+## stderr: nonempty
+
+#### input from a missing file
+cat < /nonexistent_xyz
+## status: 1
+## skip: dash
+## stderr: nonempty
+
+#### close stdout
+echo hi >&-
+echo $? > /dev/null
+echo ok
+## stdout: ok
+## stderr: nonempty
+
+#### a file descriptor number
+echo three 3>&1 1>&2 2>&3 | cat
+## stderr: nonempty
+
+#### redirect a group
+{ echo a; echo b; } > out
+cat out
+## slosh-fails: Phase 2: { } group
+## stdout:
+a
+b
+
+#### redirect a variable target
+f=out.txt
+echo hi > $f
+cat out.txt
+## stdout: hi
+
+#### redirect to a quoted name with a space
+echo hi > 'a file'
+cat 'a file'
+## stdout: hi
+
+#### read write open does not append or truncate
+echo abc > f
+echo X 1<> f
+cat f
+## stdout:
+X
+c

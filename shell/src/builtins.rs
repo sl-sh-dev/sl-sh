@@ -1,168 +1,350 @@
 use crate::command_data::Arg;
-use crate::jobs::Jobs;
-use crate::platform::{Platform, RLimit, RLimitVals, Sys};
-use std::collections::HashSet;
+use crate::jobs::{JobStatus, Jobs};
+use crate::platform::{Platform, RLIM_INFINITY, RLimit, RLimitVals, Sys};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::fmt::Display;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
-fn set_arg_flags<S: AsRef<str>>(
-    args: &mut HashSet<char>,
-    allowed: &str,
-    arg: S,
-) -> Result<(), String> {
-    let mut arg = arg.as_ref().chars();
-    arg.next(); // Skip over the leading '-'
-    for c in arg {
-        if allowed.contains(c) {
-            args.insert(c);
+/// Print an error from a builtin the way bash does: "slosh: cd: /x: No such file or directory".
+fn builtin_error(builtin: &str, msg: impl Display) {
+    eprintln!("{}: {builtin}: {msg}", crate::shell_name());
+}
+
+/// True if name is a valid sh variable name: a letter or underscore followed by letters, digits
+/// and underscores.
+pub fn is_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Quote text so sh reads it back unchanged: it's -> 'it'\''s'.
+pub fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// Split NAME=value at the first '='.  Works on bytes so a value that is not UTF-8 survives.
+fn split_assignment(arg: &OsStr) -> Option<(&OsStr, &OsStr)> {
+    let bytes = arg.as_bytes();
+    let eq = bytes.iter().position(|b| *b == b'=')?;
+    Some((
+        OsStr::from_bytes(&bytes[..eq]),
+        OsStr::from_bytes(&bytes[eq + 1..]),
+    ))
+}
+
+/// The resources ulimit knows, in the order `ulimit -a` prints them: option letter, the
+/// description and unit `ulimit -a` shows, the unit in bytes (limits are shown and set in that
+/// unit, as in bash), and the resource.
+const LIMITS: &[(char, &str, &str, u64, RLimit)] = &[
+    (
+        'b',
+        "socket buffer size",
+        "bytes",
+        1,
+        RLimit::SocketBufferSize,
+    ),
+    ('c', "core file size", "blocks", 512, RLimit::CoreSize),
+    ('d', "data seg size", "kbytes", 1024, RLimit::DataSize),
+    ('e', "scheduling priority", "", 1, RLimit::Nice),
+    ('f', "file size", "blocks", 512, RLimit::FileSize),
+    ('i', "pending signals", "", 1, RLimit::SigPending),
+    ('k', "max kqueues", "", 1, RLimit::KQueues),
+    ('l', "max locked memory", "kbytes", 1024, RLimit::MemLock),
+    ('m', "max memory size", "kbytes", 1024, RLimit::RSS),
+    ('n', "open files", "", 1, RLimit::MaxFiles),
+    (
+        'q',
+        "POSIX message queues",
+        "bytes",
+        1,
+        RLimit::MessageQueueByte,
+    ),
+    ('r', "real-time priority", "", 1, RLimit::RealTimePriority),
+    ('s', "stack size", "kbytes", 1024, RLimit::StackSize),
+    ('t', "cpu time", "seconds", 1, RLimit::CpuTime),
+    ('u', "max user processes", "", 1, RLimit::MaxProcs),
+    ('v', "virtual memory", "kbytes", 1024, RLimit::MaxMemory),
+    ('x', "file locks", "", 1, RLimit::MaxFileLocks),
+    ('P', "max pseudoterminals", "", 1, RLimit::MaxPtty),
+    (
+        'R',
+        "real-time non-blocking time",
+        "microseconds",
+        1,
+        RLimit::MaxRealTime,
+    ),
+    ('T', "max threads", "", 1, RLimit::MaxThreads),
+];
+
+fn limit_info(opt: char) -> Option<&'static (char, &'static str, &'static str, u64, RLimit)> {
+    LIMITS.iter().find(|limit| limit.0 == opt)
+}
+
+/// Print one limit.  With describe, print the description and unit first (as `ulimit -a` does).
+fn print_limit(opt: char, hard: bool, describe: bool) -> io::Result<()> {
+    let Some((_, desc, unit, scale, rlimit)) = limit_info(opt) else {
+        return Ok(());
+    };
+    let vals = Sys::get_rlimit(*rlimit)?;
+    let val = if hard { vals.max } else { vals.current };
+    let shown = if val == RLIM_INFINITY {
+        "unlimited".to_string()
+    } else {
+        (val / scale).to_string()
+    };
+    if describe {
+        let unit = if unit.is_empty() {
+            format!("(-{opt}) ")
         } else {
-            return Err(format!("invalid arg {c}"));
-        }
+            format!("({unit}, -{opt}) ")
+        };
+        println!("{desc:<20} {unit:>16}{shown}");
+    } else {
+        println!("{shown}");
     }
     Ok(())
 }
 
-fn ulimit_parm_list(args: &HashSet<char>) -> Result<Vec<RLimit>, String> {
-    let mut limits = Vec::new();
-    for ch in args {
-        match ch {
-            'H' | 'S' | 'a' => {}
-            'b' => limits.push(RLimit::SocketBufferSize),
-            'c' => limits.push(RLimit::CoreSize),
-            'd' => limits.push(RLimit::DataSize),
-            'e' => limits.push(RLimit::Nice),
-            'f' => limits.push(RLimit::FileSize),
-            'i' => limits.push(RLimit::SigPending),
-            'k' => limits.push(RLimit::KQueues),
-            'l' => limits.push(RLimit::MemLock),
-            'm' => limits.push(RLimit::RSS),
-            'n' => limits.push(RLimit::MaxFiles),
-            //'p' => limits.push(RLimit::SocketBufferSize),
-            'q' => limits.push(RLimit::MessageQueueByte),
-            'r' => limits.push(RLimit::RealTimePriority),
-            's' => limits.push(RLimit::StackSize),
-            't' => limits.push(RLimit::CpuTime),
-            'u' => limits.push(RLimit::MaxProcs),
-            'v' => limits.push(RLimit::MaxMemory),
-            'x' => limits.push(RLimit::MaxFileLocks),
-            'P' => limits.push(RLimit::MaxPtty),
-            'R' => limits.push(RLimit::MaxRealTime),
-            'T' => limits.push(RLimit::MaxThreads),
-            _ => return Err(format!("unknown option {ch}")),
-        }
-    }
-    Ok(limits)
+/// Set one limit to value (a number in the limit's unit, unlimited, hard or soft).  With
+/// neither hard nor soft, set both, as bash does.
+fn set_limit(opt: char, value: &str, hard: bool, soft: bool) -> Result<(), String> {
+    let Some((_, desc, _, scale, rlimit)) = limit_info(opt) else {
+        return Ok(());
+    };
+    let current = Sys::get_rlimit(*rlimit)
+        .map_err(|err| format!("{desc}: cannot get limit: {}", crate::error_reason(&err)))?;
+    let new = match value {
+        "unlimited" => RLIM_INFINITY,
+        "hard" => current.max,
+        "soft" => current.current,
+        _ => value
+            .parse::<u64>()
+            .ok()
+            .and_then(|val| val.checked_mul(*scale))
+            .ok_or_else(|| format!("{value}: invalid number"))?,
+    };
+    let (set_soft, set_hard) = if hard || soft {
+        (soft, hard)
+    } else {
+        (true, true)
+    };
+    let vals = RLimitVals {
+        current: if set_soft { new } else { current.current },
+        max: if set_hard { new } else { current.max },
+    };
+    Sys::set_rlimit(*rlimit, vals)
+        .map_err(|err| format!("{desc}: cannot modify limit: {}", crate::error_reason(&err)))
 }
 
-fn ulimit<I>(args: I, _jobs: &mut Jobs) -> i32
-where
-    I: Iterator<Item = OsString>,
-{
-    let mut args_flags = HashSet::new();
-    let mut limit = None;
+/// ulimit [-SHa] [-bcdefiklmnqrstuvxPRT] [limit], as in bash.
+///
+/// With no resource option it works on -f (file size).  Showing a limit shows the soft limit
+/// unless -H is given.
+fn ulimit(args: Vec<OsString>) -> i32 {
+    const USAGE: &str = "ulimit: usage: ulimit [-SHabcdefiklmnqrstuvxPRT] [limit]";
+    let mut hard = false;
+    let mut soft = false;
+    let mut all = false;
+    let mut resources: Vec<char> = Vec::new();
+    let mut value: Option<String> = None;
     for arg in args {
-        if arg.to_string_lossy().starts_with('-') {
-            if let Err(err) = set_arg_flags(
-                &mut args_flags,
-                "SHabcdefiklmnpqrstuvxPT",
-                arg.to_string_lossy(),
-            ) {
-                eprintln!("ulimit: {err}");
-                eprintln!("ulimit: usage: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]");
-                return 1;
-            }
-        } else if limit.is_none() {
-            limit = Some(arg.to_string_lossy().to_string());
-        } else {
-            eprintln!("ulimit: invalid parameters");
-            eprintln!("ulimit: usage: ulimit [-SHabcdefiklmnpqrstuvxPT] [limit]");
-            return 1;
-        }
-    }
-    let limits = match ulimit_parm_list(&args_flags) {
-        Ok(limits) => limits,
-        Err(err) => {
-            eprintln!("ulimit: {err}");
-            eprintln!("ulimit: usage: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]");
-            return 1;
-        }
-    };
-    if let Some(limit) = limit {
-        let limit = match limit.as_ref() {
-            "unlimited" => u64::MAX,
-            _ => match limit.parse() {
-                Ok(limit) => limit,
-                Err(_err) => {
-                    eprintln!("ulimit: invalid limit");
-                    return 1;
-                }
-            },
-        };
-        let vals = RLimitVals {
-            current: limit,
-            max: limit,
-        };
-        for l in limits {
-            if let Err(err) = Sys::set_rlimit(l, vals) {
-                eprintln!("ulimit: {err}");
-                return 1;
-            }
-        }
-    } else {
-        for l in limits {
-            match Sys::get_rlimit(l) {
-                Ok(lim) => {
-                    match (lim.current, lim.max) {
-                        (u64::MAX, u64::MAX) => println!("unlimited"),
-                        (u64::MAX, max) => println!("unlimited/{max}"), // WTF...
-                        (current, u64::MAX) => println!("{current}/unlimited"),
-                        (current, max) if current == max => println!("{current}"),
-                        (current, max) => println!("{current}/{max}"),
+        let arg = arg.to_string_lossy().to_string();
+        match arg.strip_prefix('-') {
+            Some(opts) if !opts.is_empty() && value.is_none() => {
+                for opt in opts.chars() {
+                    match opt {
+                        'H' => hard = true,
+                        'S' => soft = true,
+                        'a' => all = true,
+                        _ if limit_info(opt).is_some() => {
+                            if !resources.contains(&opt) {
+                                resources.push(opt);
+                            }
+                        }
+                        _ => {
+                            builtin_error("ulimit", format!("-{opt}: invalid option"));
+                            eprintln!("{USAGE}");
+                            return 2;
+                        }
                     }
                 }
-                Err(err) => eprintln!("ulimit: {err}"),
+            }
+            _ if value.is_none() => value = Some(arg),
+            _ => {
+                builtin_error("ulimit", "too many arguments");
+                eprintln!("{USAGE}");
+                return 2;
             }
         }
     }
-    0
+    if all {
+        for (opt, ..) in LIMITS {
+            // Leave out the limits this platform does not have.
+            if let Err(err) = print_limit(*opt, hard, true)
+                && err.kind() != io::ErrorKind::Unsupported
+            {
+                builtin_error("ulimit", crate::error_reason(&err));
+            }
+        }
+        return 0;
+    }
+    if resources.is_empty() {
+        resources.push('f');
+    }
+    let mut status = 0;
+    match value {
+        None => {
+            let describe = resources.len() > 1;
+            for opt in resources {
+                if let Err(err) = print_limit(opt, hard, describe) {
+                    builtin_error("ulimit", crate::error_reason(&err));
+                    status = 1;
+                }
+            }
+        }
+        Some(value) => {
+            for opt in resources {
+                if let Err(err) = set_limit(opt, &value, hard, soft) {
+                    builtin_error("ulimit", err);
+                    status = 1;
+                }
+            }
+        }
+    }
+    status
 }
 
-pub fn cd(arg: Option<PathBuf>) -> i32 {
-    let home: OsString = match env::var_os("HOME") {
-        Some(val) => val,
-        None => "/".into(),
-    };
-    let old_dir: OsString = match env::var_os("OLDPWD") {
-        Some(val) => val,
-        None => home.clone(),
-    };
-    let new_dir: PathBuf = match arg {
-        Some(arg) => arg,
-        None => home.into(),
-    };
-    let new_dir = if new_dir.as_os_str() == "-" {
-        old_dir.into()
-    } else {
-        new_dir
-    };
-    let new_dir = cd_expand_all_dots(new_dir);
-    let root = Path::new(&new_dir);
-    if let Ok(oldpwd) = env::current_dir() {
-        unsafe {
-            env::set_var("OLDPWD", oldpwd);
+/// The current directory as the user sees it: $PWD if it names the current directory (it keeps
+/// the symbolic links the user went through), otherwise the physical directory.  Use it to set
+/// $PWD when the shell starts, as sh does.
+pub fn logical_pwd() -> Option<PathBuf> {
+    if let Some(pwd) = env::var_os("PWD").map(PathBuf::from)
+        && pwd.is_absolute()
+        && let (Ok(pwd_meta), Ok(dot_meta)) = (std::fs::metadata(&pwd), std::fs::metadata("."))
+        && pwd_meta.dev() == dot_meta.dev()
+        && pwd_meta.ino() == dot_meta.ino()
+    {
+        return Some(pwd);
+    }
+    env::current_dir().ok()
+}
+
+/// Remove `.` and `..` from an absolute path as text (`..` removes the name before it), the way
+/// sh's `cd -L` does.
+fn normalize_logical(path: &Path) -> PathBuf {
+    let mut new_path = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                new_path.pop();
+            }
+            _ => new_path.push(component),
         }
     }
-    if let Err(e) = env::set_current_dir(root) {
-        eprintln!("cd: Error changing to {}, {}", root.display(), e);
-        -1
-    } else {
-        match env::current_dir() {
-            Ok(dir) => unsafe { env::set_var("PWD", dir) },
-            Err(err) => eprintln!("cd: error setting PWD: {err}"),
+    new_path
+}
+
+/// cd [-L|-P] [dir], as in bash.
+///
+/// With no dir, go to $HOME.  `cd -` goes to $OLDPWD and prints it.  -L (the default) keeps
+/// symbolic links in $PWD, so `cd ..` goes back up the path that was used to get here; -P uses
+/// the physical directory.  `...` is a slosh extension for `../..` (each extra dot goes up one
+/// more directory).
+pub fn cd(args: Vec<OsString>) -> i32 {
+    let mut physical = false;
+    let mut options_done = false;
+    let mut dir: Option<OsString> = None;
+    for arg in args {
+        if !options_done && dir.is_none() {
+            match arg.to_str() {
+                Some("-L") => {
+                    physical = false;
+                    continue;
+                }
+                Some("-P") => {
+                    physical = true;
+                    continue;
+                }
+                Some("--") => {
+                    options_done = true;
+                    continue;
+                }
+                _ => {}
+            }
         }
-        0
+        if dir.is_some() {
+            builtin_error("cd", "too many arguments");
+            return 1;
+        }
+        dir = Some(arg);
     }
+    let print_dir = dir.as_deref() == Some(OsStr::new("-"));
+    let target: PathBuf = match dir {
+        None => match env::var_os("HOME") {
+            Some(home) if !home.is_empty() => home.into(),
+            _ => {
+                builtin_error("cd", "HOME not set");
+                return 1;
+            }
+        },
+        Some(dir) if dir == "-" => match env::var_os("OLDPWD") {
+            Some(old) if !old.is_empty() => old.into(),
+            _ => {
+                builtin_error("cd", "OLDPWD not set");
+                return 1;
+            }
+        },
+        // bash treats cd "" as staying in the current directory.
+        Some(dir) if dir.is_empty() => ".".into(),
+        Some(dir) => cd_expand_all_dots(dir.into()),
+    };
+    let old_pwd = logical_pwd();
+    let mut new_pwd = None;
+    let mut result = Err(io::Error::from(io::ErrorKind::NotFound));
+    if !physical {
+        let full = match &old_pwd {
+            Some(pwd) => pwd.join(&target),
+            None => target.clone(),
+        };
+        if full.is_absolute() {
+            let logical = normalize_logical(&full);
+            result = env::set_current_dir(&logical);
+            if result.is_ok() {
+                new_pwd = Some(logical);
+            }
+        }
+    }
+    if result.is_err() {
+        // -P, or the logical path does not work (bash then tries the path as given).
+        let first_err = result.err();
+        result = env::set_current_dir(&target).map_err(|err| first_err.unwrap_or(err));
+    }
+    if let Err(err) = result {
+        builtin_error(
+            "cd",
+            format!("{}: {}", target.display(), crate::error_reason(&err)),
+        );
+        return 1;
+    }
+    let new_pwd = new_pwd.or_else(|| env::current_dir().ok());
+    unsafe {
+        if let Some(old_pwd) = old_pwd {
+            env::set_var("OLDPWD", old_pwd);
+        }
+        if let Some(new_pwd) = &new_pwd {
+            env::set_var("PWD", new_pwd);
+        }
+    }
+    if print_dir && let Some(new_pwd) = new_pwd {
+        println!("{}", new_pwd.display());
+    }
+    0
 }
 
 /// If path start with HOME then replace with ~.
@@ -206,21 +388,120 @@ fn cd_expand_all_dots(cd: PathBuf) -> PathBuf {
     }
 }
 
-fn export(key: OsString, val: OsString) -> i32 {
-    let key_str = key.to_string_lossy();
-    if key.is_empty() || key_str.contains('=') || key_str.contains('\0') {
-        eprintln!("export: Invalid key");
-        return 1;
+/// Print the exported variables so sh can read them back: export NAME='value'.
+fn print_exports() {
+    let mut vars: Vec<(String, String)> = env::vars_os()
+        .map(|(name, val)| {
+            (
+                name.to_string_lossy().to_string(),
+                val.to_string_lossy().to_string(),
+            )
+        })
+        .filter(|(name, _)| is_var_name(name))
+        .collect();
+    vars.sort();
+    for (name, val) in vars {
+        println!("export {name}={}", sh_quote(&val));
     }
-    let val_str = val.to_string_lossy();
-    if val_str.contains('\0') {
-        eprintln!("export: Invalid val (contains NUL character ('\\0')'");
-        return 1;
+}
+
+/// export [-p] [NAME[=value]...], as in sh.
+///
+/// NAME=value sets and exports NAME.  NAME alone exports an existing shell variable.  With no
+/// names (or -p) print the exported variables.
+fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut status = 0;
+    let mut names = 0;
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg.as_bytes().starts_with(b"-") {
+            if arg != "-p" {
+                builtin_error(
+                    "export",
+                    format!("{}: invalid option", arg.to_string_lossy()),
+                );
+                eprintln!("export: usage: export [-p] [name[=value] ...]");
+                return 2;
+            }
+            continue;
+        }
+        options = false;
+        names += 1;
+        let (name, value) = match split_assignment(&arg) {
+            Some((name, value)) => (name, Some(value.to_os_string())),
+            None => (arg.as_os_str(), None),
+        };
+        if !name.to_str().is_some_and(is_var_name) {
+            builtin_error(
+                "export",
+                format!("`{}': not a valid identifier", arg.to_string_lossy()),
+            );
+            status = 1;
+            continue;
+        }
+        // Once exported it lives in the environment, not with the shell variables.
+        let local = jobs.remove_local_var(name);
+        if let Some(value) = value.or(local) {
+            if value.as_bytes().contains(&0) {
+                builtin_error("export", "a value can not contain a NUL byte");
+                status = 1;
+                continue;
+            }
+            unsafe { env::set_var(name, value) }
+        }
     }
-    unsafe {
-        env::set_var(key, val);
+    if names == 0 {
+        print_exports();
     }
-    0
+    status
+}
+
+/// unset [-v|-f] NAME..., as in sh.  -f (functions) is accepted, but there are no functions yet.
+fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut status = 0;
+    let mut functions = false;
+    let mut options_done = false;
+    for arg in args {
+        if !options_done {
+            match arg.to_str() {
+                Some("-v") => {
+                    functions = false;
+                    continue;
+                }
+                Some("-f") => {
+                    functions = true;
+                    continue;
+                }
+                Some("--") => {
+                    options_done = true;
+                    continue;
+                }
+                Some(opt) if opt.starts_with('-') => {
+                    builtin_error("unset", format!("{opt}: invalid option"));
+                    eprintln!("unset: usage: unset [-f] [-v] [name ...]");
+                    return 2;
+                }
+                _ => options_done = true,
+            }
+        }
+        if !arg.to_str().is_some_and(is_var_name) {
+            builtin_error(
+                "unset",
+                format!("`{}': not a valid identifier", arg.to_string_lossy()),
+            );
+            status = 1;
+        } else if !functions {
+            jobs.remove_local_var(&arg);
+            unsafe {
+                env::remove_var(&arg);
+            }
+        }
+    }
+    status
 }
 
 fn umask(mask_str: Option<OsString>) -> i32 {
@@ -257,15 +538,14 @@ fn umask(mask_str: Option<OsString>) -> i32 {
     }
 }
 
+/// Set a shell variable (NAME=value).  If NAME is already exported, the exported value changes.
 fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
-    let key_str = key.to_string_lossy();
-    if key.is_empty() || key_str.contains('=') || key_str.contains('\0') {
-        eprintln!("export: Invalid key");
-        return 1;
-    }
-    let val_str = val.to_string_lossy();
-    if val_str.contains('\0') {
-        eprintln!("export: Invalid val (contains NUL character ('\\0')'");
+    if val.as_bytes().contains(&0) {
+        eprintln!(
+            "{}: {}: a value can not contain a NUL byte",
+            crate::shell_name(),
+            key.to_string_lossy()
+        );
         return 1;
     }
     if env::var_os(&key).is_some() {
@@ -278,151 +558,445 @@ fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
     0
 }
 
-fn alias<I>(args: I, jobs: &mut Jobs) -> i32
-where
-    I: Iterator<Item = OsString>,
-{
+/// alias [NAME[=value]...], as in sh.
+///
+/// NAME=value defines an alias (the value is everything after the first '=').  NAME alone
+/// prints the alias.  With no arguments (or -p) print every alias.
+fn alias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
-    let mut empty = true;
-    let mut args = args.map(|a| a.to_string_lossy().to_string());
-    while let Some(a) = args.next() {
-        empty = false;
-        if a.contains('=') {
-            let mut key_val = a.split('=');
-            if let (Some(key), val, None) = (key_val.next(), key_val.next(), key_val.next()) {
-                let val = if let Some(val) = val {
-                    if val.is_empty() {
-                        args.next().unwrap_or_default()
-                    } else {
-                        val.to_string()
-                    }
-                } else {
-                    args.next().unwrap_or_default()
-                };
-                if let Err(e) = jobs.add_alias(key.to_string(), val) {
-                    eprintln!("alias: error setting {key}: {e}");
-                    status = 1;
-                }
-            } else {
-                eprintln!("alias: invalid arg {a}, use ALIAS_NAME=\"command\"");
+    let mut names = 0;
+    for arg in args {
+        let arg = arg.to_string_lossy().to_string();
+        if names == 0 && arg == "-p" {
+            continue;
+        }
+        names += 1;
+        match arg.split_once('=') {
+            Some(("", _)) => {
+                builtin_error("alias", format!("`{arg}': invalid alias name"));
                 status = 1;
             }
-        } else {
-            jobs.print_alias(a.to_string());
+            Some((name, value)) => {
+                if let Err(err) = jobs.add_alias(name.to_string(), value.to_string()) {
+                    builtin_error("alias", format!("{name}: {err}"));
+                    status = 1;
+                }
+            }
+            None => {
+                if !jobs.print_alias(&arg) {
+                    builtin_error("alias", format!("{arg}: not found"));
+                    status = 1;
+                }
+            }
         }
     }
-    if empty {
+    if names == 0 {
         jobs.print_all_alias();
     }
     status
 }
 
-fn unalias<I>(args: I, jobs: &mut Jobs) -> i32
-where
-    I: Iterator<Item = OsString>,
-{
+/// unalias [-a] NAME..., as in sh.
+fn unalias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut status = 0;
     for arg in args {
         let arg = arg.to_string_lossy();
         if arg == "-a" {
             jobs.clear_aliases();
         } else if jobs.remove_alias(&arg).is_none() {
-            eprintln!("not found {}", arg);
+            builtin_error("unalias", format!("{arg}: not found"));
+            status = 1;
         }
     }
-    0
+    status
+}
+
+/// Turn the arguments into strings (job specs and options are always text).
+fn lossy_args(args: Vec<OsString>) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect()
+}
+
+/// fg [job], as in bash: continue the job (the current one by default) in the foreground and
+/// wait for it.  Returns its exit status.
+fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    if !jobs.interactive() {
+        builtin_error("fg", "no job control");
+        return 1;
+    }
+    let args = lossy_args(args);
+    let spec = match args.as_slice() {
+        [] => "%+",
+        [spec] => spec.as_str(),
+        _ => {
+            builtin_error("fg", "too many arguments");
+            return 2;
+        }
+    };
+    jobs.update_jobs();
+    let id = match jobs.find_job(spec) {
+        Ok(id) => id,
+        Err(err) => {
+            builtin_error("fg", err);
+            return 1;
+        }
+    };
+    let Some(mut job) = jobs.take_job(id) else {
+        builtin_error("fg", format!("{spec}: no such job"));
+        return 1;
+    };
+    if job.all_finished() {
+        // It ended before it could be brought back.
+        return job.exit_status();
+    }
+    println!("{}", job.command());
+    let term_settings = jobs.term_settings().clone();
+    let status = match Sys::foreground_job(&mut job, &term_settings) {
+        Ok(status) => status,
+        Err(err) => {
+            builtin_error("fg", crate::error_reason(&err));
+            jobs.restore_terminal();
+            jobs.push_job(job);
+            return 1;
+        }
+    };
+    if job.status() == JobStatus::Stopped {
+        let id = jobs.push_job(job);
+        eprintln!();
+        jobs.report_job(id);
+    }
+    status
+}
+
+/// bg [job...], as in bash: continue stopped jobs (the current one by default) in the
+/// background.
+fn bg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    if !jobs.interactive() {
+        builtin_error("bg", "no job control");
+        return 1;
+    }
+    let mut specs = lossy_args(args);
+    if specs.is_empty() {
+        specs.push("%+".to_string());
+    }
+    jobs.update_jobs();
+    let mut status = 0;
+    for spec in specs {
+        let id = match jobs.find_job(&spec) {
+            Ok(id) => id,
+            Err(err) => {
+                builtin_error("bg", err);
+                status = 1;
+                continue;
+            }
+        };
+        let Some(job) = jobs.get_job_mut(id) else {
+            continue;
+        };
+        if job.status() == JobStatus::Running {
+            builtin_error("bg", format!("job {id} already in background"));
+            continue;
+        }
+        if let Err(err) = Sys::background_job(job) {
+            builtin_error("bg", crate::error_reason(&err));
+            status = 1;
+            continue;
+        }
+        let command = job.command();
+        println!("[{id}]+ {command} &");
+    }
+    status
+}
+
+/// jobs [-lp] [job...], as in bash: list the jobs.
+fn jobs_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut long = false;
+    let mut pids_only = false;
+    let mut specs = Vec::new();
+    for arg in lossy_args(args) {
+        match arg.strip_prefix('-') {
+            Some(opts) if !opts.is_empty() && specs.is_empty() => {
+                for opt in opts.chars() {
+                    match opt {
+                        'l' => long = true,
+                        'p' => pids_only = true,
+                        _ => {
+                            builtin_error("jobs", format!("-{opt}: invalid option"));
+                            eprintln!("jobs: usage: jobs [-lp] [jobspec ...]");
+                            return 2;
+                        }
+                    }
+                }
+            }
+            _ => specs.push(arg),
+        }
+    }
+    jobs.update_jobs();
+    let mut status = 0;
+    let ids = if specs.is_empty() {
+        jobs.job_ids()
+    } else {
+        let mut ids = Vec::new();
+        for spec in specs {
+            match jobs.find_job(&spec) {
+                Ok(id) => ids.push(id),
+                Err(err) => {
+                    builtin_error("jobs", err);
+                    status = 1;
+                }
+            }
+        }
+        ids
+    };
+    jobs.print_jobs(&ids, long, pids_only);
+    status
+}
+
+/// wait [pid|job...], as in sh: wait for the given jobs (every job by default).  Returns the
+/// status of the last one waited for (0 with no arguments), 127 for an unknown pid or job, or
+/// 130 if interrupted.
+fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    jobs.update_jobs();
+    let args = lossy_args(args);
+    let mut status = 0;
+    let mut targets = Vec::new();
+    if args.is_empty() {
+        targets = jobs.job_ids();
+    }
+    for arg in &args {
+        let target = if arg.starts_with('%') {
+            jobs.find_job(arg)
+        } else {
+            match arg.parse::<i32>() {
+                Ok(pid) => jobs
+                    .job_for_pid(Sys::pid_from_raw(pid))
+                    .ok_or_else(|| format!("pid {pid} is not a child of this shell")),
+                Err(_) => Err(format!("`{arg}': not a pid or valid job spec")),
+            }
+        };
+        match target {
+            Ok(id) => targets.push(id),
+            Err(err) => {
+                builtin_error("wait", err);
+                status = 127;
+            }
+        }
+    }
+    for id in targets {
+        let Some(mut job) = jobs.take_job(id) else {
+            continue;
+        };
+        if job.all_finished() {
+            status = job.exit_status();
+            continue;
+        }
+        match Sys::wait_job_interruptible(&mut job) {
+            Some(job_status) => {
+                status = job_status;
+                if job.status() == JobStatus::Stopped {
+                    jobs.push_job(job);
+                }
+            }
+            None => {
+                // Interrupted (SIGINT); the job keeps running.
+                jobs.push_job(job);
+                return 130;
+            }
+        }
+    }
+    if args.is_empty() { 0 } else { status }
+}
+
+/// Print the signal names for `kill -l`, as bash does (` 1) SIGHUP` in columns).
+fn print_signal_names() {
+    let names = Sys::signal_names();
+    for row in names.chunks(5) {
+        let line: Vec<String> = row
+            .iter()
+            .map(|(num, name)| format!("{num:>2}) SIG{name:<10}"))
+            .collect();
+        println!("{}", line.join("\t").trim_end());
+    }
+}
+
+/// kill [-s SIG | -n NUM | -SIG] pid|job...  or  kill -l [status], as in bash.  A job is
+/// signalled as a whole (its process group); a stopped job is also continued so it gets the
+/// signal.
+fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    const USAGE: &str = "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]";
+    let args = lossy_args(args);
+    let mut signal = Sys::signal_number("TERM").unwrap_or(15);
+    let mut rest = args.as_slice();
+    match rest {
+        [] => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+        [opt, more @ ..] if opt == "-l" || opt == "-L" => {
+            if more.is_empty() {
+                print_signal_names();
+                return 0;
+            }
+            let mut status = 0;
+            for spec in more {
+                // A number is a signal number or an exit status (128 + signal).
+                let num = spec
+                    .parse::<i32>()
+                    .map(|n| if n > 128 { n - 128 } else { n });
+                match num {
+                    Ok(num) => match Sys::signal_names().iter().find(|(n, _)| *n == num) {
+                        Some((_, name)) => println!("{name}"),
+                        None => {
+                            builtin_error("kill", format!("{spec}: invalid signal specification"));
+                            status = 1;
+                        }
+                    },
+                    Err(_) => match Sys::signal_number(spec) {
+                        Some(num) => println!("{num}"),
+                        None => {
+                            builtin_error("kill", format!("{spec}: invalid signal specification"));
+                            status = 1;
+                        }
+                    },
+                }
+            }
+            return status;
+        }
+        [opt, sig, more @ ..] if opt == "-s" || opt == "-n" => {
+            match Sys::signal_number(sig) {
+                Some(num) => signal = num,
+                None => {
+                    builtin_error("kill", format!("{sig}: invalid signal specification"));
+                    return 1;
+                }
+            }
+            rest = more;
+        }
+        [opt, more @ ..] if opt == "--" => rest = more,
+        // -9 and -KILL are signals (a negative pid, a process group, needs -- first).
+        [opt, more @ ..] if opt.len() > 1 && opt.starts_with('-') => {
+            match Sys::signal_number(&opt[1..]) {
+                Some(num) => signal = num,
+                None => {
+                    builtin_error(
+                        "kill",
+                        format!("{}: invalid signal specification", &opt[1..]),
+                    );
+                    return 1;
+                }
+            }
+            rest = more;
+        }
+        _ => {}
+    }
+    if let [opt, more @ ..] = rest
+        && opt == "--"
+    {
+        rest = more;
+    }
+    if rest.is_empty() {
+        eprintln!("{USAGE}");
+        return 2;
+    }
+    let cont = Sys::signal_number("CONT").unwrap_or(0);
+    let mut status = 0;
+    for target in rest {
+        let result = if target.starts_with('%') {
+            jobs.update_jobs();
+            match jobs.find_job(target) {
+                Ok(id) => match jobs.get_job_mut(id) {
+                    Some(job) => {
+                        let stopped = job.status() == JobStatus::Stopped;
+                        let pids: Vec<i32> = if job.interactive() {
+                            vec![-i32::from(job.pgid())]
+                        } else {
+                            job.pids()
+                                .iter()
+                                .filter(|proc| !proc.finished())
+                                .map(|proc| i32::from(proc.pid()))
+                                .collect()
+                        };
+                        let mut result = Ok(());
+                        for pid in pids {
+                            result = result.and(Sys::send_signal(pid, signal));
+                            if stopped && signal != cont {
+                                let _ = Sys::send_signal(pid, cont);
+                            }
+                        }
+                        result.map_err(|err| format!("{target}: {}", crate::error_reason(&err)))
+                    }
+                    None => Err(format!("{target}: no such job")),
+                },
+                Err(err) => Err(err),
+            }
+        } else {
+            match target.parse::<i32>() {
+                Ok(pid) => Sys::send_signal(pid, signal)
+                    .map_err(|err| format!("({pid}) - {}", crate::error_reason(&err))),
+                Err(_) => Err(format!("{target}: arguments must be process or job IDs")),
+            }
+        };
+        if let Err(err) = result {
+            builtin_error("kill", err);
+            status = 1;
+        }
+    }
+    status
 }
 
 pub fn run_builtin<'arg, I>(command: &OsStr, args: &mut I, jobs: &mut Jobs) -> Option<i32>
 where
     I: Iterator<Item = &'arg Arg>,
 {
-    let mut args = args.map(|v| v.resolve_arg(jobs).unwrap_or_default());
     let command_str = command.to_string_lossy();
+    // Arguments are resolved only once it is known that this is a builtin: resolving runs
+    // command substitutions, and for an external command they run again when it runs.
+    let raw_args: Vec<&Arg> = args.collect();
+    if let Some((name, value)) = split_assignment(command)
+        && name.to_str().is_some_and(is_var_name)
+    {
+        // NAME=value on its own sets a shell variable.
+        return match raw_args.as_slice() {
+            [] => Some(set_var(jobs, name.into(), value.into())),
+            // `NAME= word` sets NAME to word.  sh instead runs word with NAME set to empty in
+            // its environment; that comes with prefix assignments in the new parser.
+            [word] if value.is_empty() => {
+                let word = word.resolve_arg(jobs).unwrap_or_default();
+                Some(set_var(jobs, name.into(), word))
+            }
+            _ => None,
+        };
+    }
+    let mut args = raw_args
+        .into_iter()
+        .map(|v| v.resolve_arg(jobs).unwrap_or_default());
     // TODO #247 how can we document builtins?
     let status = match &*command_str {
-        "cd" => {
-            let arg = args.next();
-            if args.next().is_none() {
-                cd(arg.map(|s| s.into()))
-            } else {
-                eprintln!("cd: too many arguments!");
-                1
-            }
-        }
+        "cd" => cd(args.collect()),
         "fg" => {
-            if let Some(arg) = args.next() {
-                if args.next().is_none() {
-                    if let Some(Ok(job_num)) = arg.to_str().map(|s| s.parse()) {
-                        jobs.foreground_job(job_num);
-                    }
-                    0
-                } else {
-                    eprintln!("fg: takes one argument!");
-                    1
-                }
-            } else {
-                eprintln!("fg: takes one argument!");
-                1
-            }
+            let args = args.collect();
+            fg(args, jobs)
         }
         "bg" => {
-            if let Some(arg) = args.next() {
-                if args.next().is_none() {
-                    if let Some(Ok(job_num)) = arg.to_str().map(|s| s.parse()) {
-                        jobs.background_job(job_num);
-                    }
-                    0
-                } else {
-                    eprintln!("fg: takes one argument!");
-                    1
-                }
-            } else {
-                eprintln!("fg: takes one argument!");
-                1
-            }
+            let args = args.collect();
+            bg(args, jobs)
         }
         "jobs" => {
-            if args.next().is_some() {
-                eprintln!("jobs: too many arguments!");
-                1
-            } else {
-                println!("{jobs}");
-                0
-            }
+            let args = args.collect();
+            jobs_builtin(args, jobs)
+        }
+        "wait" => {
+            let args = args.collect();
+            wait(args, jobs)
+        }
+        "kill" => {
+            let args = args.collect();
+            kill(args, jobs)
         }
         "export" => {
-            fn split_export<S: AsRef<str>>(arg: S) -> i32 {
-                let arg = arg.as_ref();
-                let mut key_val = arg.splitn(2, '=');
-                if let (Some(key), Some(val)) = (key_val.next(), key_val.next()) {
-                    export(key.into(), val.into())
-                } else {
-                    eprintln!("export: VAR_NAME=VALUE");
-                    1
-                }
-            }
-            let ceq: OsString = "=".into();
-            match (args.next(), args.next(), args.next(), args.next()) {
-                (Some(arg), None, None, None) => {
-                    if arg.to_string_lossy().contains('=') {
-                        split_export(arg.to_string_lossy())
-                    } else {
-                        if let Some(val) = jobs.remove_local_var(&arg) {
-                            unsafe { env::set_var(arg, val) }
-                        }
-                        0
-                    }
-                }
-                (Some(arg1), Some(arg2), None, None) => {
-                    let arg = arg1.to_string_lossy() + arg2.to_string_lossy();
-                    split_export(arg)
-                }
-                (Some(arg), Some(eq), Some(val), None) if eq == ceq => export(arg, val),
-                _ => {
-                    eprintln!("export: VAR_NAME=VALUE");
-                    1
-                }
-            }
+            let args = args.collect();
+            export(args, jobs)
         }
         "umask" => match (args.next(), args.next()) {
             (arg, None) => umask(arg),
@@ -431,57 +1005,48 @@ where
                 1
             }
         },
-        "unset" => match (args.next(), args.next()) {
-            (Some(key), None) => {
-                let key_str = key.to_string_lossy();
-                if key.is_empty() || key_str.contains('=') || key_str.contains('\x00') {
-                    eprintln!("unset: Invalid key");
-                    1
-                } else {
-                    jobs.remove_local_var(&key);
-                    unsafe {
-                        env::remove_var(key);
-                    }
-                    0
-                }
-            }
-            _ => {
-                eprintln!("unset: VAR_NAME");
-                1
-            }
-        },
+        "unset" => {
+            let args = args.collect();
+            unset(args, jobs)
+        }
         "alias" => {
-            let args: Vec<OsString> = args.collect();
-            alias(args.into_iter(), jobs)
+            let args = args.collect();
+            alias(args, jobs)
         }
         "unalias" => {
-            let args: Vec<OsString> = args.collect();
-            unalias(args.into_iter(), jobs)
+            let args = args.collect();
+            unalias(args, jobs)
         }
-        "ulimit" => {
-            let args: Vec<OsString> = args.collect();
-            ulimit(args.into_iter(), jobs)
-        }
-        // Check for VAR_NAME=val before returning.
-        _ => match (args.next(), args.next()) {
-            (None, None) if command_str.contains('=') => {
-                let mut key_val = command_str.split('=');
-                if let (Some(key), Some(val), None) =
-                    (key_val.next(), key_val.next(), key_val.next())
-                {
-                    set_var(jobs, key.into(), val.into())
-                } else {
-                    return None;
-                }
-            }
-            (Some(val), None) if command_str.ends_with('=') => {
-                let key = command_str.strip_suffix('=')?;
-                set_var(jobs, key.into(), val)
-            }
-            _ => return None,
-        },
+        "ulimit" => ulimit(args.collect()),
+        _ => return None,
     };
     Some(status)
+}
+
+/// The names of the shell's built-in commands (the ones run_builtin runs).
+pub const BUILTIN_NAMES: &[&str] = &[
+    "alias", "bg", "cd", "export", "fg", "jobs", "kill", "ulimit", "umask", "unalias", "unset",
+    "wait",
+];
+
+/// True if name would run something as a command: a built-in, a path to an executable file,
+/// or an executable file in a $PATH directory.  (Aliases are not checked.)
+pub fn is_command(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &std::path::Path| {
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if name.is_empty() {
+        false
+    } else if BUILTIN_NAMES.contains(&name) {
+        true
+    } else if name.contains('/') {
+        executable(std::path::Path::new(name))
+    } else {
+        env::var_os("PATH")
+            .is_some_and(|paths| env::split_paths(&paths).any(|dir| executable(&dir.join(name))))
+    }
 }
 
 /// Takes a PathBuf, if it contains ~ then replaces it with HOME and returns the new PathBuf, else
@@ -515,5 +1080,42 @@ pub fn expand_tilde(path: PathBuf) -> PathBuf {
         }
     } else {
         path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn var_names() {
+        assert!(is_var_name("A"));
+        assert!(is_var_name("_a1"));
+        assert!(!is_var_name(""));
+        assert!(!is_var_name("1a"));
+        assert!(!is_var_name("a-b"));
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(sh_quote("ls -d"), "'ls -d'");
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn assignments() {
+        let (name, value) = split_assignment(OsStr::new("A=b=c")).unwrap();
+        assert_eq!(name, "A");
+        assert_eq!(value, "b=c");
+        assert!(split_assignment(OsStr::new("abc")).is_none());
+    }
+
+    #[test]
+    fn logical_paths() {
+        assert_eq!(
+            normalize_logical(Path::new("/a/b/../c/./d/..")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(normalize_logical(Path::new("/../..")), PathBuf::from("/"));
     }
 }

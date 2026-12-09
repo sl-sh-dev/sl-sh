@@ -1,0 +1,76 @@
+#### define and call a function
+f() { echo in f; }
+f
+## slosh-fails: Phase 4: functions
+## stdout: in f
+
+#### function arguments
+f() { echo "$1-$2" $#; }
+f a b
+## slosh-fails: Phase 4: functions
+## stdout: a-b 2
+
+#### function return status
+f() { return 3; }
+f
+echo $?
+## slosh-fails: Phase 4: functions
+## stdout: 3
+
+#### function sees and sets globals
+x=1
+f() { x=2; }
+f
+echo $x
+## slosh-fails: Phase 4: functions
+## stdout: 2
+
+#### function keeps the caller's positional parameters
+set -- outer
+f() { echo $1; }
+f inner
+echo $1
+## slosh-fails: Phase 4: functions
+## stdout:
+inner
+outer
+
+#### recursive function
+count() { if [ $1 -gt 0 ]; then echo $1; count $(($1 - 1)); fi; }
+count 3
+## slosh-fails: Phase 4: functions
+## stdout:
+3
+2
+1
+
+#### function on several lines
+f()
+{
+  echo multi
+}
+f
+## slosh-fails: Phase 4: functions
+## stdout: multi
+
+#### function output into a pipe
+f() { echo b; echo a; }
+f | sort
+## slosh-fails: Phase 4: functions
+## stdout:
+a
+b
+
+#### function with a redirect
+f() { echo redirected; } > out
+f
+cat out
+## slosh-fails: Phase 4: functions
+## stdout: redirected
+
+#### unset a function
+f() { echo f; }
+unset -f f
+f
+## status: 127
+## stderr: nonempty

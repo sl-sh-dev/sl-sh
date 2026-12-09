@@ -1,0 +1,167 @@
+#### brace group
+{ echo a; echo b; }
+## slosh-fails: Phase 2: { } group
+## stdout:
+a
+b
+
+#### brace group runs in this shell
+x=1
+{ x=2; }
+echo $x
+## slosh-fails: Phase 2: { } group
+## stdout: 2
+
+#### subshell
+(echo in sub)
+## stdout: in sub
+
+#### subshell does not change this shell
+x=1
+(x=2; cd /)
+echo $x
+## stdout: 1
+
+#### subshell cd does not change the directory
+mkdir d
+(cd d)
+test -d d && echo still here
+## stdout: still here
+
+#### subshell status
+(exit 3)
+## status: 3
+
+#### if then
+if true; then echo yes; fi
+## slosh-fails: Phase 2: if/for
+## stdout: yes
+
+#### if else
+if false; then echo yes; else echo no; fi
+## slosh-fails: Phase 2: if/for
+## stdout: no
+
+#### if elif
+if false; then echo 1; elif true; then echo 2; else echo 3; fi
+## slosh-fails: Phase 2: if/for
+## stdout: 2
+
+#### if on several lines
+if true
+then
+  echo yes
+fi
+## slosh-fails: Phase 2: if/for
+## stdout: yes
+
+#### if with a test
+x=5
+if [ "$x" -gt 3 ]; then echo big; fi
+## slosh-fails: Phase 2: if/for
+## stdout: big
+
+#### if with no branch taken has status 0
+if false; then echo no; fi
+## slosh-fails: Phase 2: if/for
+## status: 0
+
+#### while loop
+i=0
+while [ $i -lt 3 ]; do echo $i; i=$((i + 1)); done
+## slosh-fails: Phase 2: while
+## stdout:
+0
+1
+2
+
+#### until loop
+i=0
+until [ $i -ge 2 ]; do echo $i; i=$((i + 1)); done
+## slosh-fails: Phase 2: until
+## stdout:
+0
+1
+
+#### for loop
+for x in a b c; do echo $x; done
+## slosh-fails: Phase 2: if/for
+## stdout:
+a
+b
+c
+
+#### for loop over a glob
+touch f1 f2
+for f in f*; do echo $f; done
+## slosh-fails: Phase 2: if/for
+## stdout:
+f1
+f2
+
+#### for loop over positional parameters
+set -- p q
+for x; do echo $x; done
+## slosh-fails: Phase 2: if/for
+## stdout:
+p
+q
+
+#### break and continue
+for x in 1 2 3 4; do
+  if [ $x = 2 ]; then continue; fi
+  if [ $x = 4 ]; then break; fi
+  echo $x
+done
+## slosh-fails: Phase 2: for, if, break, continue
+## stdout:
+1
+3
+
+#### case
+x=foo.c
+case $x in
+  *.h) echo header;;
+  *.c) echo source;;
+  *) echo other;;
+esac
+## slosh-fails: Phase 2: case
+## stdout: source
+
+#### case with alternatives
+case b in a|b) echo ab;; esac
+## slosh-fails: Phase 2: case
+## stdout: ab
+
+#### case with no match
+case z in a) echo a;; esac
+echo $?
+## slosh-fails: Phase 2: case
+## stdout: 0
+
+#### nested loops
+for a in 1 2; do for b in x y; do echo $a$b; done; done
+## slosh-fails: Phase 2: for
+## stdout:
+1x
+1y
+2x
+2y
+
+#### loop output into a pipe
+for x in b a; do echo $x; done | sort
+## slosh-fails: Phase 2: for
+## stdout:
+a
+b
+
+#### while read loop
+printf 'one\ntwo\n' | while read line; do echo "got $line"; done
+## slosh-fails: Phase 2: while
+## stdout:
+got one
+got two
+
+#### keywords are only keywords as the first word
+echo if then fi
+## stdout: if then fi

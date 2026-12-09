@@ -1,0 +1,67 @@
+#### star matches files
+touch a.c b.c c.h
+echo *.c
+## stdout: a.c b.c
+
+#### question mark matches one character
+touch a1 a22
+echo a?
+## stdout: a1
+
+#### bracket expression
+touch a1 a2 a3
+echo a[12]
+## stdout: a1 a2
+
+#### negated bracket expression
+touch a1 a2 a3
+echo a[!12]
+## stdout: a3
+
+#### no match leaves the pattern
+echo nomatch*
+## stdout: nomatch*
+
+#### star does not match dotfiles
+touch .hidden shown
+echo *
+## stdout: shown
+
+#### dot pattern matches dotfiles
+touch .hidden shown
+echo .h*
+## stdout: .hidden
+
+#### star does not match a slash
+mkdir d
+touch d/f
+echo *f
+## stdout: *f
+
+#### glob in a subdirectory
+mkdir d
+touch d/x d/y
+echo d/*
+## stdout: d/x d/y
+
+#### glob results are sorted
+touch c b a
+echo *
+## stdout: a b c
+
+#### glob in an argument list
+touch f1 f2
+echo start f* end
+## stdout: start f1 f2 end
+
+#### glob from a variable
+touch f1 f2
+p='f*'
+echo $p
+## stdout: f1 f2
+
+#### quoted variable glob is literal
+touch f1
+p='f*'
+echo "$p"
+## stdout: f*

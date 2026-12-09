@@ -1,0 +1,171 @@
+## slosh-only
+#
+# How slosh decides between Lisp and shell commands (slosh_lib/src/mode.rs).
+
+#### a paren line is Lisp
+(prn (+ 1 2))
+## stdout: 3
+
+#### leading blanks before Lisp
+   (prn :indented)
+## stdout: :indented
+
+#### a non-paren line is a shell command
+echo shell
+## stdout: shell
+
+#### a subshell that is not valid Lisp runs as a shell command
+(cd / && pwd)
+## stdout: /
+
+#### a subshell with a semicolon
+(echo a; echo b)
+## stdout:
+a
+b
+
+#### a mistyped Lisp call explains why it ran as a command
+(prnn 1)
+## status: 127
+## stderr: nonempty
+
+#### do forces Lisp
+(do (prn :forced))
+## stdout: :forced
+
+#### unfinished Lisp is a Lisp error
+(prn 1
+## status: 1
+## stderr: nonempty
+
+#### Lisp and shell lines mixed
+(def x 5)
+echo shell between
+(prn x)
+## stdout:
+5
+shell between
+5
+
+#### a multi-line Lisp form
+(defn add1 (n)
+  (+ n 1))
+(prn (add1 41))
+## stdout:
+#<Lambda>
+42
+
+#### a shell command continued with a backslash
+echo a \
+  b
+## stdout: a b
+
+#### a shell command continued with a pipe
+echo abc |
+  tr a-z A-Z
+## stdout: ABC
+
+#### a shell string over two lines
+echo "two
+lines"
+## stdout:
+two
+lines
+
+#### command substitution at the start is a shell command
+$(echo echo) from-subst
+## stdout: from-subst
+
+#### Lisp sh returns the status
+(prn (sh "false"))
+## stdout: 1
+
+#### Lisp sh in the background returns the pid
+(prn (int? (sh "sleep 0 &")))
+## stdout: true
+
+#### Lisp cd matches the shell cd
+(cd "/")
+pwd
+## stdout:
+true
+/
+
+#### Lisp cd to a missing directory
+(prn (cd "/nonexistent_xyz"))
+## stdout: nil
+## stderr: nonempty
+
+#### Lisp status of the last shell command
+false
+(prn *last-status*)
+## stdout: 1
+# The exit status stays that of the last shell command after Lisp that works.
+## status: 1
+
+#### a non-nil Lisp result is printed
+(+ 1 2)
+## stdout: 3
+
+#### a Lisp error is status 1
+true
+(car 1)
+## status: 1
+## stderr: nonempty
+
+#### exit with a status from Lisp
+(exit 3)
+## status: 3
+
+#### do forces Lisp even when the form does not compile
+(do (car))
+## status: 1
+## stderr: nonempty
+
+#### a special form is always Lisp
+(car)
+## status: 1
+## stderr: nonempty
+
+#### a macro expands once
+(defmacro m () (do (prn :expanded) nil))
+(m)
+## stdout: :expanded
+
+#### a Lisp comment with a paren does not end the form
+(defn f (x) ; returns x)
+  (+ x 1))
+(prn (f 1))
+## stdout:
+#<Lambda>
+2
+
+#### input-mode for colouring
+(prn (input-mode "(cd /tmp && pwd)"))
+(prn (input-mode "(prn 1)"))
+(prn (input-mode "ls -l"))
+## stdout:
+:posix
+:lisp
+:posix
+
+#### only the first form decides
+(prn 1) (nosuch_xyz)
+## stdout: 1
+## status: 1
+## stderr: nonempty
+
+#### a subshell that is valid Lisp runs as Lisp
+(cd "/")
+(prn :still-here)
+pwd
+## stdout:
+true
+:still-here
+/
+
+#### a leading true forces a shell subshell
+true; (cd /)
+case $PWD in /) echo moved;; *) echo stayed;; esac
+## stdout: stayed
+## slosh-fails: Phase 2: case

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString, c_char};
 use std::fmt::{Display, Formatter};
 use std::fs::File;
-use std::io::{self, Error, ErrorKind, Read, Write};
+use std::io::{self, Error, ErrorKind, Read};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
@@ -10,7 +10,7 @@ use std::ptr;
 use std::str::FromStr;
 
 use crate::command_data::{Arg, CommandWithArgs, Run};
-use crate::jobs::{Job, JobStatus, Jobs};
+use crate::jobs::{Job, JobStatus, Jobs, PidStatus};
 pub use crate::platform::unix::umask::mode_t;
 use crate::platform::{FromFileDesc, Platform, RLimit, RLimitVals};
 use crate::run::run_job;
@@ -130,6 +130,7 @@ impl Platform for Sys {
         let pid = unsafe {
             match result {
                 0 => {
+                    reset_child_signals();
                     setup_group_term(UnixPid(unistd::getpid().into()), job);
 
                     let redir_fds = run.get_internal_fds();
@@ -170,12 +171,16 @@ impl Platform for Sys {
             return Err(io::Error::other("no program to execute"));
         };
         let args = command.args_iter();
+        // The child holds the write end of this pipe until it execs (the pipe is close on exec) or
+        // exits.  Reading it to EOF in the parent waits for the child to finish its setup
+        // (process group, terminal), so the parent can't race it.
         let (UnixFileDesc(input), UnixFileDesc(output)) = Sys::anon_pipe()?;
         let result = unsafe { cvt(libc::fork())? };
 
         let pid = unsafe {
             match result {
                 0 => {
+                    reset_child_signals();
                     libc::close(input);
                     jobs.set_no_tty();
                     jobs.set_interactive(false);
@@ -184,15 +189,20 @@ impl Platform for Sys {
                             fds.insert(UnixFileDesc(output));
                             close_extra_fds(&fds);
                         }
-                        Err(err) => send_error_to_parent(output, err), // This call won't return.
+                        Err(err) => {
+                            // Like sh, report a failed redirect from the child and exit 1.
+                            eprintln!("{}: {}", crate::shell_name(), err);
+                            libc::_exit(1);
+                        }
                     }
                     setup_group_term(UnixPid(unistd::getpid().into()), job);
 
-                    let err = exec(&program, args, jobs);
-                    // This call won't return.
-                    // If exec returns then it is an error so can unwrap it...
-                    send_error_to_parent(output, err.unwrap_err());
-                    0
+                    // exec only returns on an error.
+                    let status = match exec(&program, args, jobs) {
+                        Ok(()) => 126,
+                        Err(err) => exec_error_status(&program, &err),
+                    };
+                    libc::_exit(status);
                 }
                 n => n,
             }
@@ -209,145 +219,120 @@ impl Platform for Sys {
                 }
             }
         }
-        let mut bytes = [0; 8];
-
-        // Wait for a status message or closed pipe from the child.
+        // Wait for a foreground child to exec or exit; either closes its end of the pipe.  The
+        // child reports its own errors, so nothing is ever written to this pipe.  Don't wait for
+        // a background child: its redirects can block (opening a FIFO, for instance).
         let mut input = unsafe { File::from_raw_fd(input) };
-        // loop to handle EINTR
-        loop {
+        let mut bytes = [0; 8];
+        while !job.background() {
             match input.read(&mut bytes) {
-                Ok(0) => {
-                    job.add_process(UnixPid(pid), program.to_string_lossy());
-                    return Ok(());
-                }
-                Ok(8) => {
-                    let (errno, footer) = bytes.split_at(4);
-                    assert_eq!(
-                        CLOEXEC_MSG_FOOTER, footer,
-                        "Validation on the CLOEXEC pipe failed: {:?}",
-                        bytes
-                    );
-                    let errno = i32::from_be_bytes(errno.try_into().unwrap());
-                    //assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
-                    return Err(io::Error::from_raw_os_error(errno));
-                }
+                Ok(0) => break,
+                Ok(_) => {}
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    panic!("the CLOEXEC pipe failed: {:?}", e)
-                }
-                Ok(_n) => {
-                    // pipe I/O up to PIPE_BUF bytes should be atomic
-                    panic!("short read on the CLOEXEC pipe")
-                }
+                Err(_) => break,
             }
         }
-    }
-
-    fn try_wait_pid(pid: UnixPid, job: &mut Job) -> (bool, Option<i32>) {
-        let mut opts = WaitPidFlag::WUNTRACED;
-        opts.insert(WaitPidFlag::WCONTINUED);
-        opts.insert(WaitPidFlag::WNOHANG);
-        match wait::waitpid(unistd::Pid::from_raw(pid.0), Some(opts)) {
-            Err(nix::errno::Errno::ECHILD) => {
-                // Does not exist.
-                (true, None)
-            }
-            Err(err) => {
-                eprintln!("Error waiting for pid {pid}, {err}");
-                job.process_error(pid);
-                (true, None)
-            }
-            Ok(WaitStatus::Exited(_, status)) => {
-                job.process_done(pid, status);
-                (true, Some(status))
-            }
-            Ok(WaitStatus::Stopped(..)) => {
-                job.mark_stopped();
-                (true, None)
-            }
-            Ok(WaitStatus::Signaled(pid, signal, _core_dumped)) => {
-                job.process_signaled(UnixPid(pid.into()), signal as i32);
-                (true, None)
-            }
-            Ok(WaitStatus::Continued(_)) => (false, None),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            Ok(WaitStatus::PtraceEvent(_pid, _signal, _)) => (false, None),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            Ok(WaitStatus::PtraceSyscall(_pid)) => (false, None),
-            Ok(WaitStatus::StillAlive) => (false, None),
-        }
-    }
-
-    fn wait_job(job: &mut Job) -> Option<i32> {
-        let mut result: Option<i32> = None;
-        let mut int_cnt = 0;
-        let pgid = job.pgid();
-        let mut i = 0;
-        while let Some(pid) = job.pids().get(i) {
-            i += 1;
-            let pid = pid.pid();
-            loop {
-                if test_clear_sigint() {
-                    if int_cnt == 0 {
-                        if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGINT) {
-                            eprintln!("ERROR sending SIGINT to child process group {pgid}, {err}");
-                        }
-                    } else if int_cnt == 1 {
-                        if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGTERM) {
-                            eprintln!("ERROR sending SIGTERM to child process group {pgid}, {err}");
-                        }
-                    } else if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGKILL) {
-                        eprintln!("ERROR sending SIGKILL to child process group {pgid}, {err}");
-                    }
-                    int_cnt += 1;
-                }
-                let (stop, status) = Self::try_wait_pid(pid, job);
-                if stop {
-                    result = status;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-        result
-    }
-
-    /// Move the job for job_num to te foreground.
-    fn foreground_job(
-        job: &mut Job,
-        term_settings: &Option<UnixTermSettings>,
-    ) -> Result<(), io::Error> {
-        let pgid = job.pgid();
-        if let JobStatus::Stopped = job.status() {
-            let ppgid = unistd::Pid::from_raw(-pgid.0);
-            signal::kill(ppgid, Signal::SIGCONT)?;
-            let ppgid = unistd::Pid::from_raw(pgid.0);
-            unistd::tcsetpgrp(UnixFileDesc(libc::STDIN_FILENO), ppgid)?;
-            job.mark_running();
-            Self::wait_job(job);
-            if let Some(term_settings) = term_settings {
-                Self::restore_terminal(term_settings, job.shell_pid())?;
-            }
-        } else {
-            let ppgid = unistd::Pid::from_raw(pgid.0);
-            // The job is running, so no sig cont needed...
-            unistd::tcsetpgrp(UnixFileDesc(libc::STDIN_FILENO), ppgid)?;
-            Self::wait_job(job);
-            if let Some(term_settings) = term_settings {
-                Self::restore_terminal(term_settings, job.shell_pid())?;
-            }
-        }
+        job.add_process(UnixPid(pid), command.to_string());
         Ok(())
     }
 
-    /// Move the job for job_num to te background and running (start a stopped job in the background).
+    fn try_wait_pid(pid: UnixPid, job: &mut Job) -> (bool, Option<i32>) {
+        wait_pid(pid, job, false)
+    }
+
+    fn wait_job(job: &mut Job) -> Option<i32> {
+        wait_job_inner(job, false)
+    }
+
+    fn wait_job_interruptible(job: &mut Job) -> Option<i32> {
+        wait_job_inner(job, true)
+    }
+    /// Move the job to the foreground (give it the terminal), continue it if it is stopped, and
+    /// wait for it.  Returns its exit status.
+    fn foreground_job(
+        job: &mut Job,
+        term_settings: &Option<UnixTermSettings>,
+    ) -> Result<i32, io::Error> {
+        let pgid = job.pgid();
+        job.set_background(false);
+        unistd::tcsetpgrp(
+            UnixFileDesc(libc::STDIN_FILENO),
+            unistd::Pid::from_raw(pgid.0),
+        )?;
+        if let JobStatus::Stopped = job.status() {
+            signal::kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGCONT)?;
+        }
+        job.mark_running();
+        let status = Self::wait_job(job).unwrap_or(0);
+        if let Some(term_settings) = term_settings {
+            Self::restore_terminal(term_settings, job.shell_pid())?;
+        }
+        Ok(status)
+    }
+
+    fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error> {
+        // Signal 0 sends nothing, it only checks that the process exists (kill -0 pid).
+        let signal = if signal == 0 {
+            None
+        } else {
+            Some(Signal::try_from(signal)?)
+        };
+        Ok(kill(unistd::Pid::from_raw(pid), signal)?)
+    }
+
+    fn signal_number(name: &str) -> Option<OsSignal> {
+        if let Ok(num) = name.parse::<i32>() {
+            if num == 0 {
+                return Some(0);
+            }
+            return Signal::try_from(num).ok().map(|signal| signal as i32);
+        }
+        let upper = name.to_ascii_uppercase();
+        let full = if upper.starts_with("SIG") {
+            upper
+        } else {
+            format!("SIG{upper}")
+        };
+        Signal::iterator()
+            .find(|signal| signal.as_str() == full)
+            .map(|signal| signal as i32)
+    }
+
+    fn signal_names() -> Vec<(OsSignal, String)> {
+        let mut names: Vec<(OsSignal, String)> = Signal::iterator()
+            .map(|signal| {
+                let name = signal.as_str();
+                (
+                    signal as i32,
+                    name.strip_prefix("SIG").unwrap_or(name).to_string(),
+                )
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn signal_description(signal: OsSignal) -> String {
+        // strsignal returns a pointer to a static (or thread local) string, copy it right away.
+        let desc = unsafe { libc::strsignal(signal) };
+        if desc.is_null() {
+            format!("Signal {signal}")
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(desc) }
+                .to_string_lossy()
+                .to_string()
+        }
+    }
+
+    /// Continue a stopped job in the background.
     fn background_job(job: &mut Job) -> Result<(), io::Error> {
         let pgid = job.pgid();
+        job.set_background(true);
         if let JobStatus::Stopped = job.status() {
             let ppgid = unistd::Pid::from_raw(-pgid.0);
             signal::kill(ppgid, Signal::SIGCONT)?;
-            job.mark_running();
         }
+        job.mark_running();
         Ok(())
     }
 
@@ -361,6 +346,10 @@ impl Platform for Sys {
     /// Get the current PID.
     fn getpid() -> UnixPid {
         UnixPid(unistd::getpid().into())
+    }
+
+    fn pid_from_raw(pid: i32) -> UnixPid {
+        UnixPid(pid)
     }
 
     /// Get the current machines hostname if available.
@@ -483,6 +472,10 @@ impl AsFd for UnixFileDesc {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnixTermSettings(termios::Termios);
 
+/// The rlimit value that means "no limit" (it is not u64::MAX on every platform).
+#[allow(clippy::unnecessary_cast)]
+pub const RLIM_INFINITY: u64 = libc::RLIM_INFINITY as u64;
+
 pub const STDIN_FILENO: UnixFileDesc = UnixFileDesc(0);
 pub const STDOUT_FILENO: UnixFileDesc = UnixFileDesc(1);
 pub const STDERR_FILENO: UnixFileDesc = UnixFileDesc(2);
@@ -535,6 +528,10 @@ fn arg_into_args<S: AsRef<OsStr>>(
     args_t.push(arg);
 }
 
+/// Replace the current (forked child) process with program.
+///
+/// Only returns if the exec failed, with the error.  If an argument can't be built (a failed
+/// expansion, or a NUL byte in it) this prints the error and exits the child with status 1.
 fn exec<'arg, I, P>(program: P, args: I, jobs: &mut Jobs) -> Result<(), io::Error>
 where
     I: IntoIterator<Item = &'arg Arg>,
@@ -545,62 +542,208 @@ where
     let mut argv = vec![program.as_ptr(), ptr::null()];
     let mut args_t = vec![program.clone()];
     for arg in args {
-        arg_into_args(arg.resolve_arg(jobs)?, &mut argv, &mut args_t, &mut saw_nul);
+        match arg.resolve_arg(jobs) {
+            Ok(arg) => arg_into_args(arg, &mut argv, &mut args_t, &mut saw_nul),
+            Err(err) => {
+                eprintln!("{}: {err}", crate::shell_name());
+                unsafe { libc::_exit(1) };
+            }
+        }
+    }
+    if saw_nul {
+        eprintln!(
+            "{}: {}: an argument contains a NUL byte",
+            crate::shell_name(),
+            program.to_string_lossy()
+        );
+        unsafe { libc::_exit(1) };
     }
 
     unsafe {
-        // XXX TODO, do better with these unwraps.
-        // Set the handling for job control signals back to the default.
-        signal::signal(Signal::SIGINT, SigHandler::SigDfl).unwrap();
-        signal::signal(Signal::SIGHUP, SigHandler::SigDfl).unwrap();
-        signal::signal(Signal::SIGTERM, SigHandler::SigDfl).unwrap();
-        signal::signal(Signal::SIGQUIT, SigHandler::SigDfl).unwrap();
-        signal::signal(Signal::SIGTSTP, SigHandler::SigDfl).unwrap();
-        signal::signal(Signal::SIGTTIN, SigHandler::SigDfl).unwrap();
-        signal::signal(Signal::SIGTTOU, SigHandler::SigDfl).unwrap();
-        signal::signal(Signal::SIGCHLD, SigHandler::SigDfl).unwrap();
         libc::execvp(program.as_ptr(), argv.as_ptr());
     }
     Err(io::Error::last_os_error())
 }
 
-const CLOEXEC_MSG_FOOTER: [u8; 4] = *b"NOEX";
-
-/// Send an error code back tot he parent from a child process indicating it failed to fork.
-/// This function exits the child when done (i.e. never returns).
-/// ONLY call on error in a child process.
-/// SAFETY: this is doing "unsafe" libc/process stuff...
-unsafe fn send_error_to_parent(output: i32, err: io::Error) {
-    let errno = err.raw_os_error().unwrap_or(libc::EINVAL) as u32;
-    let errno = errno.to_be_bytes();
-    let bytes = [
-        errno[0],
-        errno[1],
-        errno[2],
-        errno[3],
-        CLOEXEC_MSG_FOOTER[0],
-        CLOEXEC_MSG_FOOTER[1],
-        CLOEXEC_MSG_FOOTER[2],
-        CLOEXEC_MSG_FOOTER[3],
-    ];
-    // pipe I/O up to PIPE_BUF bytes should be atomic, and then
-    // we want to be sure we *don't* run at_exit destructors as
-    // we're being torn down regardless
-    if let Err(e) = unsafe { File::from_raw_fd(output) }.write_all(&bytes) {
-        eprintln!("Error on child reporting error (err) to parent: {e}");
-    }
-    unsafe {
-        libc::_exit(1);
+/// Set the signals the shell catches or ignores back to the default, in a new child process
+/// (right after fork, before redirects or anything else that can block).  Ignored signals stay
+/// ignored across exec, and the Rust runtime ignores SIGPIPE, so without this a program writing
+/// to a closed pipe (yes | head -1) would never stop, and a child blocked opening a FIFO could
+/// not be stopped with Ctrl-C or Ctrl-Z.  This can only fail for an invalid signal, so the
+/// errors are ignored.
+fn reset_child_signals() {
+    for sig in [
+        Signal::SIGINT,
+        Signal::SIGHUP,
+        Signal::SIGTERM,
+        Signal::SIGQUIT,
+        Signal::SIGTSTP,
+        Signal::SIGTTIN,
+        Signal::SIGTTOU,
+        Signal::SIGCHLD,
+        Signal::SIGPIPE,
+    ] {
+        let _ = unsafe { signal::signal(sig, SigHandler::SigDfl) };
     }
 }
 
+/// Wait for every process in the job to exit or stop.
+///
+/// Returns the exit status of the job (the status of its last process, as sh does for a
+/// pipeline).  A process killed by a signal has status 128 plus the signal number.  If the job
+/// stopped, it is marked stopped and the status is 128 plus the stop signal.  Returns None for
+/// a job with no processes, or (when interruptible) if the shell got SIGINT while waiting.
+fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
+    let mut stop_status = None;
+    let mut int_cnt = 0;
+    let pgid = job.pgid();
+    // Forget a SIGINT from before this wait (Ctrl-C while the shell itself was busy), or it
+    // would interrupt this job.
+    test_clear_sigint();
+    let mut i = 0;
+    while let Some(pid) = job.pids().get(i) {
+        if stop_status.is_some() {
+            // The job stopped, go back to the shell (the rest of the job was stopped too).
+            break;
+        }
+        i += 1;
+        if pid.finished() {
+            // Already reaped (by update_jobs, for a job that ran in the background); waiting
+            // again would fail and lose its status.
+            continue;
+        }
+        let pid = pid.pid();
+        loop {
+            // SIGINT interrupts waitpid (the handler is installed without SA_RESTART).  A
+            // SIGINT that arrives between this check and the waitpid call is seen with the
+            // next one.
+            if test_clear_sigint() {
+                if interruptible {
+                    return None;
+                }
+                // A job in its own process group did not get the SIGINT (the shell got it from
+                // something other than the terminal), so pass it on, harder each time.  A job
+                // without job control is in the shell's group and already got it.
+                if job.interactive() {
+                    let signal = match int_cnt {
+                        0 => Signal::SIGINT,
+                        1 => Signal::SIGTERM,
+                        _ => Signal::SIGKILL,
+                    };
+                    if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), signal) {
+                        eprintln!("ERROR sending {signal} to child process group {pgid}, {err}");
+                    }
+                    int_cnt += 1;
+                }
+            }
+            let (finished, status) = wait_pid(pid, job, true);
+            if finished {
+                if job.status() == JobStatus::Stopped {
+                    stop_status = status;
+                }
+                break;
+            }
+        }
+    }
+    if stop_status.is_some() {
+        return stop_status;
+    }
+    job.pids().last().map(PidStatus::exit_status)
+}
+
+/// Wait for pid and record what happened to it in job.
+///
+/// Returns (finished, status).  finished is true if the process exited, was killed or stopped
+/// (or can't be waited for), false if it is still running or the wait was interrupted.  status
+/// is the sh exit status: the exit code, or 128 plus the signal that killed or stopped it.
+fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
+    let mut opts = WaitPidFlag::WUNTRACED;
+    opts.insert(WaitPidFlag::WCONTINUED);
+    if !block {
+        opts.insert(WaitPidFlag::WNOHANG);
+    }
+    match wait::waitpid(unistd::Pid::from_raw(pid.0), Some(opts)) {
+        Err(nix::errno::Errno::EINTR) => (false, None),
+        Err(nix::errno::Errno::ECHILD) => {
+            // Already reaped, the status is lost.
+            job.process_error(pid);
+            (true, None)
+        }
+        Err(err) => {
+            eprintln!("Error waiting for pid {pid}, {err}");
+            job.process_error(pid);
+            (true, None)
+        }
+        Ok(WaitStatus::Exited(_, status)) => {
+            job.process_done(pid, status);
+            (true, Some(status))
+        }
+        Ok(WaitStatus::Stopped(_, signal)) => {
+            job.mark_stopped();
+            (true, Some(128 + signal as i32))
+        }
+        Ok(WaitStatus::Signaled(pid, signal, _core_dumped)) => {
+            job.process_signaled(UnixPid(pid.into()), signal as i32);
+            (true, Some(128 + signal as i32))
+        }
+        Ok(WaitStatus::Continued(_)) => {
+            // Continued by someone else (kill -CONT).
+            job.mark_running();
+            (false, None)
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Ok(WaitStatus::PtraceEvent(_pid, _signal, _)) => (false, None),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Ok(WaitStatus::PtraceSyscall(_pid)) => (false, None),
+        Ok(WaitStatus::StillAlive) => (false, None),
+    }
+}
+
+/// Print the error for a failed exec the way sh does, and return the exit status for it: 127
+/// if the command was not found, 126 if it was found but could not be run.
+fn exec_error_status(program: &OsStr, err: &io::Error) -> i32 {
+    let shell = crate::shell_name();
+    let program = program.to_string_lossy();
+    let reason = crate::error_reason(err);
+    if err.kind() == ErrorKind::NotFound {
+        if program.contains('/') {
+            eprintln!("{shell}: {program}: {reason}");
+        } else {
+            eprintln!("{shell}: {program}: command not found");
+        }
+        127
+    } else {
+        eprintln!("{shell}: {program}: {reason}");
+        126
+    }
+}
+
+/// Close every file descriptor above stderr that is not in opened (call in a forked child).
 unsafe fn close_extra_fds(opened: &HashSet<UnixFileDesc>) {
-    let fd_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as i32;
-    for fd in 3..fd_max {
-        if !opened.contains(&UnixFileDesc(fd)) {
+    // List the open descriptors (/dev/fd on macOS and the BSDs, /proc/self/fd on Linux) rather
+    // than calling close on every possible one: the limit can be very high (the review measured
+    // most of a second per command), and this runs for every command.
+    let fds = ["/proc/self/fd", "/dev/fd"].iter().find_map(|dir| {
+        std::fs::read_dir(dir).ok().map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
+                .collect::<Vec<RawFd>>()
+        })
+    });
+    // The directory's own descriptor is in the list, but it is closed by now, so closing it again
+    // does nothing.
+    let close = |fd: RawFd| {
+        if fd > 2 && !opened.contains(&UnixFileDesc(fd)) {
             unsafe {
                 libc::close(fd);
             }
+        }
+    };
+    match fds {
+        Some(fds) => fds.into_iter().for_each(close),
+        None => {
+            let fd_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as RawFd;
+            (3..fd_max).for_each(close);
         }
     }
 }
@@ -618,16 +761,15 @@ fn setup_group_term(pid: UnixPid, job: &Job) {
         if let Err(_err) = unistd::setpgid(pid, pgid) {
             // Ignore, do in parent and child.
         }
-        // XXXX only if foreground
-        if let Err(_err) = unistd::tcsetpgrp(UnixFileDesc(libc::STDIN_FILENO), pgid) {
-            // Ignore, do in parent and child.
-        }
-    } else {
-        // If not interactive then put all procs into the shells process group.
-        if let Err(_err) = unistd::setpgid(pid, unistd::Pid::from_raw(job.shell_pid().0)) {
+        // Only a foreground job gets the terminal.
+        if !job.background()
+            && let Err(_err) = unistd::tcsetpgrp(UnixFileDesc(libc::STDIN_FILENO), pgid)
+        {
             // Ignore, do in parent and child.
         }
     }
+    // Without job control a child stays in the process group it was born in (the shell's, or a
+    // subshell's), as in sh.
 }
 
 fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {

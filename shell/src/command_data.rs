@@ -3,10 +3,19 @@ use crate::platform::{FileDesc, FromFileDesc, Platform, STDIN_FILENO, STDOUT_FIL
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt::{Display, Formatter};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::io::{BufRead, Write};
 use std::str::FromStr;
+
+/// Open the file for a redirect.  On failure the error names the file, as sh does
+/// ("missing.txt: No such file or directory").
+fn open_redirect(path: OsString, options: &OpenOptions) -> io::Result<File> {
+    options.open(&path).map_err(|err| {
+        let reason = crate::error_reason(&err);
+        io::Error::new(err.kind(), format!("{}: {reason}", path.to_string_lossy()))
+    })
+}
 
 /// Arg to a command, either a direct string or a sub command to run to get the arg.
 #[derive(Clone, Debug)]
@@ -29,18 +38,29 @@ impl Arg {
                 let (input, output) = Sys::anon_pipe()?;
                 let mut run = run.clone();
                 run.push_stdout_front(Some(output));
+                // As in sh, a command substitution has no job control: it stays in the shell's
+                // process group and never takes the terminal.
                 let mut job = jobs.new_job();
+                job.set_no_job_control();
                 Sys::fork_run(&run, &mut job, jobs)?;
                 let lines = io::BufReader::new(unsafe { File::from_file_desc(input) }).lines();
                 let mut val = String::new();
+                let mut result = Ok(());
                 for (i, line) in lines.enumerate() {
                     if i > 0 {
                         val.push(' ');
                     }
-                    let line = line?;
-                    val.push_str(line.trim());
+                    match line {
+                        Ok(line) => val.push_str(line.trim()),
+                        Err(err) => {
+                            result = Err(err);
+                            break;
+                        }
+                    }
                 }
-                Ok(val.into())
+                // Wait for it so it doesn't stay a zombie.
+                Sys::wait_job(&mut job);
+                result.map(|_| val.into())
             }
             Self::Var(var_name) => {
                 if let Some(val) = jobs.get_env_or_local_var(var_name) {
@@ -138,6 +158,11 @@ enum RedirType {
 impl Display for RedirType {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            // The shell's own fds (pipes) are not part of the command as typed (`jobs` shows it).
+            RedirType::In(_, RedirArg::InternalFd(_))
+            | RedirType::Out(_, RedirArg::InternalFd(_))
+            | RedirType::OutTrunc(_, RedirArg::InternalFd(_))
+            | RedirType::InOut(_, RedirArg::InternalFd(_)) => Ok(()),
             RedirType::In(fd, arg) => write!(f, " {fd}<{arg}"),
             RedirType::InDirect(fd, arg) => write!(f, " {fd}<<{arg}"),
             RedirType::Out(fd, arg) => write!(f, " {fd}>>{arg}"),
@@ -179,7 +204,7 @@ impl RedirType {
         match self {
             RedirType::In(fd, RedirArg::Path(arg)) => {
                 let path = arg.resolve_arg(jobs)?;
-                let f = File::open(path)?;
+                let f = open_redirect(path, File::options().read(true))?;
                 // Use as_raw_fd ot nto_raw_fd so f will close when dropped.
                 Sys::dup2_fd(f.into(), *fd)?;
                 Ok(*fd)
@@ -205,7 +230,7 @@ impl RedirType {
             }
             RedirType::Out(fd, RedirArg::Path(arg)) => {
                 let path = arg.resolve_arg(jobs)?;
-                let f = File::options().append(true).create(true).open(path)?;
+                let f = open_redirect(path, File::options().append(true).create(true))?;
                 // Use as_raw_fd ot nto_raw_fd so f will close when dropped.
                 Sys::dup2_fd(f.into(), *fd)?;
                 Ok(*fd)
@@ -216,7 +241,10 @@ impl RedirType {
             }
             RedirType::OutTrunc(fd, RedirArg::Path(arg)) => {
                 let path = arg.resolve_arg(jobs)?;
-                let f = File::create(path)?;
+                let f = open_redirect(
+                    path,
+                    File::options().write(true).create(true).truncate(true),
+                )?;
                 // Use as_raw_fd ot nto_raw_fd so f will close when dropped.
                 Sys::dup2_fd(f.into(), *fd)?;
                 Ok(*fd)
@@ -227,11 +255,9 @@ impl RedirType {
             }
             RedirType::InOut(fd, RedirArg::Path(arg)) => {
                 let path = arg.resolve_arg(jobs)?;
-                let f = File::options()
-                    .append(true)
-                    .create(true)
-                    .read(true)
-                    .open(path)?;
+                // <> opens for reading and writing at the start of the file, without truncating
+                // it (not in append mode).
+                let f = open_redirect(path, File::options().read(true).write(true).create(true))?;
                 // Use as_raw_fd ot nto_raw_fd so f will close when dropped.
                 Sys::dup2_fd(f.into(), *fd)?;
                 Ok(*fd)
@@ -657,6 +683,17 @@ impl Display for Run {
 }
 
 impl Run {
+    /// True if the last command this runs is started in the background (ends with `&`).
+    pub fn ends_in_background(&self) -> bool {
+        match self {
+            Run::BackgroundCommand(_) => true,
+            Run::Pipe(seq) | Run::Sequence(seq) | Run::And(seq) | Run::Or(seq) => {
+                seq.last().is_some_and(Run::ends_in_background)
+            }
+            Run::Command(_) | Run::Subshell(_) | Run::Empty => false,
+        }
+    }
+
     /// Push a new Run onto the Run.  If it is not the first command will add to or create a sequence.
     pub fn push_run(self, new_run: Run) -> Self {
         match self {

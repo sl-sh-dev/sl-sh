@@ -1,100 +1,5 @@
-use sl_liner::{
-    Buffer, DefaultEditorRules, EditorRules, NewlineRule, WordDivideRule,
-    last_non_ws_char_was_not_backslash,
-};
-
-/// ensures all provided delimiters are balanced for a lisp sexp.
-fn check_balanced_delimiters_lisp(input: &str) -> bool {
-    let mut parens: i32 = 0;
-    let mut brackets: i32 = 0;
-    let mut braces: i32 = 0;
-    let mut double_quote = false;
-    let mut escape = false;
-    // TODO, should probably handle multiline comments #|...|#, docstrings #!...!# and string literals #"X...X"
-    for ch in input.chars() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if double_quote && ch == '"' {
-            double_quote = false;
-            continue;
-        }
-        if double_quote && ch != '\\' {
-            continue;
-        }
-        match ch {
-            '(' => parens += 1,
-            ')' => parens -= 1,
-            '[' => brackets += 1,
-            ']' => brackets -= 1,
-            '{' => braces += 1,
-            '}' => braces -= 1,
-            '"' => double_quote = true,
-            '\\' => escape = true,
-            _ => {}
-        }
-    }
-
-    parens <= 0 && brackets <= 0 && braces <= 0 && !double_quote
-}
-
-/// ensures all provided delimiters are balanced for a shell line.
-fn check_balanced_delimiters_shell(input: &str) -> bool {
-    let mut parens: i32 = 0;
-    let mut braces: i32 = 0;
-    let mut single_quote = false;
-    let mut double_quote = false;
-    let mut escape = false;
-    for ch in input.chars() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if double_quote && ch == '"' {
-            double_quote = false;
-            continue;
-        }
-        if single_quote && ch == '\'' {
-            single_quote = false;
-            continue;
-        }
-        if double_quote || single_quote {
-            continue;
-        }
-        match ch {
-            '(' => parens += 1,
-            ')' => parens -= 1,
-            '{' => braces += 1,
-            '}' => braces -= 1,
-            '"' => double_quote = true,
-            '\'' => single_quote = true,
-            '\\' => escape = true,
-            _ => {}
-        }
-    }
-
-    parens <= 0 && braces <= 0 && !single_quote && !double_quote
-}
-
-/// If first non-whitespace char is '(' assume this is an sexp.
-fn is_sexp(input: &str) -> bool {
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        return ch == '(';
-    }
-    false
-}
-/// ensures all provided delimiters are balanced.
-fn check_balanced_delimiters(input: &str) -> bool {
-    if is_sexp(input) {
-        check_balanced_delimiters_lisp(input)
-    } else {
-        check_balanced_delimiters_shell(input)
-    }
-}
+use crate::mode;
+use sl_liner::{Buffer, DefaultEditorRules, EditorRules, NewlineRule, WordDivideRule};
 
 // Like the liner default but make '(' and ')' their own words for cleaner completions.
 // Words are split on any whitespace (a newline of a multi-line buffer, a tab),
@@ -130,10 +35,11 @@ fn get_liner_words(buf: &Buffer) -> Vec<(usize, usize)> {
 
 pub struct NewlineForBackSlashAndSlShSyntaxRule {}
 
+/// Enter runs the buffer when it is complete (balanced Lisp, or a complete shell command; see
+/// mode::input_complete), otherwise it inserts a newline.
 impl NewlineRule for NewlineForBackSlashAndSlShSyntaxRule {
     fn evaluate_on_newline(&self, buf: &Buffer) -> bool {
-        last_non_ws_char_was_not_backslash(buf)
-            && check_balanced_delimiters(buf.range_graphemes_all().slice())
+        mode::input_complete(buf.range_graphemes_all().slice())
     }
 }
 

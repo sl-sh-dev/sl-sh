@@ -204,7 +204,7 @@ impl Completer for ShellCompleter {
                     if self
                         .args
                         .first()
-                        .map(|s| s.trim().starts_with('('))
+                        .map(|s| crate::mode::starts_as_lisp(s))
                         .unwrap_or(false)
                     {
                         let mut ret = vec![];

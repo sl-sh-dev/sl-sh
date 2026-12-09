@@ -1,0 +1,118 @@
+# Shell or Lisp: how slosh reads a line
+
+At the prompt, slosh runs both shell commands and Lisp. The aim is for shell commands to work
+as they do in sh or bash, while anything starting with `(` is Lisp.
+
+## The rule
+
+- A line whose first non-blank character is `(` is **Lisp**.
+- Any other line is a **shell command**, including a line that starts with `$(`.
+- One exception: if a `(` line does not read and compile as Lisp, but is a complete shell
+  command, it runs as a shell command. So a pasted subshell such as `(cd src && make)` works.
+  A form that uses a special form (`if`, `def`, `let`, `car`, `+`...) or a macro (`defn`,
+  `when`...) anywhere is always Lisp: no shell command looks like that.
+
+```
+λ > (prn (+ 1 2))           ; Lisp
+3
+λ > ls -l | wc -l           ; shell
+λ > (cd /tmp && pwd)        ; not valid Lisp, so it runs as a shell subshell
+/tmp
+λ > $(echo echo) hi         ; shell: command substitution
+hi
+```
+
+The same rule is used everywhere slosh reads input:
+
+- the interactive prompt,
+- `slosh -c '...'`,
+- input that is not a terminal (`slosh < file`, `cmd | slosh`),
+- the Enter key (which runs the line or starts a new line),
+- tab completion, and
+- syntax colouring (the `input-mode` function returns `:lisp` or `:posix` for some text).
+
+## Forcing one or the other
+
+- **Lisp:** wrap the form in `do`. A `(do ...)` line is always Lisp, and a mistake in it is
+  reported as a Lisp error:
+
+  ```
+  λ > (do (car))
+  Compile error, line 1: [compile]: takes one argument, got 0
+  ```
+
+- **Shell:** start the line with something other than `(`. For example, use `true; (cd /tmp)`
+  for a subshell `cd` (which leaves slosh's own directory alone). Once the POSIX parser
+  supports `{ ...; }` groups, `{ (cd /tmp); }` will work too.
+
+## Gotchas
+
+**A subshell that is also valid Lisp runs as Lisp.** For example, `(exit 3)` is the Lisp
+`exit`, so it exits slosh instead of a subshell. And `(cd /tmp)` is the Lisp `cd`, which
+changes slosh's own directory, where a sh subshell would leave it alone. Lisp functions that
+share a name with a shell command are the usual cause: `exit`, `cd`, and anything your
+`init.slosh` defines.
+
+**A mistyped Lisp call runs as a shell command.** `(prnn 1)` is not valid Lisp (there is no
+`prnn`), so slosh runs it as a subshell, and the shell reports `prnn: command not found`. When
+that happens (status 127), slosh also prints the Lisp error, so you can see that the line was
+meant to be Lisp:
+
+```
+λ > (prnn 1)
+slosh: prnn: command not found
+slosh: this ran as a shell command because it is not valid Lisp: Compile error: ...
+```
+
+**Only reading and names decide.** A `(` line falls back to the shell when it does not read
+as Lisp, or when it calls something that is not defined (and uses no special form or macro).
+Any other mistake, such as the wrong number of arguments or `(car 1)`, is a Lisp error. Use
+`(do ...)` to see the Lisp error for a line that ran as a shell command.
+
+**Only the first form decides.** For `(prn 1) (nosuch)`, slosh compiles `(prn 1)`, sees valid
+Lisp, and runs the whole line as Lisp. The error from `(nosuch)` is then a Lisp error.
+
+**Deciding runs nothing.** To decide, slosh reads the line and, for a form made only of
+function calls, compiles it (without running it). A form with a macro or special form is not
+compiled, so macro code (and `load` or `comp-time`) runs only when the line runs, not while
+slosh decides or while syntax colouring checks the line as you type.
+
+**A Lisp comment that contains `)`.** `(defn f (x) ; returns x)` looks like a complete
+subshell (`;` ends a shell command but starts a Lisp comment). Enter continues the line because
+`defn` is not a command. A `(` line counts as a complete shell command only if its first word
+is a built-in or a program on `PATH`.
+
+**A subshell with an open quote is Lisp.** `(echo it's)` is balanced Lisp, so Enter runs it.
+It is not valid Lisp, but it is not a complete shell command either (the `'` is not closed).
+So slosh reports the Lisp error.
+
+**Shell keywords do not continue the line yet.** Until the POSIX parser handles compound
+commands, typing `if true; then` and pressing Enter runs the line instead of waiting for `fi`.
+
+## Scripts, `-c` and piped input
+
+- **`slosh -c`:** the text is read one unit at a time. A unit is a complete Lisp form or a
+  complete shell command (lines continued with `\`, a trailing `|`, `&&` or `||`, or an open
+  quote join the next line). Each unit runs as Lisp or as a shell command. So Lisp and shell
+  lines can be mixed:
+
+  ```sh
+  slosh -c '(def n 3)
+  echo shell
+  (prn (* n 2))'
+  ```
+
+  `-c` loads the core Lisp library but not `init.slosh` (as `sh -c` reads no startup file).
+  `-i` loads `init.slosh` too.
+- **Piped input** (`slosh < file`, `cmd | slosh`, `slosh -s`): read the same way, also without
+  `init.slosh` unless `-i` is given. As in sh, a command in the script that reads stdin gets
+  the rest of the script (`slosh < file` moves the file offset back after each unit, and a pipe
+  is read one byte at a time).
+- **Options** work as in sh, so other programs can start slosh as they start sh or bash:
+  `-c`, `-i`, `-l`/`--login`, `-s`, combined (`-lc`, `-ilc`) or after `-c` (`slosh -c -l
+  'cmd'`), and a login shell from a program name starting with `-`.
+- **Lisp results are printed.** In both cases, a Lisp form that returns a value other than
+  `nil` prints it, as at the prompt.
+- **The exit status** is that of the last shell command. A Lisp form that works leaves the
+  status alone, and a Lisp error sets it to 1.
+- **Script files** (`slosh script`) are Lisp.
