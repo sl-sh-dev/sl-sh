@@ -8,6 +8,8 @@ cargo test -p slosh --test sh-spec                  # run the cases with slosh
 cargo test -p slosh --test sh-spec -- quoting       # only cases whose "file/name" contains "quoting"
 SH_SPEC_SHELL="bash --posix" cargo test -p slosh --test sh-spec   # check the expectations with bash
 SH_SPEC_SHELL=dash cargo test -p slosh --test sh-spec             # ... or with dash
+# The shell crate's own POSIX shell (no Lisp; `cargo build -p shell --bins` first):
+SH_SPEC_SHELL=$PWD/target/debug/shell cargo test -p slosh --test sh-spec
 SH_SPEC_UPDATE=1 cargo test -p slosh --test sh-spec # mark new failures, unmark fixed ones
 ```
 

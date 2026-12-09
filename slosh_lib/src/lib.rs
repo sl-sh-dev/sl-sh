@@ -626,12 +626,7 @@ Example:
     unsafe {
         env::set_var("HOST", host);
     }
-    // Keep an inherited PWD that names the current directory (it keeps symbolic links), as sh does.
-    if let Some(dir) = shell::builtins::logical_pwd() {
-        unsafe {
-            env::set_var("PWD", dir);
-        }
-    }
+    // ($PWD is set up by shell::startup::init_env.)
     export_args(env);
 }
 
@@ -696,12 +691,11 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             }
             if Sys::is_tty(STDIN_FILENO) {
                 if posix_first {
+                    // Interactive on the terminal before .profile and $ENV run (as sh).
                     SHELL_ENV.with(|jobs| {
-                        shell::startup::read_startup_files(
-                            config.login,
-                            true,
-                            &mut jobs.borrow_mut(),
-                        )
+                        let mut jobs = jobs.borrow_mut();
+                        shell::startup::interactive_tty(&mut jobs);
+                        shell::startup::read_startup_files(config.login, true, &mut jobs)
                     });
                 } else {
                     load_sloshrc_inner();
@@ -860,15 +854,13 @@ fn run_shell_tty() -> i32 {
     if let Err(e) = con.history.set_file_name_and_load_history(history_file()) {
         eprintln!("Error loading history: {e}");
     }
-    // An interactive shell on a terminal has job control.
-    shell::run::setup_shell_tty(STDIN_FILENO);
+    // An interactive shell on a terminal has job control (POSIX first, set up before the
+    // startup files already).
     SHELL_ENV.with(|jobs| {
         let mut jobs = jobs.borrow_mut();
-        jobs.set_interactive(true);
-        jobs.set_job_control(true);
-        // Job control (set -m) is on at the prompt.
-        jobs.set_option(shell::options::Opt::Monitor, true);
-        jobs.cap_term();
+        if !jobs.interactive() {
+            shell::startup::interactive_tty(&mut jobs);
+        }
     });
     let mut status = 0;
     let mut input_errors = 0;

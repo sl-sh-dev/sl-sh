@@ -52,6 +52,15 @@ pub fn run_text_last(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
 /// function, and what comes after an `exit` isn't read).  A syntax error (status 2) or an
 /// error that ends a script (POSIX 2.8.1) ends it.  Returns the exit status.
 pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
+    run_input(input, jobs, false)
+}
+
+/// run_script, for input that may be typed (sh -i reading stdin): when the shell is
+/// interactive an error doesn't end it (a syntax error skips the line it is on), and with
+/// prompts it writes $PS1 (or $PS2 for more of a command) to standard error before each read.
+/// input should then give one line a read (see crate::input::StdinInput).
+pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
+    let mut commands = 1;
     let mut bytes = Vec::new();
     let mut text = String::new();
     // Where in text what is not run yet starts, and its line.
@@ -63,7 +72,7 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
     loop {
         let rest = &text[at..];
         if !rest.is_empty() {
-            match parse_window(rest, line, eof, jobs) {
+            match parse_window_to(rest, line, eof, jobs) {
                 // (A line always takes some text; if not, stop rather than run it forever.)
                 Ok(Some((_, 0))) => break,
                 Ok(Some((program, used))) => {
@@ -73,9 +82,10 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
                     line += rest[..used].matches('\n').count();
                     at += used;
                     if !program.0.is_empty() {
+                        commands += 1;
                         status = run_program(&program, jobs);
                         jobs.reap_procs();
-                        if jobs.take_aborted() {
+                        if jobs.take_aborted() && !jobs.interactive() {
                             break;
                         }
                     }
@@ -83,14 +93,34 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
                 }
                 // The line goes on in text not read yet.
                 Ok(None) => {}
-                Err(err) => {
+                Err((err, end)) => {
                     report(err);
                     status = 2;
-                    break;
+                    if !jobs.interactive() {
+                        break;
+                    }
+                    // Go on after all the text the error was found in (the whole command,
+                    // and at the end of input, all the rest), as bash.
+                    let skip = if end == 0 { rest.len() } else { end };
+                    line += rest[..skip].matches('\n').count();
+                    at += skip;
+                    continue;
                 }
             }
         } else if eof {
             break;
+        }
+        if prompts && !eof {
+            let kind = if text[at..].trim().is_empty() {
+                crate::startup::PromptKind::Primary
+            } else {
+                crate::startup::PromptKind::Continuation
+            };
+            let prompt = crate::startup::prompt(kind, commands, jobs);
+            let _ = io::stdout().flush();
+            let mut err = io::stderr();
+            let _ = err.write_all(prompt.as_bytes());
+            let _ = err.flush();
         }
         text.drain(..at);
         at = 0;
@@ -112,6 +142,77 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
     status
 }
 
+/// Run text typed at an interactive shell's prompt (all of one command, or several lines
+/// pasted at once) a command line at a time, as sh reads it: the lines before a syntax error
+/// run, an alias defined on one is there for the next, and an error in one doesn't stop the
+/// rest.  Its first line is line first_line.  Returns the status of the last command.
+pub fn run_typed(text: &str, first_line: usize, jobs: &mut Jobs) -> i32 {
+    let mut rest = text;
+    let mut line = first_line;
+    let mut status = jobs.last_status();
+    while !rest.is_empty() {
+        match parse_window(rest, line, true, jobs) {
+            Ok(Some((_, 0))) | Ok(None) => break,
+            Ok(Some((program, used))) => {
+                if jobs.option(Opt::Verbose) {
+                    verbose(&rest[..used]);
+                }
+                line += rest[..used].matches('\n').count();
+                rest = &rest[used..];
+                if !program.0.is_empty() {
+                    status = run_program(&program, jobs);
+                    jobs.reap_procs();
+                    jobs.take_aborted();
+                }
+            }
+            Err(err) => {
+                report(err);
+                status = 2;
+                jobs.set_last_status(status);
+                break;
+            }
+        }
+    }
+    status
+}
+
+/// Run text that is all there (`sh -c`'s) as run_script runs a script, except that a program
+/// its last command runs replaces the shell (see run_program_last), as sh -c does.
+pub fn run_script_text(text: &str, jobs: &mut Jobs) -> i32 {
+    let mut rest = text;
+    let mut line = 1;
+    let mut status = 0;
+    while !rest.is_empty() {
+        match parse_window(rest, line, true, jobs) {
+            Ok(Some((_, 0))) | Ok(None) => break,
+            Ok(Some((program, used))) => {
+                if jobs.option(Opt::Verbose) {
+                    verbose(&rest[..used]);
+                }
+                line += rest[..used].matches('\n').count();
+                rest = &rest[used..];
+                if !program.0.is_empty() {
+                    status = if rest.trim().is_empty() {
+                        run_program_last(&program, jobs)
+                    } else {
+                        run_program(&program, jobs)
+                    };
+                    jobs.reap_procs();
+                    if jobs.take_aborted() {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                report(err);
+                status = 2;
+                break;
+            }
+        }
+    }
+    status
+}
+
 /// Parse the first command line of rest (parse_first), which starts on line `line`, looking
 /// only at whole lines of it: as few as the command needs (a parse costs as much as the text it
 /// is given, so not all the rest each time), and never a line cut short where a read stopped
@@ -123,6 +224,17 @@ fn parse_window(
     eof: bool,
     jobs: &Jobs,
 ) -> Result<Option<(Program, usize)>, ParseError> {
+    parse_window_to(rest, line, eof, jobs).map_err(|(err, _)| err)
+}
+
+/// parse_window, with an error also giving how much of rest it looked at: an interactive
+/// shell goes on after that (the whole command in error, not one line of it).
+fn parse_window_to(
+    rest: &str,
+    line: usize,
+    eof: bool,
+    jobs: &Jobs,
+) -> Result<Option<(Program, usize)>, (ParseError, usize)> {
     let mut want = 1;
     loop {
         // Up to the first newline at or after want bytes (a char boundary: UTF-8 has no '\n'
@@ -136,7 +248,7 @@ fn parse_window(
         match parse_first(&rest[..end], &|name| jobs.get_alias(name), line, whole) {
             Err(ParseError::Incomplete) if end < rest.len() => want = end * 2,
             Err(ParseError::Incomplete) if !eof => return Ok(None),
-            result => return result.map(Some),
+            result => return result.map(Some).map_err(|err| (err, end)),
         }
         want = want.min(rest.len());
     }

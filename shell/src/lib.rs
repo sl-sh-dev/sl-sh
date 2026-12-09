@@ -18,6 +18,7 @@ macro_rules! errln {
 pub mod builtins;
 pub mod config;
 pub mod glob;
+pub mod input;
 pub mod jobs;
 pub mod options;
 pub mod platform;

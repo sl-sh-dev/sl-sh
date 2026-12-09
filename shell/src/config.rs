@@ -155,8 +155,12 @@ pub fn get_config() -> Option<Config> {
         Err(ConfigExit::Done) => None,
         Err(ConfigExit::Usage(msg)) => {
             eprintln!("{}: {msg}", crate::shell_name());
+            let arg0 = crate::shell_arg0();
+            let name = std::path::Path::new(&arg0)
+                .file_name()
+                .map_or("slosh".into(), |name| name.to_string_lossy());
             eprintln!(
-                "Usage: slosh [-ils] [-abCefhmnuvx] [-o option] [-c command [arg...]] [script [arg...]]"
+                "Usage: {name} [-ils] [-abCefhmnuvx] [-o option] [-c command [arg...]] [script [arg...]]"
             );
             std::process::exit(2);
         }

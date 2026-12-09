@@ -162,3 +162,8 @@ env IFS=: $SH i.sh
 s-ok
 c-ok
 [\t\n]
+
+#### -i without a terminal: nothing after an unterminated quote runs
+printf "echo start\necho 'open\necho inside\n" | $SH -i 2>/dev/null
+## stdout: start
+## status: 2
