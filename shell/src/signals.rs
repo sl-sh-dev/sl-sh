@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use nix::{
     libc,
@@ -60,8 +60,23 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// can run meanwhile, as bash).
 static RUNNING: AtomicU64 = AtomicU64::new(0);
 
+/// The bit for a signal (1 to 64: Linux's real-time signals go to 64) in a mask.
 fn bit(sig: i32) -> u64 {
-    if (1..64).contains(&sig) { 1 << sig } else { 0 }
+    if (1..=64).contains(&sig) {
+        1 << (sig - 1)
+    } else {
+        0
+    }
+}
+
+/// The lowest signal in a mask that isn't empty.
+fn lowest(mask: u64) -> i32 {
+    mask.trailing_zeros() as i32 + 1
+}
+
+/// The signals in a mask.
+fn signals_in(mask: u64) -> impl Iterator<Item = i32> {
+    (1..=64).filter(move |sig| mask & bit(*sig) != 0)
 }
 
 /// The signals reset (or kept ignored) in a new child process.
@@ -100,6 +115,73 @@ pub fn save_startup_signals() {
             ENTRY_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
             STARTUP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
         }
+    }
+    // Signals nix has no name for (Linux's real-time ones), by number.  Ignored ones stay so
+    // in children (an ignored signal stays ignored across fork and exec).
+    for sig in (1..=64).filter(|&sig| Signal::try_from(sig).is_err()) {
+        let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        // Safety: old is a valid sigaction to fill in; an invalid number just fails.
+        let found = unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) };
+        if found == 0 && old.sa_sigaction == libc::SIG_IGN {
+            set_kept_ignored(sig, true);
+            ENTRY_IGNORED.fetch_or(bit(sig), Ordering::Relaxed);
+            STARTUP_IGNORED.fetch_or(bit(sig), Ordering::Relaxed);
+        }
+    }
+    forward_sent_faults();
+}
+
+/// The handlers the Rust runtime set for SIGSEGV and SIGBUS (to report a stack overflow), by
+/// index in FAULT_SIGNALS; 0 if none.
+static FAULT_HANDLERS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+const FAULT_SIGNALS: [libc::c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
+
+/// The Rust runtime catches SIGSEGV and SIGBUS (to report a stack overflow), so `kill -s SEGV
+/// $$` would do nothing: put a handler in front of its handler that then gives the signal its
+/// default action, as any program gets.
+fn forward_sent_faults() {
+    for (i, &sig) in FAULT_SIGNALS.iter().enumerate() {
+        let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } != 0
+            || old.sa_sigaction == libc::SIG_DFL
+            || old.sa_sigaction == libc::SIG_IGN
+            || old.sa_flags & libc::SA_SIGINFO == 0
+        {
+            continue;
+        }
+        FAULT_HANDLERS[i].store(old.sa_sigaction, Ordering::Relaxed);
+        let mut new = old;
+        new.sa_sigaction = forward_fault as *const () as usize;
+        // Safety: new is a valid action whose handler only uses async-signal-safe calls.
+        unsafe { libc::sigaction(sig, &new, std::ptr::null_mut()) };
+    }
+}
+
+/// Run the runtime's handler: for a stack overflow it reports it and aborts; otherwise it
+/// puts the default action back and returns.  Then raise the signal: one sent by a process
+/// (which wouldn't come again) ends the shell as it would any program, and a real fault ends
+/// it the same way (the signal is blocked here, so it comes as the handler returns).
+extern "C" fn forward_fault(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    context: *mut libc::c_void,
+) {
+    let handler = FAULT_SIGNALS
+        .iter()
+        .position(|&fault_sig| fault_sig == sig)
+        .map_or(0, |i| FAULT_HANDLERS[i].load(Ordering::Relaxed));
+    if handler != 0 {
+        // Safety: it was installed as an SA_SIGINFO handler (checked in forward_sent_faults).
+        let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+            unsafe { std::mem::transmute(handler) };
+        handler(sig, info, context);
+    }
+    // Safety: sigaction and raise are async-signal-safe.
+    unsafe {
+        let mut default = std::mem::zeroed::<libc::sigaction>();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigaction(sig, &default, std::ptr::null_mut());
+        libc::raise(sig);
     }
 }
 
@@ -162,18 +244,20 @@ pub fn block_trapped(block: bool) {
     if mask == 0 {
         return;
     }
-    let mut set = signal::SigSet::empty();
-    for sig in (1..64).filter(|sig| mask & bit(*sig) != 0) {
-        if let Ok(sig) = Signal::try_from(sig) {
-            set.add(sig);
+    // Safety: set is a valid sigset_t, set up by sigemptyset before use.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        for sig in signals_in(mask) {
+            libc::sigaddset(&mut set, sig);
         }
+        let how = if block {
+            libc::SIG_BLOCK
+        } else {
+            libc::SIG_UNBLOCK
+        };
+        libc::sigprocmask(how, &set, std::ptr::null_mut());
     }
-    let how = if block {
-        signal::SigmaskHow::SIG_BLOCK
-    } else {
-        signal::SigmaskHow::SIG_UNBLOCK
-    };
-    let _ = signal::sigprocmask(how, Some(&set), None);
 }
 
 /// How sig is handled now.
@@ -192,28 +276,41 @@ pub fn set_signal_action(sig: i32, action: &libc::sigaction) {
 /// Catch sig for a trap: it is recorded as pending (see run_pending).  Without SA_RESTART, so
 /// it interrupts a wait or a read.
 pub fn catch_signal(sig: i32) -> Result<(), nix::errno::Errno> {
-    let signal = Signal::try_from(sig)?;
-    let action = signal::SigAction::new(
-        SigHandler::SigAction(trap_handle),
-        signal::SaFlags::empty(),
-        signal::SigSet::empty(),
-    );
-    unsafe { sigaction(signal, &action) }?;
+    let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) = trap_handle;
+    set_handler(sig, handler as usize, libc::SA_SIGINFO)?;
     TRAPPED.fetch_or(bit(sig), Ordering::Relaxed);
     Ok(())
 }
 
 /// Ignore sig (trap '' SIG).
 pub fn ignore_signal(sig: i32) -> Result<(), nix::errno::Errno> {
-    unsafe { signal::signal(Signal::try_from(sig)?, SigHandler::SigIgn) }?;
+    set_handler(sig, libc::SIG_IGN, 0)?;
     TRAPPED.fetch_and(!bit(sig), Ordering::Relaxed);
+    Ok(())
+}
+
+/// sigaction for any signal number (nix's Signal has no real-time signals), with an empty mask.
+fn set_handler(sig: i32, handler: usize, flags: libc::c_int) -> Result<(), nix::errno::Errno> {
+    if bit(sig) == 0 {
+        return Err(nix::errno::Errno::EINVAL);
+    }
+    // Safety: action is a valid sigaction; handler is SIG_IGN or an async-signal-safe handler
+    // of the kind flags says.
+    unsafe {
+        let mut action = std::mem::zeroed::<libc::sigaction>();
+        action.sa_sigaction = handler;
+        action.sa_flags = flags;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
+            return Err(nix::errno::Errno::last());
+        }
+    }
     Ok(())
 }
 
 /// The signals that have a trap command (their handler is the shell's).
 pub fn trapped() -> impl Iterator<Item = i32> {
-    let mask = TRAPPED.load(Ordering::Relaxed);
-    (1..64).filter(move |sig| mask & bit(*sig) != 0)
+    signals_in(TRAPPED.load(Ordering::Relaxed))
 }
 
 /// In a new child: its handlers were reset, and the traps that came are the parent's.
@@ -227,20 +324,20 @@ pub fn forget_traps() {
 /// lowest), without taking it.
 pub fn pending_trap() -> Option<i32> {
     let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed);
-    (mask != 0).then(|| mask.trailing_zeros() as i32)
+    (mask != 0).then(|| lowest(mask))
 }
 
 /// pending_trap, but not sig.
 pub fn pending_trap_but(sig: i32) -> Option<i32> {
     let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed) & !bit(sig);
-    (mask != 0).then(|| mask.trailing_zeros() as i32)
+    (mask != 0).then(|| lowest(mask))
 }
 
 /// Take the trapped signals that came and whose traps can run now (see pending_trap).
 pub fn take_pending_traps() -> Vec<i32> {
     let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed);
     PENDING.fetch_and(!mask, Ordering::Relaxed);
-    (1..64).filter(|sig| mask & bit(*sig) != 0).collect()
+    signals_in(mask).collect()
 }
 
 /// sig's trap is running (true) or done.
@@ -260,7 +357,7 @@ pub fn clear_pending(sig: i32) {
 /// Ignore sig in this process and keep it ignored in the commands it starts.
 pub fn keep_ignored(sig: Signal) {
     let _ = unsafe { signal::signal(sig, SigHandler::SigIgn) };
-    KEEP_IGNORED.fetch_or(1 << sig as u32, Ordering::Relaxed);
+    KEEP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
 }
 
 /// Signals (a bit per number) the shell ignores because it is an asynchronous list without job
@@ -280,7 +377,7 @@ pub fn async_ignored(sig: i32) -> bool {
 
 /// Should sig stay ignored in a child (see keep_ignored)?
 pub fn kept_ignored(sig: Signal) -> bool {
-    KEEP_IGNORED.load(Ordering::Relaxed) & (1 << sig as u32) != 0
+    KEEP_IGNORED.load(Ordering::Relaxed) & bit(sig as i32) != 0
 }
 
 extern "C" fn sig_int_handle(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {

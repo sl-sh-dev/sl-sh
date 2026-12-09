@@ -2,7 +2,7 @@ use crate::builtins::sh_quote;
 use crate::options::{Opt, Options};
 use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
 use crate::posix::ast::Command;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::rc::Rc;
 use std::{env, fmt};
@@ -322,6 +322,8 @@ pub struct Jobs {
     jump: Option<Jump>,
     /// Shell functions by name: the compound command (with its redirections) each runs.
     functions: HashMap<String, Rc<Command>>,
+    /// The programs `hash` remembered, by name (forgotten when $PATH changes).
+    hashed: BTreeMap<String, std::path::PathBuf>,
     /// The script each function was defined in (for its error messages), if any.
     function_files: HashMap<String, String>,
     /// One frame per function call running: the variables its `local` saved, to restore when
@@ -428,6 +430,7 @@ impl Jobs {
             loop_depth: 0,
             jump: None,
             functions: HashMap::new(),
+            hashed: BTreeMap::new(),
             function_files: HashMap::new(),
             frames: Vec::new(),
             sourcing: 0,
@@ -723,9 +726,24 @@ impl Jobs {
         self.options
     }
 
+    /// The programs `hash` remembered, by name.
+    pub fn hashed(&self) -> &BTreeMap<String, std::path::PathBuf> {
+        &self.hashed
+    }
+
+    pub fn hashed_mut(&mut self) -> &mut BTreeMap<String, std::path::PathBuf> {
+        &mut self.hashed
+    }
+
     /// Turn an option on or off (`set -e`, `set +e`).
     pub fn set_option(&mut self, opt: Opt, on: bool) {
         self.options.set(opt, on);
+        // One line editing mode at a time.
+        match (opt, on) {
+            (Opt::Vi, true) => self.options.set(Opt::Emacs, false),
+            (Opt::Emacs, true) => self.options.set(Opt::Vi, false),
+            _ => {}
+        }
         // set -m turns job control on or off, in a shell on a terminal (cap_term): elsewhere
         // jobs taking the terminal would stop the shell (SIGTTOU).
         if opt == Opt::Monitor && self.term_settings.is_some() {

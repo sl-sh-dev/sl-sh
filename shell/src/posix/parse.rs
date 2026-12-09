@@ -1080,8 +1080,15 @@ impl<'a> Parser<'a> {
             let word_start = self.pos;
             // A tilde after = is expanded in an assignment, and in the arguments of the
             // declaration built-ins (export NAME=~/x).
+            // A command's assignments, or the arguments of a declaration utility (also after
+            // `command`).
             let assignment_place = words.is_empty()
-                || matches!(words[0].as_literal(), Some("export" | "readonly" | "local"));
+                || words
+                    .iter()
+                    .find(|word| word.as_literal() != Some("command"))
+                    .is_some_and(|word| {
+                        matches!(word.as_literal(), Some("export" | "readonly" | "local"))
+                    });
             let word = self.word(assignment_place)?;
             let after_alias = alias_after.is_some_and(|end| word_start >= end);
             if (words.is_empty() || after_alias)
@@ -1986,7 +1993,7 @@ fn command_words(command: &mut Command) -> impl Iterator<Item = &mut Word> {
 }
 
 /// NAME=value as an assignment (NAME unquoted, at the start of the word).
-fn assignment(word: &Word) -> Option<Assign> {
+pub(crate) fn assignment(word: &Word) -> Option<Assign> {
     let WordPart::Lit(first) = word.0.first()? else {
         return None;
     };

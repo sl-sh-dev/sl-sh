@@ -22,6 +22,7 @@ pub mod jobs;
 pub mod options;
 pub mod platform;
 pub mod posix;
+mod printf;
 pub mod run;
 pub mod signals;
 pub mod stack;
@@ -91,7 +92,14 @@ pub fn msg_prefix() -> String {
 /// "No such file or directory (os error 2)".
 pub fn error_reason(err: &std::io::Error) -> String {
     match err.raw_os_error() {
-        Some(errno) => nix::errno::Errno::from_raw(errno).desc().to_string(),
+        // The system's text (strerror), as sh writes it, without Rust's " (os error N)".
+        Some(errno) => {
+            let text = std::io::Error::from_raw_os_error(errno).to_string();
+            match text.rfind(" (os error ") {
+                Some(end) => text[..end].to_string(),
+                None => text,
+            }
+        }
         None => err.to_string(),
     }
 }

@@ -159,6 +159,8 @@ fn element(pattern: &[char], i: usize) -> (char, usize) {
 pub fn glob_paths(pattern: &str) -> Vec<OsString> {
     let parts: Vec<&str> = pattern.split('/').collect();
     let mut paths = vec![String::new()];
+    // Text was added after the names read from a directory: the paths may not exist.
+    let mut unchecked = true;
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             paths.iter_mut().for_each(|path| path.push('/'));
@@ -169,8 +171,10 @@ pub fn glob_paths(pattern: &str) -> Vec<OsString> {
         if !has_special(part) {
             let part = unescape(part);
             paths.iter_mut().for_each(|path| path.push_str(&part));
+            unchecked = true;
             continue;
         }
+        unchecked = false;
         let mut next = Vec::new();
         for path in &paths {
             let dir = if path.is_empty() { "." } else { path.as_str() };
@@ -193,13 +197,14 @@ pub fn glob_paths(pattern: &str) -> Vec<OsString> {
         }
     }
     // Literal parts after the last wildcard have to exist, and a trailing / needs a directory.
+    // (Names read from a directory exist, even where it can't be searched to stat them.)
     let dir_only = pattern.ends_with('/');
     paths.retain(|path| {
         let path = Path::new(path);
         if dir_only {
             path.is_dir()
         } else {
-            path.symlink_metadata().is_ok()
+            !unchecked || path.symlink_metadata().is_ok()
         }
     });
     paths.sort();

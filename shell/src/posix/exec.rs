@@ -189,7 +189,12 @@ fn decode(bytes: &mut Vec<u8>, text: &mut String, eof: bool) {
 /// so the lines before a syntax error run and an alias defined on one line is there for the
 /// next (as sh).  Its first line is line first_line.  Stops at a jump (break, return, an error
 /// that ends a script).  Returns the status of the last command, or the syntax error.
-fn run_lines(text: &str, first_line: usize, jobs: &mut Jobs) -> Result<i32, ParseError> {
+fn run_lines(
+    text: &str,
+    first_line: usize,
+    input: bool,
+    jobs: &mut Jobs,
+) -> Result<i32, ParseError> {
     let mut status = 0;
     let mut rest = text;
     let mut line = first_line;
@@ -197,6 +202,10 @@ fn run_lines(text: &str, first_line: usize, jobs: &mut Jobs) -> Result<i32, Pars
         let Some((program, used)) = parse_window(rest, line, true, jobs)? else {
             break;
         };
+        // set -v writes shell input (a `.` file's, not eval's, as dash) as it is read.
+        if input && used > 0 && jobs.option(Opt::Verbose) {
+            verbose(&rest[..used]);
+        }
         if !program.0.is_empty() {
             status = run_list(&program, jobs);
         }
@@ -216,7 +225,7 @@ pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
         return 1;
     }
     // Its lines are counted from eval's (as bash).
-    let result = run_lines(text, crate::lineno(), jobs);
+    let result = run_lines(text, crate::lineno(), false, jobs);
     jobs.leave();
     result.unwrap_or_else(|err| {
         report(err);
@@ -288,7 +297,7 @@ fn source_text(name: &str, text: &str, args: Vec<String>, jobs: &mut Jobs) -> i3
     jobs.set_sourcing(true);
     // A syntax error ends the file after the lines before it ran, with status 2; as bash, not
     // the script that ran it.
-    let mut status = run_lines(text, 1, jobs).unwrap_or_else(|err| {
+    let mut status = run_lines(text, 1, true, jobs).unwrap_or_else(|err| {
         report(err);
         abort_if_deep(jobs);
         2
@@ -699,14 +708,21 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     // A command that is only assignments and redirections exits with the status of its last
     // command substitution ($(false) alone is 1).
     jobs.take_subst_status();
-    let argv = match expand_words(words, jobs) {
+    let argv = match expand_command_words(words, jobs) {
         Ok(argv) => argv,
         Err(err) => return expansion_failed(err, jobs),
     };
     if interrupted(jobs) {
         return 128 + libc::SIGINT;
     }
-    let (skip, no_functions) = command_prefix(&argv);
+    // command is a regular built-in: a function can replace it.
+    let (skip, no_functions) = match argv.first() {
+        Some(name) if name == "command" && jobs.function("command").is_some() => (0, false),
+        _ => {
+            let (skip, no_functions, _) = command_prefix(&argv);
+            (skip, no_functions)
+        }
+    };
     let words = &argv[..];
     let argv = &argv[skip..];
     let Some(name) = argv.first() else {
@@ -730,28 +746,56 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
             Err(err) => return expansion_failed(err, jobs),
         };
         let redirects = (&command.redirects[..], Some(&targets[..]));
+        // All the words: exec_simple takes off a `command` prefix itself (for -p).
         if tail {
             // Output still buffered would be lost.
             let _ = io::stdout().flush();
-            exec_simple(argv, assigns, redirects, jobs, no_functions, true)
+            exec_simple(words, assigns, redirects, jobs, no_functions, true)
         } else {
             fork_and_wait(command, jobs, |jobs| {
-                exec_simple(argv, assigns, redirects, jobs, no_functions, false)
+                exec_simple(words, assigns, redirects, jobs, no_functions, false)
             })
         }
     }
 }
 
+/// A simple command's words expanded into its arguments.  After a declaration utility (export,
+/// readonly, local; also after `command`), an argument written NAME=value is expanded as an
+/// assignment's value is: not split or globbed (POSIX 2.9.1.1).
+fn expand_command_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, String> {
+    let declaration = words
+        .iter()
+        .find(|word| word.as_literal() != Some("command"))
+        .and_then(Word::as_literal)
+        .is_some_and(|name| matches!(name, "export" | "readonly" | "local"));
+    if !declaration {
+        return expand_words(words, jobs);
+    }
+    let mut argv = Vec::new();
+    for word in words {
+        match super::parse::assignment(word) {
+            Some(assign) => {
+                let value = expand_text(&assign.value, jobs)?;
+                argv.push(format!("{}={value}", assign.name).into());
+            }
+            None => argv.extend(expand_words(std::slice::from_ref(word), jobs)?),
+        }
+    }
+    Ok(argv)
+}
+
 /// The words of a `command name args` prefix (`command -p` too): how many to skip to reach
 /// name, and whether there were any (then name is not looked for as a function).  `command
 /// -v` and `-V` are left alone: they are the built-in that prints what name is.
-fn command_prefix(argv: &[OsString]) -> (usize, bool) {
+fn command_prefix(argv: &[OsString]) -> (usize, bool, bool) {
     let mut skip = 0;
+    let mut standard = false;
     loop {
         match argv.get(skip) {
             Some(word) if word == "command" => {
                 let mut at = skip + 1;
                 while argv.get(at).is_some_and(|word| word == "-p") {
+                    standard = true;
                     at += 1;
                 }
                 if argv.get(at).is_some_and(|word| word == "--") {
@@ -777,7 +821,7 @@ fn command_prefix(argv: &[OsString]) -> (usize, bool) {
             _ => break,
         }
     }
-    (skip, skip > 0)
+    (skip, skip > 0, standard)
 }
 
 /// exec [command args]: with a command, replace the shell with it (the assignments are
@@ -876,7 +920,7 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
     match &command.kind {
         CommandKind::Simple { assigns, words } => {
             jobs.take_subst_status();
-            match expand_words(words, jobs) {
+            match expand_command_words(words, jobs) {
                 Ok(argv) => {
                     let redirects = (&command.redirects[..], None);
                     exec_simple(&argv, assigns, redirects, jobs, false, false)
@@ -1076,7 +1120,9 @@ fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i3
         if !jobs.interactive() {
             jobs.set_jump(Some(Jump::Abort));
         }
-        return Err(format!("`{name}': is a special builtin"));
+        // Status 2, as bash and dash.
+        report(format!("`{name}': is a special builtin"));
+        return Ok(2);
     }
     // Shared, not copied: a copy of a deep body could take more stack than is left.
     jobs.set_function(name.to_string(), Rc::clone(body));
@@ -1303,9 +1349,28 @@ fn exec_simple(
     if let Err(err) = apply_redirects_with(redirects, targets, jobs, None) {
         return report(err);
     }
-    let (skip, prefixed) = command_prefix(argv);
+    // (A function named command replaces the built-in.)
+    let (skip, prefixed, standard) = match argv.first() {
+        Some(name) if name == "command" && !no_functions && jobs.function("command").is_some() => {
+            (0, false, false)
+        }
+        _ => command_prefix(argv),
+    };
     no_functions |= prefixed;
     let mut argv = &argv[skip..];
+    // command -p: a program is looked for on the standard PATH, not $PATH.
+    let resolved: Vec<OsString>;
+    if standard
+        && let Some(name) = argv.first().map(|name| name.to_string_lossy())
+        && !name.contains('/')
+        && !builtins::BUILTIN_NAMES.contains(&&*name)
+        && let Some(path) = builtins::find_standard(&name)
+    {
+        resolved = std::iter::once(path.into_os_string())
+            .chain(argv[1..].iter().cloned())
+            .collect();
+        argv = &resolved;
+    }
     if argv.first().is_some_and(|name| name == "exec") {
         argv = &argv[1..];
         if argv.first().is_some_and(|word| word == "--") {

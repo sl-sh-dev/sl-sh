@@ -55,11 +55,8 @@ fn sleep(millis: i64) -> VMResult<()> {
 ///     (cd)))
 #[sl_sh_fn(fn_name = "cd")]
 fn cd(arg: Option<String>) -> VMResult<Value> {
-    let args = match arg {
-        Some(arg) => vec![expand_tilde(arg.into()).into_os_string()],
-        None => vec![],
-    };
-    if shell::builtins::cd(args) == 0 {
+    let dir = arg.map(|arg| expand_tilde(arg.into()).into_os_string());
+    if shell::builtins::cd(dir) == 0 {
         Ok(Value::True)
     } else {
         Ok(Value::Nil)

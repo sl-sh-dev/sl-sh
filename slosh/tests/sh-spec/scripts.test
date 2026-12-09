@@ -416,3 +416,13 @@ $SH -c '(def f (fopen "x.txt" :create :truncate)) (fpr f "data")
 cat x.txt; echo
 ## skip: bash dash
 ## stdout: data
+
+#### Lisp's cd takes no options and doesn't use CDPATH
+mkdir -p -- -foo src cp/src
+printf '(prn (cd "-foo"))\n(cd "..")\n(prn (cd ""))\n(cd "src")\n(prn (str (fs-base (env "PWD"))) (fs-exists? "../cp"))\n' > l
+CDPATH=$PWD/cp $SH l
+## skip: bash dash shell
+## stdout:
+true
+true
+srctrue

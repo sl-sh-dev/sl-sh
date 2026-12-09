@@ -6,7 +6,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -271,111 +271,182 @@ pub fn logical_pwd() -> Option<PathBuf> {
     env::current_dir().ok()
 }
 
-/// Remove `.` and `..` from an absolute path as text (`..` removes the name before it), the way
-/// sh's `cd -L` does.
-fn normalize_logical(path: &Path) -> PathBuf {
-    let mut new_path = PathBuf::new();
+/// Make an absolute path canonical as `cd -L` does (POSIX cd, step 8): drop `.` and empty
+/// components, and let `..` remove the name before it, which must be a directory (`file/..`
+/// is an error, as is a missing name).  A path that starts with exactly two slashes keeps them.
+fn canonical_logical(path: &Path) -> Result<PathBuf, io::Error> {
+    let text = path.as_os_str().as_bytes();
+    let double = text.starts_with(b"//") && !text.starts_with(b"///");
+    let mut names: Vec<&OsStr> = Vec::new();
     for component in path.components() {
         match component {
-            Component::CurDir => {}
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
             Component::ParentDir => {
-                new_path.pop();
+                if !names.is_empty() {
+                    let dir: PathBuf = std::iter::once(OsStr::new("/"))
+                        .chain(names.iter().copied())
+                        .collect();
+                    if !std::fs::metadata(&dir)?.is_dir() {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                }
+                names.pop();
             }
-            _ => new_path.push(component),
+            Component::Normal(name) => names.push(name),
         }
     }
-    new_path
+    let mut canonical = PathBuf::from(if double { "//" } else { "/" });
+    canonical.extend(names);
+    Ok(canonical)
 }
 
-/// cd [-L|-P] [dir], as in bash.
+/// cd [-L|-P [-e]] [dir], as POSIX says (and bash --posix does).
 ///
-/// With no dir, go to $HOME.  `cd -` goes to $OLDPWD and prints it.  -L (the default) keeps
+/// With no dir, go to $HOME.  `cd -` goes to $OLDPWD and prints it.  A relative dir that
+/// doesn't start with `.` or `..` is looked for in each directory of $CDPATH first (the new
+/// directory is printed if it was found through one that isn't empty).  -L (the default) keeps
 /// symbolic links in $PWD, so `cd ..` goes back up the path that was used to get here; -P uses
-/// the physical directory.  `...` is a slosh extension for `../..` (each extra dot goes up one
-/// more directory).
-pub fn cd(args: Vec<OsString>) -> i32 {
-    cd_in(args, None)
+/// the physical directory.  -e (with -P): exit 1 if the directory changed but $PWD can't be
+/// set, and more than 1 for an error.  `...` is a slosh extension for `../..` (each extra dot
+/// goes up one more directory).  (The built-in: see cd_in.)
+///
+/// This is Lisp's `(cd dir)`: dir is always the directory (no options; `-foo` is a directory,
+/// `-` is $OLDPWD), $CDPATH is not used, and `""` stays where it is.
+pub fn cd(dir: Option<OsString>) -> i32 {
+    match dir {
+        Some(dir) if dir.is_empty() => 0,
+        dir => cd_in(dir.into_iter().collect(), None, true),
+    }
 }
 
-/// cd, checking (in the shell) that PWD and OLDPWD are not readonly.
-fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>) -> i32 {
-    let mut physical = false;
-    let mut options_done = false;
-    let mut dir: Option<OsString> = None;
-    for arg in args {
-        if !options_done && dir.is_none() {
-            match arg.to_str() {
-                Some("-L") => {
-                    physical = false;
-                    continue;
-                }
-                Some("-P") => {
-                    physical = true;
-                    continue;
-                }
-                Some("--") => {
-                    options_done = true;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if dir.is_some() {
-            builtin_error("cd", "too many arguments");
-            return 1;
-        }
-        dir = Some(arg);
+/// A variable for cd: the shell's (exported or not), or without a shell the environment's.
+fn cd_var(jobs: Option<&Jobs>, name: &str) -> Option<OsString> {
+    match jobs {
+        Some(jobs) => jobs.get_env_or_local_var(OsStr::new(name)),
+        None => env::var_os(name),
     }
-    let print_dir = dir.as_deref() == Some(OsStr::new("-"));
-    let target: PathBuf = match dir {
-        None => match env::var_os("HOME") {
-            Some(home) if !home.is_empty() => home.into(),
-            _ => {
-                builtin_error("cd", "HOME not set");
-                return 1;
+    .filter(|value| !value.is_empty())
+}
+
+/// cd, checking (in the shell) that PWD and OLDPWD are not readonly.  lisp: args is just the
+/// directory, and $CDPATH is not used (see cd).
+fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>, lisp: bool) -> i32 {
+    let mut physical = false;
+    let mut check_pwd = false;
+    let mut operands = Vec::new();
+    let mut args = args.into_iter();
+    for arg in args.by_ref() {
+        let text = arg.to_string_lossy();
+        if lisp {
+            operands.push(arg);
+            break;
+        }
+        if text == "--" {
+            break;
+        }
+        if text.len() > 1 && text.starts_with('-') {
+            for opt in text[1..].chars() {
+                match opt {
+                    'L' => physical = false,
+                    'P' => physical = true,
+                    'e' => check_pwd = true,
+                    _ => {
+                        builtin_error("cd", format!("-{opt}: invalid option"));
+                        errln!("cd: usage: cd [-L|[-P [-e]]] [dir]");
+                        return 2;
+                    }
+                }
             }
-        },
-        Some(dir) if dir == "-" => match env::var_os("OLDPWD") {
-            Some(old) if !old.is_empty() => old.into(),
-            _ => {
-                builtin_error("cd", "OLDPWD not set");
-                return 1;
-            }
-        },
-        // bash treats cd "" as staying in the current directory.
-        Some(dir) if dir.is_empty() => ".".into(),
-        Some(dir) => cd_expand_all_dots(dir.into()),
+            continue;
+        }
+        operands.push(arg);
+        break;
+    }
+    operands.extend(args);
+    // With -P -e an error is more than 1 (1 says $PWD couldn't be set).
+    let error = if physical && check_pwd { 2 } else { 1 };
+    let dir = match operands.as_slice() {
+        [] => None,
+        [dir] => Some(dir.clone()),
+        _ => {
+            builtin_error("cd", "too many arguments");
+            return error;
+        }
     };
-    let old_pwd = logical_pwd();
-    let mut new_pwd = None;
-    let mut result = Err(io::Error::from(io::ErrorKind::NotFound));
-    if !physical {
+    let mut print_dir = false;
+    let target: PathBuf = match dir {
+        None => match cd_var(jobs, "HOME") {
+            Some(home) => home.into(),
+            None => {
+                builtin_error("cd", "HOME not set");
+                return error;
+            }
+        },
+        Some(dir) if dir == "-" => match cd_var(jobs, "OLDPWD") {
+            Some(old) => {
+                print_dir = true;
+                old.into()
+            }
+            None => {
+                builtin_error("cd", "OLDPWD not set");
+                return error;
+            }
+        },
+        Some(dir) if dir.is_empty() => {
+            builtin_error("cd", "null directory");
+            return error;
+        }
+        Some(dir) => {
+            let dir = cd_expand_all_dots(dir.into());
+            match cdpath_dir(&dir, jobs).filter(|_| !lisp) {
+                Some((found, through_cdpath)) => {
+                    print_dir |= through_cdpath;
+                    found
+                }
+                None => dir,
+            }
+        }
+    };
+    // Where the shell is: $PWD if it names the current directory (a script can assign it), or
+    // if the current directory was removed (getcwd fails): it is still the directory cd
+    // leaves (OLDPWD).
+    let current = env::current_dir();
+    let old_pwd = cd_var(jobs, "PWD")
+        .map(PathBuf::from)
+        .filter(|pwd| pwd.is_absolute())
+        .filter(|pwd| {
+            use std::os::unix::fs::MetadataExt;
+            match (std::fs::metadata("."), std::fs::metadata(pwd)) {
+                (Ok(dot), Ok(named)) => dot.dev() == named.dev() && dot.ino() == named.ino(),
+                _ => current.is_err(),
+            }
+        })
+        .or_else(|| current.ok());
+    // (A relative dir with no known current directory can only be gone to physically.)
+    let (result, new_pwd) = if physical || (old_pwd.is_none() && target.is_relative()) {
+        (env::set_current_dir(&target), None)
+    } else {
         let full = match &old_pwd {
             Some(pwd) => pwd.join(&target),
             None => target.clone(),
         };
-        if full.is_absolute() {
-            let logical = normalize_logical(&full);
-            result = env::set_current_dir(&logical);
-            if result.is_ok() {
-                new_pwd = Some(logical);
-            }
+        match canonical_logical(&full) {
+            Ok(logical) => (env::set_current_dir(&logical), Some(logical)),
+            Err(err) => (Err(err), None),
         }
-    }
-    if result.is_err() {
-        // -P, or the logical path does not work (bash then tries the path as given).
-        let first_err = result.err();
-        result = env::set_current_dir(&target).map_err(|err| first_err.unwrap_or(err));
-    }
+    };
     if let Err(err) = result {
         builtin_error(
             "cd",
             format!("{}: {}", target.display(), crate::error_reason(&err)),
         );
-        return 1;
+        return error;
     }
     let new_pwd = new_pwd.or_else(|| env::current_dir().ok());
     let mut status = 0;
+    if new_pwd.is_none() && check_pwd {
+        status = 1;
+    }
     for (name, value) in [("OLDPWD", old_pwd), ("PWD", new_pwd.clone())] {
         if let Some(value) = value {
             if jobs.is_none_or(|jobs| writable(jobs, OsStr::new(name))) {
@@ -389,6 +460,161 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>) -> i32 {
         outln!("{}", new_pwd.display());
     }
     status
+}
+
+/// The directory a relative dir names through $CDPATH (POSIX cd, step 5): the first
+/// `entry/dir` that is a directory, and whether entry was not empty (an empty entry is the
+/// current directory).  None for a dir that starts with /, `.` or `..`, or that no entry has.
+fn cdpath_dir(dir: &Path, jobs: Option<&Jobs>) -> Option<(PathBuf, bool)> {
+    if dir.is_absolute()
+        || matches!(
+            dir.components().next(),
+            Some(Component::CurDir | Component::ParentDir)
+        )
+    {
+        return None;
+    }
+    let cdpath = cd_var(jobs, "CDPATH")?;
+    for entry in cdpath.as_bytes().split(|&b| b == b':') {
+        let entry = OsStr::from_bytes(entry);
+        let candidate = if entry.is_empty() {
+            Path::new(".").join(dir)
+        } else {
+            Path::new(entry).join(dir)
+        };
+        if candidate.is_dir() {
+            return Some((candidate, !entry.is_empty()));
+        }
+    }
+    None
+}
+
+/// hash [-r] [name ...]: remember where each name's program is on $PATH (an error if it isn't
+/// there; a built-in or function is skipped), forget them all (-r), or write the remembered
+/// paths.
+fn hash(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    while let Some(arg) = args.first() {
+        match arg.as_str() {
+            "--" => {
+                args.remove(0);
+                break;
+            }
+            "-r" => jobs.hashed_mut().clear(),
+            arg if arg.starts_with('-') && arg.len() > 1 => {
+                builtin_error("hash", format!("{arg}: invalid option"));
+                errln!("hash: usage: hash [-r] [name ...]");
+                return 2;
+            }
+            _ => break,
+        }
+        args.remove(0);
+    }
+    if args.is_empty() {
+        for path in jobs.hashed().values() {
+            outln!("{}", path.display());
+        }
+        return 0;
+    }
+    let mut status = 0;
+    for name in args {
+        if name.contains('/') || BUILTIN_NAMES.contains(&&*name) || jobs.function(&name).is_some() {
+            continue;
+        }
+        match find_files(&name, false).into_iter().next() {
+            Some(path) => {
+                jobs.hashed_mut().insert(name, path);
+            }
+            None => {
+                builtin_error("hash", format!("{name}: not found"));
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+/// times: write the user and system CPU time of the shell, then of its children (that were
+/// waited for), as `0m0.012s 0m0.004s`.
+fn times() -> i32 {
+    let usage = |who| {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // Safety: usage is a valid rusage to fill in.
+        unsafe { libc::getrusage(who, &mut usage) };
+        let time = |tv: libc::timeval| {
+            // (time_t and suseconds_t are not i64 everywhere.)
+            #[allow(clippy::unnecessary_cast)]
+            let millis = tv.tv_sec as i64 * 1000 + tv.tv_usec as i64 / 1000;
+            format!(
+                "{}m{}.{:03}s",
+                millis / 60_000,
+                millis / 1000 % 60,
+                millis % 1000
+            )
+        };
+        format!("{} {}", time(usage.ru_utime), time(usage.ru_stime))
+    };
+    outln!("{}", usage(libc::RUSAGE_SELF));
+    outln!("{}", usage(libc::RUSAGE_CHILDREN));
+    0
+}
+
+/// pwd [-L|-P]: write the current directory: $PWD if it is right (-L, the default: an absolute
+/// path to this directory with no `.` or `..` in it), otherwise (or with -P) the physical path.
+pub fn pwd(args: Vec<OsString>, jobs: &Jobs) -> i32 {
+    let mut physical = false;
+    for arg in &args {
+        match arg.to_str() {
+            Some("--") => break,
+            Some(opt) if opt.len() > 1 && opt.starts_with('-') => {
+                for ch in opt[1..].chars() {
+                    match ch {
+                        'L' => physical = false,
+                        'P' => physical = true,
+                        _ => {
+                            builtin_error("pwd", format!("-{ch}: invalid option"));
+                            errln!("pwd: usage: pwd [-LP]");
+                            return 2;
+                        }
+                    }
+                }
+            }
+            _ => {
+                builtin_error("pwd", "too many arguments");
+                return 1;
+            }
+        }
+    }
+    if !physical
+        && let Some(pwd) = jobs
+            .get_env_or_local_var(OsStr::new("PWD"))
+            .map(PathBuf::from)
+        && pwd.is_absolute()
+        && !pwd
+            .as_os_str()
+            .as_bytes()
+            .split(|&b| b == b'/')
+            .any(|name| name == b"." || name == b"..")
+        && let (Ok(pwd_meta), Ok(dot_meta)) = (std::fs::metadata(&pwd), std::fs::metadata("."))
+        && pwd_meta.dev() == dot_meta.dev()
+        && pwd_meta.ino() == dot_meta.ino()
+    {
+        outln!("{}", pwd.display());
+        return 0;
+    }
+    match env::current_dir() {
+        Ok(dir) => {
+            outln!("{}", dir.display());
+            0
+        }
+        Err(err) => {
+            builtin_error("pwd", crate::error_reason(&err));
+            1
+        }
+    }
 }
 
 /// If path start with HOME then replace with ~.
@@ -588,36 +814,60 @@ fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     status
 }
 
-fn umask(mask_str: Option<OsString>) -> i32 {
-    let umask = Sys::get_and_clear_umask();
-    if let Some(arg) = mask_str {
-        match Sys::merge_and_set_umask(umask, &arg.to_string_lossy()) {
-            Ok(_umask) => 0,
-            Err(e) => {
-                errln!("umask: {e}");
-                // Set the umask back.
-                if let Err(e) = Sys::set_umask(umask) {
-                    errln!("umask: {e}");
-                }
+/// umask [-p] [-S] [mode]: set the file mode creation mask (octal, or symbolic as chmod's), or
+/// write it: in octal, symbolically with -S (`u=rwx,g=rx,o=rx`), or as a command with -p
+/// (bash).
+fn umask(args: Vec<OsString>) -> i32 {
+    let mut args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let (mut symbolic, mut command) = (false, false);
+    while let Some(arg) = args.first() {
+        match arg.as_str() {
+            "--" => {
+                args.remove(0);
+                break;
+            }
+            "-S" => symbolic = true,
+            "-p" => command = true,
+            "-Sp" | "-pS" => (symbolic, command) = (true, true),
+            arg if arg.starts_with('-') && arg.len() > 1 => {
+                builtin_error("umask", format!("{arg}: invalid option"));
+                errln!("umask: usage: umask [-p] [-S] [mode]");
+                return 2;
+            }
+            _ => break,
+        }
+        args.remove(0);
+    }
+    let current = Sys::get_and_clear_umask();
+    let _ = Sys::set_umask(current);
+    match args.as_slice() {
+        [] => {
+            let text = if symbolic {
+                Sys::umask_symbolic(current)
+            } else {
+                format!("{current:04o}")
+            };
+            if command {
+                let option = if symbolic { "-S " } else { "" };
+                outln!("umask {option}{text}");
+            } else {
+                outln!("{text}");
+            }
+            0
+        }
+        [mode] => match Sys::merge_and_set_umask(current, mode) {
+            Ok(_) => 0,
+            Err(err) => {
+                builtin_error("umask", err.to_string());
                 1
             }
-        }
-    } else {
-        // put umask back, no change
-        if let Err(e) = Sys::set_umask(umask) {
-            errln!("umask: {e}");
-            1
-        } else {
-            match Sys::to_octal_string(umask) {
-                Ok(ostr) => {
-                    outln!("{ostr}");
-                    0
-                }
-                Err(e) => {
-                    errln!("umask: {e}");
-                    1
-                }
-            }
+        },
+        _ => {
+            builtin_error("umask", "too many arguments");
+            2
         }
     }
 }
@@ -821,7 +1071,6 @@ fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         names
     };
     for (name, value) in names.into_iter().zip(values) {
-        use std::os::unix::ffi::OsStringExt;
         if set_var(jobs, name.into(), OsString::from_vec(value)) != 0 {
             status = 1;
         }
@@ -1051,6 +1300,9 @@ pub(crate) fn set_exported(jobs: &mut Jobs, key: OsString, val: OsString) -> i32
 /// A variable was set or unset: forget what depended on its old value.
 fn var_changed(jobs: &mut Jobs, name: &OsStr) {
     jobs.set_export_when_set(name.to_os_string(), false);
+    if name == "PATH" {
+        jobs.hashed_mut().clear();
+    }
     if name == "OPTIND" {
         // getopts starts over (at the start of an argument).
         jobs.set_getopts_place((0, 0));
@@ -1115,8 +1367,10 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 params = Some(i);
                 break;
             }
-            // set - ends the options too (set - alone changes nothing).
+            // set - ends the options too, and turns -x and -v off (as sh).
             "-" => {
+                jobs.set_option(crate::options::Opt::Xtrace, false);
+                jobs.set_option(crate::options::Opt::Verbose, false);
                 if i < args.len() {
                     params = Some(i);
                 }
@@ -1261,8 +1515,32 @@ fn find_command(name: &str, jobs: &Jobs, all: bool) -> Vec<Found> {
     found
 }
 
+/// The standard PATH, where every standard utility is (confstr's _CS_PATH), for command -p.
+fn standard_path() -> OsString {
+    let mut buf = vec![0u8; 1024];
+    // Safety: buf has buf.len() bytes.
+    let len = unsafe { libc::confstr(libc::_CS_PATH, buf.as_mut_ptr().cast(), buf.len()) };
+    if len == 0 || len > buf.len() {
+        return crate::startup::DEFAULT_PATH.into();
+    }
+    buf.truncate(len - 1);
+    OsString::from_vec(buf)
+}
+
+/// The program name runs, found on the standard PATH (command -p).
+pub(crate) fn find_standard(name: &str) -> Option<PathBuf> {
+    find_files_in(name, false, Some(standard_path()))
+        .into_iter()
+        .next()
+}
+
 /// The executable files name runs (with a `/`, itself; else the first, or all, on $PATH).
 fn find_files(name: &str, all: bool) -> Vec<PathBuf> {
+    find_files_in(name, all, env::var_os("PATH"))
+}
+
+/// find_files on path (a $PATH value).
+fn find_files_in(name: &str, all: bool, path: Option<OsString>) -> Vec<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &Path| {
         path.metadata()
@@ -1279,7 +1557,6 @@ fn find_files(name: &str, all: bool) -> Vec<PathBuf> {
             Vec::new()
         };
     }
-    let path = env::var_os("PATH");
     let mut files = path
         .iter()
         .flat_map(env::split_paths)
@@ -1327,6 +1604,7 @@ fn describe(name: &str, found: &Found, verbose: bool) -> bool {
 /// functions): print what each name runs.  Status 1 if one isn't found.
 fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut verbose = None;
+    let mut standard = false;
     let mut names = args.iter().map(|arg| arg.to_string_lossy()).peekable();
     while let Some(opt) = names
         .peek()
@@ -1338,7 +1616,7 @@ fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
         for ch in opt.chars().skip(1) {
             match ch {
-                'p' => {}
+                'p' => standard = true,
                 'v' => verbose = Some(false),
                 'V' => verbose = Some(true),
                 _ => {
@@ -1356,7 +1634,22 @@ fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     };
     let mut status = 0;
     for name in names {
-        match find_command(&name, jobs, false).first() {
+        let mut found = find_command(&name, jobs, false);
+        if standard && matches!(found.first(), None | Some(Found::File(_))) && !name.contains('/') {
+            // -p: a program is looked for on the standard PATH.
+            found = find_standard(&name).map(Found::File).into_iter().collect();
+        }
+        // A program is written as an absolute path (./foo, or found by a relative $PATH entry).
+        if let Some(Found::File(path)) = found.first_mut()
+            && path.is_relative()
+            && let Ok(dir) = env::current_dir()
+        {
+            let rest = path
+                .components()
+                .filter(|part| *part != std::path::Component::CurDir);
+            *path = dir.join(rest.collect::<PathBuf>());
+        }
+        match found.first() {
             Some(found) => {
                 if !describe(&name, found, verbose) {
                     status = 1;
@@ -1447,7 +1740,7 @@ fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             "return",
             "can only `return' from a function or sourced script",
         );
-        return 1;
+        return 2;
     }
     let status = match args.as_slice() {
         [] => {
@@ -1858,6 +2151,8 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                     .parse::<i32>()
                     .map(|n| if n > 128 { n - 128 } else { n });
                 match num {
+                    // 0 is the EXIT condition (as bash and yash).
+                    Ok(0) => outln!("EXIT"),
                     Ok(num) => match Sys::signal_names().iter().find(|(n, _)| *n == num) {
                         Some((_, name)) => outln!("{name}"),
                         None => {
@@ -1947,7 +2242,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             match target.parse::<i32>() {
                 Ok(pid) => Sys::send_signal(pid, signal)
                     .map_err(|err| format!("({pid}) - {}", crate::error_reason(&err))),
-                Err(_) => Err(format!("{target}: arguments must be process or job IDs")),
+                Err(_) => Err(format!("`{target}': not a pid or valid job spec")),
             }
         };
         if let Err(err) = result {
@@ -1970,20 +2265,19 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         "break" | "continue" => loop_jump(&name.to_string_lossy(), operands(args), jobs),
         "return" => return_builtin(operands(args), jobs),
         "local" => local(args.collect(), jobs),
-        "cd" => cd_in(args.collect(), Some(jobs)),
+        "cd" => cd_in(args.collect(), Some(jobs), false),
         "fg" => fg(args.collect(), jobs),
         "bg" => bg(args.collect(), jobs),
         "jobs" => jobs_builtin(args.collect(), jobs),
         "wait" => wait(args.collect(), jobs),
         "kill" => kill(args.collect(), jobs),
         "export" => export(args.collect(), jobs),
-        "umask" => match (args.next(), args.next()) {
-            (arg, None) => umask(arg),
-            _ => {
-                errln!("umask: takes one optional argument");
-                1
-            }
-        },
+        "umask" => umask(args.collect()),
+        "pwd" => pwd(args.collect(), jobs),
+        "times" => times(),
+        "echo" => crate::printf::echo(&args.collect::<Vec<_>>()),
+        "printf" => crate::printf::printf(&args.collect::<Vec<_>>()),
+        "hash" => hash(args.collect(), jobs),
         "unset" => unset(args.collect(), jobs),
         "set" => set(args.collect(), jobs),
         "trap" => crate::traps::trap(args.collect(), jobs),
@@ -2059,6 +2353,14 @@ fn operands(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
 fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let count = match args.as_slice() {
         [] => 1,
+        [_, _, ..] => {
+            // As bash: an error that leaves every loop (dash ignores the extra operands).
+            builtin_warning(name, "too many arguments");
+            if jobs.loop_depth() > 0 {
+                jobs.set_jump(Some(crate::jobs::Jump::Break(jobs.loop_depth())));
+            }
+            return 2;
+        }
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             Ok(n) if n <= 0 => {
                 // As bash: an error, and it leaves every loop.
@@ -2077,10 +2379,6 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 return 2;
             }
         },
-        _ => {
-            builtin_warning(name, "too many arguments");
-            return 2;
-        }
     };
     let count = count.min(jobs.loop_depth());
     if count > 0 {
@@ -2120,10 +2418,10 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// The names of the shell's built-in commands (the ones run_builtin runs).
 pub const BUILTIN_NAMES: &[&str] = &[
-    ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "eval", "exec",
-    "exit", "export", "false", "fg", "getopts", "jobs", "kill", "local", "read", "readonly",
-    "return", "set", "shift", "source", "test", "trap", "true", "type", "ulimit", "umask",
-    "unalias", "unset", "wait",
+    ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "echo", "eval",
+    "exec", "exit", "export", "false", "fg", "getopts", "hash", "jobs", "kill", "local", "printf",
+    "pwd", "read", "readonly", "return", "set", "shift", "source", "test", "times", "trap", "true",
+    "type", "ulimit", "umask", "unalias", "unset", "wait",
 ];
 
 /// POSIX's special built-ins (2.14), which a function can't replace.
@@ -2202,9 +2500,14 @@ mod tests {
     #[test]
     fn logical_paths() {
         assert_eq!(
-            normalize_logical(Path::new("/a/b/../c/./d/..")),
-            PathBuf::from("/a/c")
+            canonical_logical(Path::new("/usr/./bin/../bin/..")).unwrap(),
+            PathBuf::from("/usr")
         );
-        assert_eq!(normalize_logical(Path::new("/../..")), PathBuf::from("/"));
+        assert_eq!(
+            canonical_logical(Path::new("/../..")).unwrap(),
+            PathBuf::from("/")
+        );
+        // .. after a name that isn't a directory is an error (as cd file/.. in sh).
+        assert!(canonical_logical(Path::new("/no-such-dir-here/..")).is_err());
     }
 }
