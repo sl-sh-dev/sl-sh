@@ -51,6 +51,57 @@ pub enum CommandKind {
     },
     /// `( program )`
     Subshell(Program),
+    /// `{ program; }`, run in this shell.
+    Group(Program),
+    /// `if cond; then body; elif cond; then body; else body; fi`: the if and elif branches in
+    /// order, then the else body.
+    If {
+        branches: Vec<(Program, Program)>,
+        otherwise: Option<Program>,
+    },
+    /// `while cond; do body; done`, or with until set `until cond; do body; done`.
+    Loop {
+        until: bool,
+        cond: Program,
+        body: Program,
+    },
+    /// `for name in words; do body; done`; words is None for `for name; do` (the positional
+    /// parameters).
+    For {
+        name: String,
+        words: Option<Vec<Word>>,
+        body: Program,
+    },
+    /// `case word in pattern|pattern) body;; ... esac`
+    Case { word: Word, arms: Vec<CaseArm> },
+}
+
+/// One `pattern|pattern) body;;` of a case command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseArm {
+    pub patterns: Vec<Word>,
+    pub body: Program,
+}
+
+impl CommandKind {
+    /// The programs a compound command contains, in order.
+    pub fn programs_mut(&mut self) -> Vec<&mut Program> {
+        match self {
+            CommandKind::Simple { .. } => Vec::new(),
+            CommandKind::Subshell(program) | CommandKind::Group(program) => vec![program],
+            CommandKind::If {
+                branches,
+                otherwise,
+            } => branches
+                .iter_mut()
+                .flat_map(|(cond, body)| [cond, body])
+                .chain(otherwise.as_mut())
+                .collect(),
+            CommandKind::Loop { cond, body, .. } => vec![cond, body],
+            CommandKind::For { body, .. } => vec![body],
+            CommandKind::Case { arms, .. } => arms.iter_mut().map(|arm| &mut arm.body).collect(),
+        }
+    }
 }
 
 /// NAME=value
@@ -237,12 +288,82 @@ impl Display for Command {
                 write!(f, "({program})")?;
                 sep = " ";
             }
+            kind => {
+                write_compound(f, kind)?;
+                sep = " ";
+            }
         }
         for redirect in &self.redirects {
             write!(f, "{sep}{redirect}")?;
             sep = " ";
         }
         Ok(())
+    }
+}
+
+/// A list inside a compound command, with the `;` it needs before a reserved word (none after
+/// `&`).
+struct List<'a>(&'a Program);
+
+impl Display for List<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)?;
+        match self.0.0.last() {
+            Some(item) if item.background => Ok(()),
+            _ => f.write_str(";"),
+        }
+    }
+}
+
+fn write_compound(f: &mut Formatter<'_>, kind: &CommandKind) -> fmt::Result {
+    match kind {
+        CommandKind::Group(program) => write!(f, "{{ {} }}", List(program)),
+        CommandKind::If {
+            branches,
+            otherwise,
+        } => {
+            for (i, (cond, body)) in branches.iter().enumerate() {
+                let word = if i == 0 { "if" } else { " elif" };
+                write!(f, "{word} {} then {}", List(cond), List(body))?;
+            }
+            if let Some(body) = otherwise {
+                write!(f, " else {}", List(body))?;
+            }
+            f.write_str(" fi")
+        }
+        CommandKind::Loop { until, cond, body } => {
+            let word = if *until { "until" } else { "while" };
+            write!(f, "{word} {} do {} done", List(cond), List(body))
+        }
+        CommandKind::For { name, words, body } => {
+            write!(f, "for {name}")?;
+            if let Some(words) = words {
+                f.write_str(" in")?;
+                for word in words {
+                    write!(f, " {word}")?;
+                }
+            }
+            write!(f, "; do {} done", List(body))
+        }
+        CommandKind::Case { word, arms } => {
+            write!(f, "case {word} in")?;
+            for arm in arms {
+                // A bare esac first would end the case: (esac) keeps it a pattern.
+                let esac = arm
+                    .patterns
+                    .first()
+                    .is_some_and(|p| p.to_string() == "esac");
+                f.write_str(if esac { " (" } else { " " })?;
+                join(f, &arm.patterns, "|")?;
+                f.write_str(")")?;
+                if !arm.body.0.is_empty() {
+                    write!(f, " {}", arm.body)?;
+                }
+                f.write_str(";;")?;
+            }
+            f.write_str(" esac")
+        }
+        CommandKind::Simple { .. } | CommandKind::Subshell(_) => Ok(()),
     }
 }
 

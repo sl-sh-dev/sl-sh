@@ -7,11 +7,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
 use std::ptr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::jobs::{Job, JobStatus, Jobs, PidStatus};
 pub use crate::platform::unix::umask::mode_t;
 use crate::platform::{FromFileDesc, Platform, RLimit, RLimitVals};
-use crate::signals::test_clear_sigint;
+use crate::signals::{note_interrupt, test_clear_sigint};
 use nix::libc;
 use nix::sys::signal::{self, SigHandler, Signal, kill};
 use nix::sys::termios;
@@ -25,6 +26,9 @@ mod umask;
 pub type RlimitResource = nix::libc::c_int;
 #[cfg(any(target_env = "gnu", target_env = "uclibc"))]
 pub type RlimitResource = nix::libc::__rlimit_resource_t;
+
+/// The shell's terminal fd (see Platform::keep_terminal).
+static TERMINAL: AtomicI32 = AtomicI32::new(libc::STDIN_FILENO);
 
 pub struct Sys {}
 impl Platform for Sys {
@@ -42,10 +46,10 @@ impl Platform for Sys {
         term_settings: &UnixTermSettings,
         shell_pid: UnixPid,
     ) -> Result<(), io::Error> {
-        let stdin = UnixFileDesc(0);
-        termios::tcsetattr(stdin, termios::SetArg::TCSANOW, &term_settings.0)?;
+        let terminal = Self::terminal();
+        termios::tcsetattr(terminal, termios::SetArg::TCSANOW, &term_settings.0)?;
         // XXX TODO- be more specific if the next line fails (ie only turn off tty if that is the error)?
-        unistd::tcsetpgrp(stdin, unistd::Pid::from_raw(shell_pid.0))?;
+        unistd::tcsetpgrp(terminal, unistd::Pid::from_raw(shell_pid.0))?;
         Ok(())
     }
 
@@ -82,6 +86,34 @@ impl Platform for Sys {
         /* Grab control of the terminal.  */
         let pgid = unistd::getpid();
         Ok(unistd::tcsetpgrp(terminal, pgid)?)
+    }
+
+    fn keep_terminal(terminal: UnixFileDesc) {
+        // High, out of the way of fds a user redirects (as bash does: 255, or the highest the
+        // fd limit allows), and closed in children (close_cloexec_fds).
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let high = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+            (limit.rlim_cur.saturating_sub(1)).clamp(10, 255) as libc::c_int
+        } else {
+            255
+        };
+        let mut copy = unsafe { libc::fcntl(terminal.0, libc::F_DUPFD_CLOEXEC, high) };
+        if copy < 0 {
+            copy = unsafe { libc::fcntl(terminal.0, libc::F_DUPFD_CLOEXEC, 10) };
+        }
+        if copy >= 0 {
+            let old = TERMINAL.swap(copy, Ordering::Relaxed);
+            if old > 2 {
+                unsafe { libc::close(old) };
+            }
+        }
+    }
+
+    fn terminal() -> UnixFileDesc {
+        UnixFileDesc(TERMINAL.load(Ordering::Relaxed))
     }
 
     /// Return the input and output file descriptors for an anonymous pipe.
@@ -144,6 +176,8 @@ impl Platform for Sys {
             }
             reset_child_signals();
             close_cloexec_fds(keep);
+            // The shell's copy of the terminal was closed; a child has no job control.
+            TERMINAL.store(libc::STDIN_FILENO, Ordering::Relaxed);
             jobs.set_interactive(false);
             jobs.set_no_tty();
             let status = child(jobs);
@@ -198,10 +232,7 @@ impl Platform for Sys {
     ) -> Result<i32, io::Error> {
         let pgid = job.pgid();
         job.set_background(false);
-        unistd::tcsetpgrp(
-            UnixFileDesc(libc::STDIN_FILENO),
-            unistd::Pid::from_raw(pgid.0),
-        )?;
+        unistd::tcsetpgrp(Self::terminal(), unistd::Pid::from_raw(pgid.0))?;
         if let JobStatus::Stopped = job.status() {
             signal::kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGCONT)?;
         }
@@ -488,9 +519,11 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
     let mut stop_status = None;
     let mut int_cnt = 0;
     let pgid = job.pgid();
-    // Forget a SIGINT from before this wait (Ctrl-C while the shell itself was busy), or it
-    // would interrupt this job.
-    test_clear_sigint();
+    // A SIGINT from before this wait (Ctrl-C while the shell itself was busy) must not
+    // interrupt this job, but the shell still stops what it is running (see note_interrupt).
+    if test_clear_sigint() {
+        note_interrupt();
+    }
     let mut i = 0;
     while let Some(pid) = job.pids().get(i) {
         if stop_status.is_some() {
@@ -688,7 +721,7 @@ fn setup_group_term(pid: UnixPid, job: &Job) {
         }
         // Only a foreground job gets the terminal.
         if !job.background()
-            && let Err(_err) = unistd::tcsetpgrp(UnixFileDesc(libc::STDIN_FILENO), pgid)
+            && let Err(_err) = unistd::tcsetpgrp(Sys::terminal(), pgid)
         {
             // Ignore, do in parent and child.
         }

@@ -268,6 +268,12 @@ mod tests {
         assert!(!input_complete("(prn 1"));
         assert!(input_complete("ls -l"));
         assert!(!input_complete("ls |"));
+        // Enter inside a compound command continues the line.
+        assert!(!input_complete("if true; then"));
+        assert!(!input_complete("for f in *.jpg; do\n  echo $f"));
+        assert!(input_complete("for f in *.jpg; do\n  echo $f\ndone"));
+        assert!(!input_complete("case $x in\n  a) echo a;;"));
+        assert!(input_complete("{ echo a; }"));
         assert!(!input_complete("echo 'abc"));
         assert!(!input_complete("ls \\"));
         // Lisp-balanced, though not a complete shell command.

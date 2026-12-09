@@ -2,10 +2,10 @@
 //! redirections undone afterwards; everything else runs in forked children.
 
 use super::ast::*;
-use super::expand::{expand_target, expand_text, expand_words};
+use super::expand::{expand_pattern, expand_target, expand_text, expand_words};
 use super::parse::{ParseError, parse};
 use crate::builtins::{self, run_builtin};
-use crate::jobs::{Job, Jobs};
+use crate::jobs::{Job, Jobs, Jump};
 use crate::platform::{Platform, Sys};
 use crate::run::finish_run;
 use nix::libc;
@@ -16,7 +16,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 
 /// Special built-ins (2.14): assignments before them stay set.
-const SPECIAL_BUILTINS: &[&str] = &[":", "exit", "export", "unset"];
+const SPECIAL_BUILTINS: &[&str] = &[":", "break", "continue", "exit", "export", "unset"];
 
 /// Parse text (substituting aliases) and run it.  Returns the exit status, or the syntax error
 /// (nothing is run then).
@@ -37,7 +37,20 @@ pub fn capture_text(text: &str, jobs: &mut Jobs) -> Result<String, ParseError> {
     Ok(capture(&program, jobs))
 }
 
+/// Run a program (a whole command line or script unit): a break, continue or Ctrl-C that
+/// reaches the top ends here.
 pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
+    // Forget a Ctrl-C from before (while Lisp code ran, for instance).
+    if jobs.interactive() {
+        crate::signals::take_interrupt();
+    }
+    let status = run_list(program, jobs);
+    jobs.set_jump(None);
+    status
+}
+
+/// Run a list, stopping early for a jump (break, continue, Ctrl-C).
+fn run_list(program: &Program, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     for item in &program.0 {
         status = if item.background {
@@ -45,8 +58,7 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
         } else {
             run_and_or(&item.and_or, jobs)
         };
-        // Ctrl-C (a foreground job killed by SIGINT) stops the rest of an interactive line.
-        if jobs.interactive() && status == 128 + libc::SIGINT {
+        if jobs.jump().is_some() {
             break;
         }
     }
@@ -56,7 +68,7 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
 fn run_and_or(and_or: &AndOr, jobs: &mut Jobs) -> i32 {
     let mut status = run_pipeline(&and_or.first, jobs, false);
     for (op, pipeline) in &and_or.rest {
-        if jobs.interactive() && status == 128 + libc::SIGINT {
+        if jobs.jump().is_some() {
             break;
         }
         if (*op == AndOrOp::And) == (status == 0) {
@@ -179,6 +191,12 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
             }
         }
     };
+    // Ctrl-C (the shell got SIGINT, or a foreground command was killed by it) stops everything
+    // in an interactive shell: the rest of the line, and any loop.  A command that only exits
+    // with status 130 does not.
+    if !background && jobs.interactive() && crate::signals::take_interrupt() {
+        jobs.set_jump(Some(Jump::Interrupt));
+    }
     let status = if pipeline.bang && !background {
         i32::from(status == 0)
     } else {
@@ -276,6 +294,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         CommandKind::Subshell(_) => {
             return fork_and_wait(command, jobs, |jobs| run_in_child(command, jobs));
         }
+        _ => return run_compound_here(command, jobs),
     };
     // A command that is only assignments and redirections exits with the status of its last
     // command substitution ($(false) alone is 1).
@@ -284,6 +303,9 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         Ok(argv) => argv,
         Err(err) => return report(err),
     };
+    if interrupted(jobs) {
+        return 128 + libc::SIGINT;
+    }
     let Some(name) = argv.first() else {
         return assign_only(assigns, &command.redirects, jobs);
     };
@@ -312,10 +334,6 @@ fn fork_and_wait(command: &Command, jobs: &mut Jobs, child: impl FnMut(&mut Jobs
 /// with, if it doesn't exec.
 fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
     match &command.kind {
-        CommandKind::Subshell(program) => match apply_redirects(&command.redirects, jobs, None) {
-            Ok(_) => run_program(program, jobs),
-            Err(err) => report(err),
-        },
         CommandKind::Simple { assigns, words } => {
             jobs.take_subst_status();
             match expand_words(words, jobs) {
@@ -323,7 +341,133 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
                 Err(err) => report(err),
             }
         }
+        kind => match apply_redirects(&command.redirects, jobs, None) {
+            Ok(_) => run_compound(kind, jobs),
+            Err(err) => report(err),
+        },
     }
+}
+
+/// Run a compound command (not a subshell) in the shell: its redirections last while it runs.
+fn run_compound_here(command: &Command, jobs: &mut Jobs) -> i32 {
+    let mut saved = Vec::new();
+    let status = match apply_redirects(&command.redirects, jobs, Some(&mut saved)) {
+        Ok(()) => run_compound(&command.kind, jobs),
+        Err(err) => report(err),
+    };
+    restore_fds(saved);
+    status
+}
+
+/// Run the commands of a compound command (2.9.4), without its redirections.
+fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
+    let result = match kind {
+        CommandKind::Simple { .. } => unreachable!("not a compound command"),
+        CommandKind::Subshell(program) | CommandKind::Group(program) => Ok(run_list(program, jobs)),
+        CommandKind::If {
+            branches,
+            otherwise,
+        } => Ok(run_if(branches, otherwise.as_ref(), jobs)),
+        CommandKind::Loop { until, cond, body } => Ok(run_loop(jobs, |jobs| {
+            let status = run_list(cond, jobs);
+            if jobs.jump().is_none() && (status == 0) == *until {
+                return None;
+            }
+            if jobs.jump().is_some() {
+                return Some(status);
+            }
+            Some(run_list(body, jobs))
+        })),
+        CommandKind::For { name, words, body } => run_for(name, words.as_deref(), body, jobs),
+        CommandKind::Case { word, arms } => run_case(word, arms, jobs),
+    };
+    result.unwrap_or_else(report)
+}
+
+/// if: the body of the first branch whose condition succeeds, else the else body.  The status is
+/// that of the body run, or 0 if none was.
+fn run_if(branches: &[(Program, Program)], otherwise: Option<&Program>, jobs: &mut Jobs) -> i32 {
+    for (cond, body) in branches {
+        let status = run_list(cond, jobs);
+        if jobs.jump().is_some() {
+            return status;
+        }
+        if status == 0 {
+            return run_list(body, jobs);
+        }
+    }
+    otherwise.map_or(0, |body| run_list(body, jobs))
+}
+
+/// Run a loop.  pass runs one pass and returns its status, or None when the loop is done.  The
+/// status is that of the last pass, or 0 if there was none.  Takes the break or continue meant
+/// for this loop.
+fn run_loop(jobs: &mut Jobs, mut pass: impl FnMut(&mut Jobs) -> Option<i32>) -> i32 {
+    jobs.set_in_loop(true);
+    let mut status = 0;
+    while let Some(pass_status) = pass(jobs) {
+        status = pass_status;
+        match jobs.jump() {
+            None => {}
+            Some(Jump::Break(n)) => {
+                jobs.set_jump((n > 1).then_some(Jump::Break(n - 1)));
+                break;
+            }
+            Some(Jump::Continue(n)) if n > 1 => {
+                jobs.set_jump(Some(Jump::Continue(n - 1)));
+                break;
+            }
+            Some(Jump::Continue(_)) => jobs.set_jump(None),
+            Some(Jump::Interrupt) => break,
+        }
+    }
+    jobs.set_in_loop(false);
+    status
+}
+
+/// for name in words: the words are expanded (split and globbed) first; without `in`, the
+/// positional parameters.
+fn run_for(
+    name: &str,
+    words: Option<&[Word]>,
+    body: &Program,
+    jobs: &mut Jobs,
+) -> Result<i32, String> {
+    let values: Vec<OsString> = match words {
+        Some(words) => {
+            let values = expand_words(words, jobs)?;
+            if interrupted(jobs) {
+                return Ok(128 + libc::SIGINT);
+            }
+            values
+        }
+        None => jobs.positional().iter().map(OsString::from).collect(),
+    };
+    let mut values = values.into_iter();
+    Ok(run_loop(jobs, |jobs| {
+        let value = values.next()?;
+        if builtins::set_var(jobs, name.into(), value) != 0 {
+            return None;
+        }
+        Some(run_list(body, jobs))
+    }))
+}
+
+/// case: run the body of the first arm with a pattern matching the word.  The status is the
+/// body's, or 0 if no pattern matched.
+fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, String> {
+    let word = expand_text(word, jobs)?;
+    if interrupted(jobs) {
+        return Ok(128 + libc::SIGINT);
+    }
+    for arm in arms {
+        for pattern in &arm.patterns {
+            if crate::glob::matches(&expand_pattern(pattern, jobs)?, &word) {
+                return Ok(run_list(&arm.body, jobs));
+            }
+        }
+    }
+    Ok(0)
 }
 
 /// In a forked child: set the assignments in the environment, redirect, then run a built-in or
@@ -434,7 +578,13 @@ pub fn capture(program: &Program, jobs: &mut Jobs) -> String {
         result.and_then(|()| file.read_to_end(&mut output).map(|_| ()))
     });
     let status = match started {
-        Ok(()) => Sys::wait_job(&mut job).unwrap_or(0),
+        Ok(()) => {
+            let status = Sys::wait_job(&mut job).unwrap_or(0);
+            if job.killed_by(libc::SIGINT) {
+                crate::signals::note_interrupt();
+            }
+            status
+        }
         Err(err) => {
             if !job.is_empty() {
                 Sys::wait_job(&mut job);
@@ -444,6 +594,18 @@ pub fn capture(program: &Program, jobs: &mut Jobs) -> String {
     };
     jobs.set_subst_status(status);
     String::from_utf8_lossy(&output).into_owned()
+}
+
+/// Before running a command whose words were just expanded: was there a Ctrl-C (while a
+/// `$(...)` in them ran, or while the shell was busy)?  Then an interactive shell runs nothing
+/// more of the line (`rm $(find ...)` must not run with half the output).
+fn interrupted(jobs: &mut Jobs) -> bool {
+    if jobs.interactive() && crate::signals::take_interrupt() {
+        jobs.set_jump(Some(Jump::Interrupt));
+        true
+    } else {
+        false
+    }
 }
 
 /// Print an error the way sh does and return status 1.

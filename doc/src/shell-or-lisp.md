@@ -109,13 +109,24 @@ Shell commands follow POSIX sh, with a few bash extensions:
 - **Brace expansion** as in bash: `a{b,c}` and `{1..3}`.
 - **Aliases** are replaced by their text when a line is read, so an alias can hold a pipe or
   a list (`alias up='tr a-z A-Z | cat'`). An alias defined on a line takes effect on the next.
-- **Not yet:** `if`, `while`, `for`, `case`, `{ ...; }`, functions and `$((...))`.
+- **Compound commands** as in sh: `{ ...; }` (runs in the shell, so `{ x=1; }` sets `x`),
+  `( ... )`, `if ... then ... elif ... else ... fi`, `while` and `until ... do ... done`,
+  `for x in words; do ... done` (`for x; do` loops over the arguments), `case word in pat|pat)
+  ... ;; esac`, and `break [n]` and `continue [n]`. Each can be redirected or piped as a whole
+  (`for f in *; do echo $f; done | sort`). At the prompt, Enter inside an unfinished one starts
+  a new line, and Ctrl-C stops a whole loop.
+- **`break` and `continue` in a subshell inside a loop** (`( ... )`, or a pipeline element,
+  which also runs in a subshell) act as in dash: they end the subshell, and the loop
+  outside goes on. So `for i in 1 2; do (break; echo no); echo $i; done` prints 1 and 2.
+  bash ignores them there (the subshell is not in a loop of its own) and prints `no` too.
+  POSIX leaves this unspecified.
+- **Not yet:** functions and `$((...))`.
 
 ## Scripts, `-c` and piped input
 
 - **`slosh -c`:** the text is read one unit at a time. A unit is a complete Lisp form or a
   complete shell command (lines continued with `\`, a trailing `|`, `&&` or `||`, an open
-  quote, or a here-document join the next lines). Each unit runs as Lisp or as a shell command. So Lisp and shell
+  quote, a here-document, or an unfinished `if`, loop, `case` or `{` join the next lines). Each unit runs as Lisp or as a shell command. So Lisp and shell
   lines can be mixed:
 
   ```sh

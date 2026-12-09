@@ -24,6 +24,11 @@ pub trait Platform {
     /// Grab control of terminal.
     /// Used for shell startup.
     fn grab_terminal(terminal: FileDesc) -> Result<(), io::Error>;
+    /// Keep a private copy of the shell's terminal for job control, so redirecting stdin (as
+    /// `{ ...; } < file` does in the shell) doesn't lose it.  Used for shell startup.
+    fn keep_terminal(terminal: FileDesc);
+    /// The shell's terminal (see keep_terminal; stdin before that).
+    fn terminal() -> FileDesc;
     /// Return the input and output file descriptors for an anonymous pipe.
     fn anon_pipe() -> Result<(FileDesc, FileDesc), io::Error>;
     /// Close a raw file descriptor.

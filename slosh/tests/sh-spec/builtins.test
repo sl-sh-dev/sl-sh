@@ -48,7 +48,6 @@ cd link
 echo ${PWD##*/}
 cd ..
 case $PWD in */link) echo still link;; *) echo parent;; esac
-## slosh-fails: Phase 2: case
 ## stdout:
 link
 parent
@@ -121,7 +120,7 @@ ls -l f | cut -c1-10
 
 #### read a line
 echo 'a b c' | { read x y; echo "$x|$y"; }
-## slosh-fails: Phase 2: { } group; Phase 4: read
+## slosh-fails: Phase 4: read
 ## stdout: a|b c
 
 #### read from a file
@@ -231,7 +230,6 @@ kill -l | grep -c HUP
 
 #### ulimit -n is a number
 case $(ulimit -n) in unlimited|[0-9]*) echo ok;; *) echo bad;; esac
-## slosh-fails: Phase 2: case
 ## stdout: ok
 
 #### export several variables

@@ -173,6 +173,13 @@ impl Job {
         self.set_pid_status(pid, PidStatus::Signaled(pid, signal));
     }
 
+    /// True if a process of the job was killed by signal.
+    pub fn killed_by(&self, signal: OsSignal) -> bool {
+        self.pids
+            .iter()
+            .any(|pid| matches!(pid, PidStatus::Signaled(_, sig) if *sig == signal))
+    }
+
     /// True if every process in the job has finished.
     pub fn all_finished(&self) -> bool {
         self.pids.iter().all(PidStatus::finished)
@@ -290,6 +297,22 @@ pub struct Jobs {
     positional: Vec<String>,
     /// The status of the last command substitution (the status of a command with no name).
     subst_status: Option<i32>,
+    /// How many loops are running (for break and continue).
+    loop_depth: usize,
+    /// A jump out of the commands being run, waiting for the loop (or the top) to take it.
+    jump: Option<Jump>,
+}
+
+/// A jump out of the commands being run: the rest of each list is skipped until a loop (for
+/// break and continue) or the top level takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jump {
+    /// `break n`: leave n loops.
+    Break(usize),
+    /// `continue n`: leave n - 1 loops and start the next pass of the one after them.
+    Continue(usize),
+    /// Ctrl-C killed a foreground command: stop everything (an interactive shell).
+    Interrupt,
 }
 
 impl Jobs {
@@ -316,7 +339,33 @@ impl Jobs {
             arg0: crate::shell_name(),
             positional: Vec::new(),
             subst_status: None,
+            loop_depth: 0,
+            jump: None,
         }
+    }
+
+    /// How many loops are running.
+    pub fn loop_depth(&self) -> usize {
+        self.loop_depth
+    }
+
+    /// Enter (true) or leave (false) a loop.
+    pub fn set_in_loop(&mut self, entering: bool) {
+        if entering {
+            self.loop_depth += 1;
+        } else {
+            self.loop_depth = self.loop_depth.saturating_sub(1);
+        }
+    }
+
+    /// The jump waiting to be taken, if any.
+    pub fn jump(&self) -> Option<Jump> {
+        self.jump
+    }
+
+    /// Start a jump (or clear it with None).
+    pub fn set_jump(&mut self, jump: Option<Jump>) {
+        self.jump = jump;
     }
 
     /// The shell's pid (`$$`, the same in a subshell).
@@ -369,7 +418,7 @@ impl Jobs {
     }
 
     pub fn cap_term(&mut self) {
-        self.term_settings = Sys::get_term_settings(STDIN_FILENO).ok();
+        self.term_settings = Sys::get_term_settings(Sys::terminal()).ok();
     }
 
     /// Create a new job.  It has no job number until it goes on the jobs list (push_job).
@@ -627,7 +676,6 @@ impl Jobs {
 
     /// Restore terminal settings and put the shell back into the foreground.
     pub fn restore_terminal(&self) {
-        // This assumes file descriptor 0 (STDIN) is the terminal.
         // Move the shell back into the foreground.
         if let Some(term_settings) = &self.term_settings {
             // Restore terminal settings.

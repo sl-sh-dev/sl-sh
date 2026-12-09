@@ -1,6 +1,5 @@
 #### brace group
 { echo a; echo b; }
-## slosh-fails: Phase 2: { } group
 ## stdout:
 a
 b
@@ -9,7 +8,6 @@ b
 x=1
 { x=2; }
 echo $x
-## slosh-fails: Phase 2: { } group
 ## stdout: 2
 
 #### subshell
@@ -34,17 +32,14 @@ test -d d && echo still here
 
 #### if then
 if true; then echo yes; fi
-## slosh-fails: Phase 2: if/for
 ## stdout: yes
 
 #### if else
 if false; then echo yes; else echo no; fi
-## slosh-fails: Phase 2: if/for
 ## stdout: no
 
 #### if elif
 if false; then echo 1; elif true; then echo 2; else echo 3; fi
-## slosh-fails: Phase 2: if/for
 ## stdout: 2
 
 #### if on several lines
@@ -52,24 +47,21 @@ if true
 then
   echo yes
 fi
-## slosh-fails: Phase 2: if/for
 ## stdout: yes
 
 #### if with a test
 x=5
 if [ "$x" -gt 3 ]; then echo big; fi
-## slosh-fails: Phase 2: if/for
 ## stdout: big
 
 #### if with no branch taken has status 0
 if false; then echo no; fi
-## slosh-fails: Phase 2: if/for
 ## status: 0
 
 #### while loop
 i=0
 while [ $i -lt 3 ]; do echo $i; i=$((i + 1)); done
-## slosh-fails: Phase 2: while
+## slosh-fails: Phase 3: $((...))
 ## stdout:
 0
 1
@@ -78,14 +70,13 @@ while [ $i -lt 3 ]; do echo $i; i=$((i + 1)); done
 #### until loop
 i=0
 until [ $i -ge 2 ]; do echo $i; i=$((i + 1)); done
-## slosh-fails: Phase 2: until
+## slosh-fails: Phase 3: $((...))
 ## stdout:
 0
 1
 
 #### for loop
 for x in a b c; do echo $x; done
-## slosh-fails: Phase 2: if/for
 ## stdout:
 a
 b
@@ -94,7 +85,6 @@ c
 #### for loop over a glob
 touch f1 f2
 for f in f*; do echo $f; done
-## slosh-fails: Phase 2: if/for
 ## stdout:
 f1
 f2
@@ -102,7 +92,7 @@ f2
 #### for loop over positional parameters
 set -- p q
 for x; do echo $x; done
-## slosh-fails: Phase 2: if/for
+## slosh-fails: Phase 4: set --
 ## stdout:
 p
 q
@@ -113,7 +103,6 @@ for x in 1 2 3 4; do
   if [ $x = 4 ]; then break; fi
   echo $x
 done
-## slosh-fails: Phase 2: for, if, break, continue
 ## stdout:
 1
 3
@@ -125,23 +114,19 @@ case $x in
   *.c) echo source;;
   *) echo other;;
 esac
-## slosh-fails: Phase 2: case
 ## stdout: source
 
 #### case with alternatives
 case b in a|b) echo ab;; esac
-## slosh-fails: Phase 2: case
 ## stdout: ab
 
 #### case with no match
 case z in a) echo a;; esac
 echo $?
-## slosh-fails: Phase 2: case
 ## stdout: 0
 
 #### nested loops
 for a in 1 2; do for b in x y; do echo $a$b; done; done
-## slosh-fails: Phase 2: for
 ## stdout:
 1x
 1y
@@ -150,14 +135,13 @@ for a in 1 2; do for b in x y; do echo $a$b; done; done
 
 #### loop output into a pipe
 for x in b a; do echo $x; done | sort
-## slosh-fails: Phase 2: for
 ## stdout:
 a
 b
 
 #### while read loop
 printf 'one\ntwo\n' | while read line; do echo "got $line"; done
-## slosh-fails: Phase 2: while
+## slosh-fails: Phase 4: read
 ## stdout:
 got one
 got two
@@ -165,3 +149,206 @@ got two
 #### keywords are only keywords as the first word
 echo if then fi
 ## stdout: if then fi
+
+#### continue in a nested loop goes to the outer loop
+for a in 1 2; do for b in x y; do echo $a$b; continue 2; done; done
+## stdout:
+1x
+2x
+
+#### break leaves several loops, and has status 0
+for a in 1 2; do for b in x y; do echo $a$b; false; break 2; done; done
+echo $?
+## stdout:
+1x
+0
+
+#### break outside a loop does nothing
+break
+echo after
+## stdout: after
+
+#### until and while with no pass have status 0
+false
+until true; do echo no; done
+echo $?
+while false; do echo no; done
+echo $?
+## stdout:
+0
+0
+
+#### a while loop ended by break
+while true; do echo once; break; done
+## stdout: once
+
+#### for without in, on several lines
+for x
+do
+  echo $x
+done
+echo end
+## stdout: end
+
+#### for with an empty list
+for x in; do echo no; done
+echo $?
+## stdout: 0
+
+#### a loop variable stays set after the loop
+for x in a b; do :; done
+echo $x
+## stdout: b
+
+#### case patterns: parenthesis, quoting, and an expanded pattern
+case x in (x) echo paren;; esac
+case 'a*' in 'a*') echo quoted;; esac
+y='a*'
+case abc in $y) echo pattern;; esac
+case abc in "$y") echo no;; *) echo literal;; esac
+## stdout:
+paren
+quoted
+pattern
+literal
+
+#### case with an empty arm and the last arm without ;;
+case a in a) ;; esac
+echo $?
+case b in a) echo a;; b) echo b
+esac
+## stdout:
+0
+b
+
+#### case on several lines
+case foo in
+  f*)
+    echo starts with f
+    ;;
+  *)
+    echo other
+    ;;
+esac
+## stdout: starts with f
+
+#### case inside a command substitution
+echo $(case a in a) echo yes;; esac)
+## stdout: yes
+
+#### a here-document inside if
+if true; then
+cat <<EOF
+in if
+EOF
+fi
+## stdout: in if
+
+#### redirect and pipe a loop
+for x in b a; do echo $x; done > out
+cat out
+while true; do echo w; break; done | cat
+## stdout:
+b
+a
+w
+
+#### a group in the background
+{ echo bg; } &
+wait
+## stdout: bg
+
+#### an if condition is a list
+if false; true; then echo yes; fi
+## stdout: yes
+
+#### reserved words are plain words as arguments
+echo if then fi do done { } case esac in
+## stdout: if then fi do done { } case esac in
+
+#### a reserved word out of place is a syntax error
+fi
+## status: 2
+## stderr: nonempty
+
+#### an empty body is a syntax error
+if true; then fi
+## status: 2
+## stderr: nonempty
+
+#### a bad for variable is a syntax error
+for 1 in a; do :; done
+## status: 2
+## stderr: nonempty
+
+
+#### a reserved word after a compound command needs no separator
+if (true) then echo a; fi
+if { true; } then (echo b) fi
+{ { echo c; } }
+for i in d; do for j in e; do echo $i$j; done done
+case f in f) case g in g) echo fg;; esac esac
+## stdout:
+a
+b
+c
+de
+fg
+
+#### a reserved word that doesn't end the list is still an error
+{ echo a; } if
+## status: 2
+## stderr: nonempty
+
+#### an alias can stand for a reserved word
+alias end=fi
+alias d='do echo'
+if true; then echo y; end
+for i in a; d $i; done
+## stdout:
+y
+a
+
+#### esac can be a pattern
+case esac in (esac) echo e;; esac
+## stdout: e
+
+#### a command that exits 130 doesn't stop a loop
+for i in 1 2; do sh -c 'exit 130'; echo i=$i; done
+echo rest
+## stdout:
+i=1
+i=2
+rest
+
+#### a loop with stdin redirected
+printf 'x\ny\n' > in
+for i in 1 2; do head -1; done < in
+## stdout:
+x
+y
+
+#### break in a subshell inside a loop ends the subshell (as dash; bash ignores it)
+for i in 1 2; do (break; echo no); echo i=$i; done
+for i in 1 2; do (for j in a; do break 2; done; echo no); echo j=$i; done
+for i in 1 2; do echo x | while read x; do break 2; done; echo k=$i; done
+## skip: bash
+## stdout:
+i=1
+i=2
+j=1
+j=2
+k=1
+k=2
+
+#### a bad loop count is an error and leaves the loops (dash exits the shell)
+for i in 1 2; do for j in a b; do continue 0; echo no; done; echo no; done
+echo $?
+## skip: dash
+## stdout: 1
+## stderr: nonempty
+
+#### a reserved word after a redirection is an error
+if (true) >/dev/null then echo y; fi
+## status: 2
+## stderr: nonempty

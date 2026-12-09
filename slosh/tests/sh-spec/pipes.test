@@ -63,7 +63,6 @@ nosuchcommand_xyz 2>/dev/null | echo after
 
 #### a group in a pipe
 { echo a; echo b; } | wc -l | tr -d ' '
-## slosh-fails: Phase 2: { } group
 ## stdout: 2
 
 #### variables set in a pipe stay in the pipe
