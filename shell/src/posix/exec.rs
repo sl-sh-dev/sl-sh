@@ -27,6 +27,10 @@ pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
         let jobs = &*jobs;
         parse_at(text, &|name| jobs.get_alias(name), crate::lineno())?
     };
+    if program.0.is_empty() {
+        // Only an alias for nothing (or a comment): $? stays.
+        return Ok(jobs.last_status());
+    }
     Ok(run_program(&program, jobs))
 }
 
@@ -37,6 +41,9 @@ pub fn run_text_last(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
         let jobs = &*jobs;
         parse_at(text, &|name| jobs.get_alias(name), crate::lineno())?
     };
+    if program.0.is_empty() {
+        return Ok(jobs.last_status());
+    }
     Ok(run_program_last(&program, jobs))
 }
 
@@ -318,9 +325,11 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
     // And a stack check that fired before (parsing text that was too deep, which isn't run;
     // classifying a line): it is about that, not this.
     crate::stack::take_hit();
-    let status = run_list(program, jobs);
+    let mut status = run_list(program, jobs);
     if jobs.jump() == Some(Jump::Abort) {
         jobs.set_aborted();
+        // The error's status: it may have been in a trap that ran after the last command.
+        status = jobs.last_status();
     }
     jobs.set_jump(None);
     status
@@ -335,9 +344,10 @@ pub fn run_program_last(program: &Program, jobs: &mut Jobs) -> i32 {
         crate::signals::take_interrupt();
     }
     crate::stack::take_hit();
-    let status = run_list_tail(program, jobs, true);
+    let mut status = run_list_tail(program, jobs, true);
     if jobs.jump() == Some(Jump::Abort) {
         jobs.set_aborted();
+        status = jobs.last_status();
     }
     jobs.set_jump(None);
     status
@@ -700,7 +710,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
     let words = &argv[..];
     let argv = &argv[skip..];
     let Some(name) = argv.first() else {
-        return assign_only(assigns, &command.redirects, jobs);
+        return assign_only(assigns, command, jobs);
     };
     let name = name.to_string_lossy();
     if name == "exec" {
@@ -710,14 +720,25 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::BUILTIN_NAMES.contains(&&*name) {
         run_builtin_here(argv, assigns, &command.redirects, jobs, no_functions)
-    } else if tail {
-        // Output still buffered would be lost.
-        let _ = io::stdout().flush();
-        exec_simple(argv, assigns, &command.redirects, jobs, no_functions, true)
+    } else if !assigns_writable(assigns, jobs) {
+        // Checked here, not in the child, so the error can end the script.
+        assign_error(jobs);
+        1
     } else {
-        fork_and_wait(command, jobs, |jobs| {
-            exec_simple(argv, assigns, &command.redirects, jobs, no_functions, false)
-        })
+        let targets = match expand_redirect_targets(&command.redirects, jobs) {
+            Ok(targets) => targets,
+            Err(err) => return expansion_failed(err, jobs),
+        };
+        let redirects = (&command.redirects[..], Some(&targets[..]));
+        if tail {
+            // Output still buffered would be lost.
+            let _ = io::stdout().flush();
+            exec_simple(argv, assigns, redirects, jobs, no_functions, true)
+        } else {
+            fork_and_wait(command, jobs, |jobs| {
+                exec_simple(argv, assigns, redirects, jobs, no_functions, false)
+            })
+        }
     }
 }
 
@@ -856,7 +877,10 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
         CommandKind::Simple { assigns, words } => {
             jobs.take_subst_status();
             match expand_words(words, jobs) {
-                Ok(argv) => exec_simple(&argv, assigns, &command.redirects, jobs, false, false),
+                Ok(argv) => {
+                    let redirects = (&command.redirects[..], None);
+                    exec_simple(&argv, assigns, redirects, jobs, false, false)
+                }
                 Err(err) => report(err),
             }
         }
@@ -1046,9 +1070,12 @@ fn run_for(
 }
 
 /// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
-/// redefined.
+/// redefined, and trying ends a script.
 fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i32, String> {
     if builtins::POSIX_SPECIAL_BUILTINS.contains(&name) {
+        if !jobs.interactive() {
+            jobs.set_jump(Some(Jump::Abort));
+        }
         return Err(format!("`{name}': is a special builtin"));
     }
     // Shared, not copied: a copy of a deep body could take more stack than is left.
@@ -1083,7 +1110,10 @@ fn call_function(
         Ok(true)
     };
     let status = match set_up(jobs) {
-        Ok(false) => 1,
+        Ok(false) => {
+            assign_error(jobs);
+            1
+        }
         Ok(true) if !jobs.enter(&argv[0].to_string_lossy()) => 1,
         Ok(true) => {
             let args = argv[1..]
@@ -1189,25 +1219,72 @@ fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, Strin
     if jobs.option(Opt::Xtrace) {
         trace_line(&format!("case {} in", trace_quote(&word)), jobs);
     }
-    for arm in arms {
-        for pattern in &arm.patterns {
-            if crate::glob::matches(&expand_pattern(pattern, jobs)?, &word) {
-                return Ok(run_list(&arm.body, jobs));
+    let mut status = 0;
+    let mut next = 0;
+    'arms: while next < arms.len() {
+        // The first arm from next whose pattern matches.
+        let mut found = None;
+        for (i, arm) in arms.iter().enumerate().skip(next) {
+            for pattern in &arm.patterns {
+                if crate::glob::matches(&expand_pattern(pattern, jobs)?, &word) {
+                    found = Some(i);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some(mut i) = found else {
+            break;
+        };
+        loop {
+            let arm = &arms[i];
+            status = run_list(&arm.body, jobs);
+            if jobs.jump().is_some() {
+                break 'arms;
+            }
+            i += 1;
+            match arm.end {
+                CaseEnd::Break => break 'arms,
+                // The next arm's body, without matching (2.9.4.3).  ($? is what the last
+                // command set: an empty body leaves it.)
+                CaseEnd::FallThrough if i < arms.len() => {}
+                CaseEnd::FallThrough => break 'arms,
+                CaseEnd::Continue => {
+                    next = i;
+                    continue 'arms;
+                }
             }
         }
     }
-    Ok(0)
+    Ok(status)
 }
 
 /// In a forked child: set the assignments in the environment, redirect, then run a built-in or
 /// exec the program.
+/// Can the variables of a command's assignments be set (none is readonly)?  Says which can't.
+fn assigns_writable(assigns: &[Assign], jobs: &Jobs) -> bool {
+    assigns
+        .iter()
+        .all(|assign| builtins::writable(jobs, OsStr::new(&assign.name)))
+}
+
+/// An assignment before a command failed (a readonly variable): a non-interactive shell exits
+/// (POSIX 2.8.1, as bash and dash), whatever the command.
+fn assign_error(jobs: &mut Jobs) {
+    if !jobs.interactive() {
+        jobs.set_jump(Some(Jump::Abort));
+    }
+}
+
 /// Run a simple command in a process of its own: a forked child, or (in_shell) the shell, as
 /// the last thing it does (see run_program_last).  A program replaces the process; a function
 /// or built-in runs in it.
 fn exec_simple(
     argv: &[OsString],
     assigns: &[Assign],
-    redirects: &[Redirect],
+    (redirects, targets): (&[Redirect], Option<&[Option<OsString>]>),
     jobs: &mut Jobs,
     mut no_functions: bool,
     in_shell: bool,
@@ -1223,7 +1300,7 @@ fn exec_simple(
         }
     }
     trace(argv, jobs);
-    if let Err(err) = apply_redirects(redirects, jobs, None) {
+    if let Err(err) = apply_redirects_with(redirects, targets, jobs, None) {
         return report(err);
     }
     let (skip, prefixed) = command_prefix(argv);
@@ -1301,6 +1378,8 @@ fn run_builtin_here(
     let failed = result.is_err() || builtins::take_error();
     if special && (assign_failed || (failed && !jobs.interactive())) {
         jobs.set_jump(Some(Jump::Abort));
+    } else if assign_failed {
+        assign_error(jobs);
     }
     let status = result.unwrap_or_else(report);
     restore_fds(saved);
@@ -1321,7 +1400,8 @@ fn run_builtin_here(
 /// Assignments and redirections with no command: the assignments set shell variables, the
 /// redirections are done (creating files) and undone.  The status is that of the last command
 /// substitution, or 0.
-fn assign_only(assigns: &[Assign], redirects: &[Redirect], jobs: &mut Jobs) -> i32 {
+fn assign_only(assigns: &[Assign], command: &Command, jobs: &mut Jobs) -> i32 {
+    let redirects = &command.redirects;
     for assign in assigns {
         match expand_text(&assign.value, jobs) {
             Ok(value) => {
@@ -1335,12 +1415,73 @@ fn assign_only(assigns: &[Assign], redirects: &[Redirect], jobs: &mut Jobs) -> i
             Err(err) => return expansion_failed(err, jobs),
         }
     }
+    // With no command, the redirections are done in a subshell (POSIX 2.9.1.3, bash):
+    // `<${x=f}` doesn't set x.  Forked only when an expansion in them could change the shell.
+    if redirects
+        .iter()
+        .any(|redirect| may_assign(&redirect.target.0))
+    {
+        return redirect_subshell(command, jobs);
+    }
     let mut saved = Vec::new();
     let status = match apply_redirects(redirects, jobs, Some(&mut saved)) {
         Ok(_) => jobs.take_subst_status().unwrap_or(0),
         Err(err) => report(err),
     };
     restore_fds(saved);
+    status
+}
+
+/// Could expanding these parts set a variable (${x=word}, $((x=1)))?
+fn may_assign(parts: &[WordPart]) -> bool {
+    parts.iter().any(|part| match part {
+        WordPart::DQuoted(parts) => may_assign(parts),
+        WordPart::Param(param) => param
+            .op
+            .as_ref()
+            .is_some_and(|(op, word)| op.ends_with('=') || may_assign(&word.0)),
+        WordPart::Arith(_) => true,
+        WordPart::Lit(_) | WordPart::Quoted(_) | WordPart::CmdSubst(_) | WordPart::Tilde(_) => {
+            false
+        }
+    })
+}
+
+/// A command's redirections, with no command name, done in a forked child.  An expansion error
+/// in them still ends a script (POSIX 2.8.1): the child says so with a byte on a pipe.
+fn redirect_subshell(command: &Command, jobs: &mut Jobs) -> i32 {
+    let (read, write): (RawFd, RawFd) = match Sys::anon_pipe() {
+        Ok((read, write)) => (read.into(), write.into()),
+        Err(err) => return report(err),
+    };
+    // Safety: read and write are this function's own new fds (close-on-exec).
+    let (mut read, write) = unsafe { (File::from_raw_fd(read), File::from_raw_fd(write)) };
+    let mut job = jobs.new_job();
+    let child = |jobs: &mut Jobs| match apply_redirects(&command.redirects, jobs, None) {
+        Ok(_) => jobs.take_subst_status().unwrap_or(0),
+        Err(err) => {
+            if jobs.jump() == Some(Jump::Abort) {
+                let _ = (&write).write_all(b"a");
+            }
+            report(err)
+        }
+    };
+    let status = match fork(&mut job, jobs, &command.text, &[write.as_raw_fd()], child) {
+        Ok(()) => finish_run(false, job, jobs),
+        Err(err) => {
+            jobs.restore_terminal();
+            report(err)
+        }
+    };
+    drop(write);
+    // The child has exited: what it wrote is there.  (Non-blocking: a process it started could
+    // still hold the pipe open.)
+    // Safety: fcntl on an open fd.
+    unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut byte = [0u8; 1];
+    if matches!(read.read(&mut byte), Ok(1)) {
+        jobs.set_jump(Some(Jump::Abort));
+    }
     status
 }
 
@@ -1615,9 +1756,42 @@ fn open_new(path: &OsString) -> Result<RawFd, String> {
 fn apply_redirects(
     redirects: &[Redirect],
     jobs: &mut Jobs,
+    saved: Option<&mut Saved>,
+) -> Result<(), String> {
+    apply_redirects_with(redirects, None, jobs, saved)
+}
+
+/// The targets of redirections (the file or fd; None for a here-document), expanded.  For a
+/// program, this is done before the shell forks, so an expansion error in one ends a script
+/// (POSIX 2.8.1) as it does for the command's other words.
+fn expand_redirect_targets(
+    redirects: &[Redirect],
+    jobs: &mut Jobs,
+) -> Result<Vec<Option<OsString>>, String> {
+    redirects
+        .iter()
+        .map(|redirect| match redirect.op {
+            RedirOp::HereString | RedirOp::HereDoc | RedirOp::HereDocTabs => Ok(None),
+            _ => expand_target(&redirect.target, jobs).map(Some),
+        })
+        .collect()
+}
+
+/// apply_redirects, with the targets already expanded if targets is given (see
+/// expand_redirect_targets).
+fn apply_redirects_with(
+    redirects: &[Redirect],
+    targets: Option<&[Option<OsString>]>,
+    jobs: &mut Jobs,
     mut saved: Option<&mut Saved>,
 ) -> Result<(), String> {
-    for redirect in redirects {
+    for (i, redirect) in redirects.iter().enumerate() {
+        let expand_target = |word: &Word, jobs: &mut Jobs| match targets
+            .and_then(|targets| targets.get(i).cloned().flatten())
+        {
+            Some(target) => Ok(target),
+            None => expand_target(word, jobs),
+        };
         let fd = redirect.fd.unwrap_or(redirect.op.default_fd());
         // Save fd before opening anything: if it is free, the file opened could get its number.
         save_fd(fd, &mut saved)?;

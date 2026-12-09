@@ -26,6 +26,9 @@ struct Fields<'a> {
     mode: Mode,
     done: Vec<Field>,
     current: Option<Field>,
+    /// The last part was a ~ whose directory ends with / ($HOME=/): a / right after it is
+    /// dropped, so ~/x is /x, not //x (POSIX 2.6.1).
+    tilde_slash: bool,
 }
 
 /// What the words are expanded for.
@@ -47,6 +50,7 @@ impl<'a> Fields<'a> {
             mode,
             done: Vec::new(),
             current: None,
+            tilde_slash: false,
         }
     }
 
@@ -138,7 +142,15 @@ impl<'a> Fields<'a> {
             self.jobs.set_jump(Some(crate::jobs::Jump::Abort));
             return Err(crate::stack::TOO_DEEP.into());
         }
+        let tilde_slash = std::mem::take(&mut self.tilde_slash);
         match part {
+            WordPart::Lit(text) if tilde_slash && text.starts_with('/') => {
+                if quoted {
+                    self.quoted(&text[1..]);
+                } else {
+                    self.unquoted(&text[1..]);
+                }
+            }
             WordPart::Lit(text) if quoted => self.quoted(text),
             WordPart::Lit(text) => self.unquoted(text),
             WordPart::Quoted(text) => self.quoted(text),
@@ -151,7 +163,10 @@ impl<'a> Fields<'a> {
                 self.parts(parts, true)?;
             }
             WordPart::Tilde(user) => match tilde(user) {
-                Some(home) => self.quoted(&home),
+                Some(home) => {
+                    self.quoted(&home);
+                    self.tilde_slash = home.ends_with('/');
+                }
                 None => self.quoted(&format!("~{user}")),
             },
             WordPart::Param(param) => self.param(param, quoted)?,
@@ -172,10 +187,19 @@ impl<'a> Fields<'a> {
     fn op_word(&mut self, word: &Word, quoted: bool) -> Result<(), Error> {
         for part in &word.0 {
             match part {
-                WordPart::Lit(text) if !quoted => self.expanded(text),
+                WordPart::Lit(text) if !quoted => {
+                    let text = match text.strip_prefix('/') {
+                        Some(rest) if std::mem::take(&mut self.tilde_slash) => rest,
+                        _ => text,
+                    };
+                    self.tilde_slash = false;
+                    self.expanded(text)
+                }
                 part => self.part(part, quoted)?,
             }
         }
+        // Nor does one at the end of ${x-~} reach past the } (${u-~}/b is //b, as dash).
+        self.tilde_slash = false;
         Ok(())
     }
 
@@ -188,28 +212,33 @@ impl<'a> Fields<'a> {
         }
     }
 
+    /// $@ or $* (name), each parameter a field or joined.
+    fn all_args(&mut self, name: &str, quoted: bool) {
+        let args = self.jobs.positional().to_vec();
+        if quoted && name == "*" || self.mode != Mode::Fields {
+            // "$*" (and $@ where nothing is split): one string, joined with the first IFS
+            // character ($@ with a space).
+            let sep = match param_value(self.jobs, "IFS") {
+                Some(ifs) if name == "*" => ifs.chars().take(1).collect(),
+                _ => " ".to_string(),
+            };
+            self.result(&args.join(&sep), quoted);
+        } else {
+            // "$@", unquoted $@ and $*: each parameter is a field (then split if unquoted).
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    self.break_field();
+                }
+                self.result(arg, quoted);
+            }
+        }
+    }
+
     fn param(&mut self, param: &Param, quoted: bool) -> Result<(), Error> {
         let name = param.name.as_str();
         let all_args = matches!(name, "@" | "*");
         if all_args && param.op.is_none() && !param.length {
-            let args = self.jobs.positional().to_vec();
-            if quoted && name == "*" || self.mode != Mode::Fields {
-                // "$*" (and $@ where nothing is split): one string, joined with the first IFS
-                // character ($@ with a space).
-                let sep = match param_value(self.jobs, "IFS") {
-                    Some(ifs) if name == "*" => ifs.chars().take(1).collect(),
-                    _ => " ".to_string(),
-                };
-                self.result(&args.join(&sep), quoted);
-            } else {
-                // "$@", unquoted $@ and $*: each parameter is a field (then split if unquoted).
-                for (i, arg) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.break_field();
-                    }
-                    self.result(arg, quoted);
-                }
-            }
+            self.all_args(name, quoted);
             return Ok(());
         }
         let value = param_value(self.jobs, name);
@@ -248,6 +277,11 @@ impl<'a> Fields<'a> {
             Some(value) => !(op.starts_with(':') && value.is_empty()),
             None => false,
         };
+        // ${*-word}, ${@:=word} ... with parameters: as $* or $@ ("${*-x}" joins with IFS).
+        if all_args && set && matches!(op.trim_start_matches(':'), "-" | "=" | "?") {
+            self.all_args(name, quoted);
+            return Ok(());
+        }
         match op.trim_start_matches(':') {
             "-" if !set => self.op_word(word, quoted)?,
             "+" if set => self.op_word(word, quoted)?,
@@ -284,12 +318,13 @@ impl<'a> Fields<'a> {
     }
 
     /// The fields, with pathname expansion done.
-    fn finish(mut self) -> Vec<OsString> {
+    /// The fields, globbed (pathname expansion) if glob is set (and not set -f).
+    fn finish_globbing(mut self, glob: bool) -> Vec<OsString> {
         if let Some(field) = self.current.take() {
             self.done.push(field);
         }
         let mut words = Vec::new();
-        let noglob = self.jobs.option(crate::options::Opt::Noglob);
+        let noglob = !glob || self.jobs.option(crate::options::Opt::Noglob);
         for field in self.done {
             let matches = if field.glob && !noglob {
                 crate::glob::glob_paths(&field.pattern)
@@ -526,6 +561,14 @@ pub fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Er
 }
 
 fn expand_words_here(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Error> {
+    expand_words_globbing(words, true, jobs)
+}
+
+fn expand_words_globbing(
+    words: &[Word],
+    glob: bool,
+    jobs: &mut Jobs,
+) -> Result<Vec<OsString>, Error> {
     let mut fields = Fields::new(jobs, Mode::Fields);
     for pieces in words.iter().flat_map(brace_expand) {
         for piece in pieces {
@@ -534,13 +577,15 @@ fn expand_words_here(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, E
                 Piece::Part(part) => fields.part(part, false)?,
             }
         }
+        // A ~ at the end of a word doesn't reach into the next one (~ /x).
+        fields.tilde_slash = false;
         // Each word ends a field, unless it expanded to nothing ($empty, "$@" with no
         // parameters).
         if let Some(field) = fields.current.take() {
             fields.done.push(field);
         }
     }
-    Ok(fields.finish())
+    Ok(fields.finish_globbing(glob))
 }
 
 /// Expand a word to one string, without field splitting or globbing (an assignment's value, a
@@ -623,7 +668,10 @@ fn expand_pattern_here(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
 
 /// Expand a redirection's target: it must be one field.
 pub fn expand_target(word: &Word, jobs: &mut Jobs) -> Result<OsString, Error> {
-    let mut fields = expand_words(std::slice::from_ref(word), jobs)?;
+    // Only an interactive shell globs a redirection's word (POSIX 2.7, as dash and bash).
+    let glob = jobs.interactive();
+    let result = expand_words_globbing(std::slice::from_ref(word), glob, jobs);
+    let mut fields = stop_on_error(result, jobs)?;
     if fields.len() == 1 {
         Ok(fields.remove(0))
     } else {
@@ -738,6 +786,6 @@ mod tests {
         let mut fields = Fields::new(&mut jobs, Mode::Fields);
         // As in sh: IFS=': ' splits a::b: c into a, "", b, c.
         fields.expanded("a::b: c");
-        assert_eq!(fields.finish(), ["a", "", "b", "c"]);
+        assert_eq!(fields.finish_globbing(true), ["a", "", "b", "c"]);
     }
 }

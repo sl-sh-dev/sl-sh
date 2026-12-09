@@ -89,7 +89,12 @@ pub fn arith_command_start(text: &str) -> Option<ArithStart> {
 
 /// Whether text is a complete shell command.  Aliases are not substituted.
 pub fn completeness(text: &str) -> Completeness {
-    match parse(text, &|_| None) {
+    completeness_with(text, &|_| None)
+}
+
+/// completeness, with aliases (an alias's text can need more: alias a=''; `echo | a`).
+pub fn completeness_with(text: &str, aliases: parse::Aliases) -> Completeness {
+    match parse(text, aliases) {
         Ok(_) => Completeness::Complete,
         Err(ParseError::Incomplete) => Completeness::Incomplete,
         Err(ParseError::Syntax(msg)) => Completeness::Error(msg),

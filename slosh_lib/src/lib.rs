@@ -644,6 +644,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
     let mut status = 0;
     if let Some(config) = get_config() {
         shell::startup::init_env();
+        SHELL_ENV.with(|jobs| shell::startup::init_vars(&mut jobs.borrow_mut()));
         ENV.with(|renv| {
             let mut env = renv.borrow_mut();
             env.pause_gc();
@@ -689,7 +690,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         if config.command.is_none() && config.script.is_none() {
             // The REPL, or commands from stdin (-s, or stdin is not a terminal).  -s's
             // operands are the positional parameters.
-            set_shell_args(shell::shell_name(), config.args.clone());
+            set_shell_args(shell::shell_arg0(), config.args.clone());
             if mode != Some(ScriptMode::Posix) {
                 load_core_slosh();
             }
@@ -730,7 +731,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         } else if let Some(command) = config.command {
             // As sh -c: the operands are $0 (the shell's name without one) and $1 ...
             let mut args = config.args.into_iter();
-            let arg0 = args.next().unwrap_or_else(shell::shell_name);
+            let arg0 = args.next().unwrap_or_else(shell::shell_arg0);
             set_shell_args(arg0.clone(), args.collect());
             // Core Lisp but not init.slosh (as sh -c does not read a startup file), unless -i
             // (as bash -i -c reads .bashrc; editors run `$SHELL -i -l -c env` to get the user's
@@ -1300,8 +1301,12 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
                 shell::posix::exec::verbose(&unit);
             }
             let last = input.at_end();
-            (status, syntax_error) =
-                run_unit(unit.trim_end_matches(['\n', '\r']), status, mode, last);
+            let mut text = unit.trim_end_matches(['\n', '\r']).to_string();
+            if text.ends_with('\\') {
+                // A line continuation (`}\` and an empty line): keep a newline (not a CR).
+                text.push('\n');
+            }
+            (status, syntax_error) = run_unit(&text, status, mode, last);
             commands += 1;
             // As in sh, a syntax error or an error such as ${x?} ends a script (not an
             // interactive shell).
@@ -1336,7 +1341,7 @@ fn unit_complete(unit: &str, mode: Option<ScriptMode>) -> bool {
         Some(ScriptMode::Lisp) => unit.trim().is_empty() || mode::lisp_balanced(unit.trim()),
         // Trailing blanks matter ("ls \ " is complete), so check the text as written.
         Some(ScriptMode::Posix) => {
-            shell::posix::completeness(unit.trim_start()) != shell::posix::Completeness::Incomplete
+            mode::shell_completeness(unit.trim_start()) != shell::posix::Completeness::Incomplete
         }
     }
 }

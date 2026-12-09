@@ -422,7 +422,7 @@ impl Jobs {
             local_vars: parent_pid_var(),
             last_background_pid: None,
             last_status: 0,
-            arg0: crate::shell_name(),
+            arg0: crate::shell_arg0(),
             positional: Vec::new(),
             subst_status: None,
             loop_depth: 0,

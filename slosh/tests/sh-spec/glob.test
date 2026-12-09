@@ -65,3 +65,12 @@ touch f1
 p='f*'
 echo "$p"
 ## stdout: f*
+
+#### collating symbols and equivalence classes in brackets
+case a in [[.a.]]) echo 1;; esac
+case 1 in [[.0.]-[.2.]]) echo 2;; esac
+case a in [[=a=]]) echo 3;; esac
+## stdout:
+1
+2
+3

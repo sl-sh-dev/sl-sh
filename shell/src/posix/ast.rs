@@ -96,6 +96,18 @@ pub enum CommandKind {
 pub struct CaseArm {
     pub patterns: Vec<Word>,
     pub body: Program,
+    pub end: CaseEnd,
+}
+
+/// What ends a case arm, and so what follows its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseEnd {
+    /// `;;` (or esac): the case is done.
+    Break,
+    /// `;&` (POSIX 2024): the next arm's body runs too.
+    FallThrough,
+    /// `;;&` (bash): the next arms' patterns are tried.
+    Continue,
 }
 
 impl CommandKind {
@@ -405,7 +417,11 @@ fn write_compound(f: &mut Formatter<'_>, kind: &CommandKind) -> fmt::Result {
                 if !arm.body.0.is_empty() {
                     write!(f, " {}", arm.body)?;
                 }
-                f.write_str(";;")?;
+                f.write_str(match arm.end {
+                    CaseEnd::Break => ";;",
+                    CaseEnd::FallThrough => ";&",
+                    CaseEnd::Continue => ";;&",
+                })?;
             }
             f.write_str(" esac")
         }

@@ -348,3 +348,24 @@ echo $?
 if (true) >/dev/null then echo y; fi
 ## status: 2
 ## stderr: nonempty
+
+#### case: ;& runs the next arm's body too, ;;& tries the next patterns
+case 1 in
+  0) echo no;;
+  1) echo m1;&
+  2) echo m2; (exit 42);&
+esac
+echo st=$?
+false
+case i in i) ;& j) echo "kept $?"; esac
+case ab in a*) echo A;;& *b) echo B;;& x) echo X;; *) echo Z;; esac
+# dash has neither.
+## skip: dash
+## stdout:
+m1
+m2
+st=42
+kept 1
+A
+B
+Z

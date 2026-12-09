@@ -52,7 +52,7 @@ impl NewlineRule for PosixNewlineRule {
         let text = buf.range_graphemes_all().slice();
         // Trailing blanks matter ("ls \ " is complete).
         text.trim().is_empty()
-            || shell::posix::completeness(text.trim_start())
+            || crate::mode::shell_completeness(text.trim_start())
                 != shell::posix::Completeness::Incomplete
     }
 }

@@ -181,3 +181,65 @@ echo "`echo \"a\"`"
 echo $((echo a) )
 ## skip: dash
 ## stdout: a
+
+#### "${*-x}" joins with the first IFS character, as "$*"
+set -- a 'b c'
+IFS=
+echo "${*-x}" "${*:-x}"
+IFS=:
+echo "${*-x}"
+unset IFS
+printf '[%s]' "${@-x}"; echo
+## stdout:
+ab c ab c
+a:b c
+[a][b c]
+
+#### ~ in ${x-word}, and after : in an assignment
+HOME=/hh
+echo ${z-~} ${z-~/a}
+y=${z-~:~}
+echo "$y"
+# bash expands only the first ~ in y=.
+## skip: bash
+## stdout:
+/hh /hh/a
+/hh:/hh
+
+#### HOME ending in / doesn't double the slash
+HOME=/h/
+printf '[%s]' ~ ~/x ~/~; echo
+HOME=/
+printf '[%s]' ~ ~/x; echo
+# POSIX 2024; bash and dash keep both slashes.
+## skip: bash dash
+## stdout:
+[/h/][/h/x][/h/~]
+[/][/x]
+
+#### an expansion error in a redirection ends a script
+printf 'cat < ${nosuch?}\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+printf 'echo x > f$((1/0))\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+# bash goes on after the first.
+## skip: bash
+## stdout:
+ended
+ended
+
+#### ${#-word} and the like are $# with an operator
+b() { printf '[%s]' "$@"; echo; }
+b ${#-""} ${#?X} ${#+""} "${#:+}" ${#=""} "${#:=}"
+set -- a b; b ${#} ${##} ${#?} ${##2} ${#x}
+## stdout:
+[0][0][][][0][0]
+[2][1][1][0]
+
+#### a ~ that is / does not take the / of the next word
+printf 'echo ~ /tmp\nset -- ~ /etc; echo "[$2]"\necho ${u-~}/b\n' > t.sh
+HOME=/ $SH t.sh
+## stdout:
+/ /tmp
+[/etc]
+//b

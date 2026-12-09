@@ -169,7 +169,7 @@ pub fn classify(text: &str, env: &mut SloshVm) -> Mode {
     match check_lisp(text, env) {
         Ok(()) => Mode::Lisp,
         Err(err) => {
-            if posix::completeness(text.trim()) == Completeness::Complete {
+            if shell_completeness(text.trim()) == Completeness::Complete {
                 Mode::Posix {
                     lisp_error: Some(err),
                 }
@@ -253,6 +253,14 @@ fn first_word(text: &str) -> &str {
     &rest[..end]
 }
 
+/// posix::completeness, with the shell's aliases.
+pub fn shell_completeness(text: &str) -> Completeness {
+    crate::SHELL_ENV.with(|jobs| match jobs.try_borrow() {
+        Ok(jobs) => posix::completeness_with(text, &|name| jobs.get_alias(name)),
+        Err(_) => posix::completeness(text),
+    })
+}
+
 /// True if the text is ready to run (the editor runs it on Enter, a piped script runs it as
 /// one unit): Lisp text when its delimiters are balanced, shell text unless the shell needs
 /// more (an open quote, a trailing `|`, a line ending with a backslash...).  A shell syntax
@@ -270,14 +278,14 @@ pub fn input_complete(text: &str) -> bool {
     if starts_as_lisp(trimmed) {
         // A ; in a subshell or $(...) reads as a Lisp comment, so check the shell too.
         lisp_balanced(trimmed)
-            || (posix::completeness(trimmed) == Completeness::Complete
+            || (shell_completeness(trimmed) == Completeness::Complete
                 && shell_command(first_word(trimmed)))
             // A complete (( )) line (even an invalid one: running shows the error).
             || posix::arith_command_start(trimmed).is_some()
     } else {
         // Trailing blanks matter for a line ending in a backslash and a space ("ls \ " is a
         // complete command), so check the text as typed.
-        posix::completeness(text.trim_start()) != Completeness::Incomplete
+        shell_completeness(text.trim_start()) != Completeness::Incomplete
     }
 }
 

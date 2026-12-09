@@ -138,12 +138,16 @@ after
 t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
 t 'shift 3'
 t '((1 +))'
-t 'readonly r=1; r=2 true'
 ## skip: dash
 ## stdout:
 after
 after
-after
+
+#### an assignment error before a command ends a script (POSIX, dash)
+printf 'readonly r=1; r=2 true\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+## skip: bash
+## stdout: ended
 
 #### an error in Lisp's sh doesn't end a Lisp script
 printf '(sh "readonly zz=1; zz=2")\n(prn "after")\n' > l
