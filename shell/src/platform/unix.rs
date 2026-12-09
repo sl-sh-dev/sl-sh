@@ -199,7 +199,7 @@ impl Platform for Sys {
         if saw_nul {
             errln!(
                 "{}: {}: an argument contains a NUL byte",
-                crate::shell_name(),
+                crate::msg_prefix(),
                 program.to_string_lossy()
             );
             return 126;
@@ -208,6 +208,14 @@ impl Platform for Sys {
         ptrs.push(ptr::null());
         unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };
         exec_error_status(program, &io::Error::last_os_error())
+    }
+
+    fn dup_fd_high(fd: UnixFileDesc) -> Result<UnixFileDesc, io::Error> {
+        // 255 and up, as bash, out of the way of fds scripts use (exec 10>file); 10 and up if
+        // the fd limit is lower.
+        let new = cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 255) })
+            .or_else(|_| cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 10) }))?;
+        Ok(UnixFileDesc(new))
     }
 
     fn stack_lowest_address() -> usize {
@@ -652,7 +660,7 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
 /// Print the error for a failed exec the way sh does, and return the exit status for it: 127
 /// if the command was not found, 126 if it was found but could not be run.
 fn exec_error_status(program: &OsStr, err: &io::Error) -> i32 {
-    let shell = crate::shell_name();
+    let shell = crate::msg_prefix();
     let program = program.to_string_lossy();
     let reason = crate::error_reason(err);
     // The file exec tried: program itself, or the first match on PATH.

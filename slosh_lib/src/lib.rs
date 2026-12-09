@@ -48,7 +48,7 @@ use crate::mode::Mode;
 use crate::shell_builtins::add_shell_builtins;
 use debug::*;
 use shell::builtins::expand_tilde;
-use shell::config::get_config;
+use shell::config::{ScriptMode, get_config};
 use shell::platform::{Platform, STDIN_FILENO, Sys};
 use sl_compiler::load_eval::{
     BUILTINS, COLORS_LISP_NAME, CORE_LISP_NAME, SLSHRC, SLSHRC_NAME, add_load_builtins,
@@ -642,8 +642,14 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             set_shell_builtins(&mut env);
             env.unpause_gc();
         });
+        let posix = config
+            .script
+            .as_deref()
+            .and_then(|script| posix_script(script, config.mode));
         if config.command.is_none() && config.script.is_none() {
-            // The REPL, or commands from stdin (-s, or stdin is not a terminal).
+            // The REPL, or commands from stdin (-s, or stdin is not a terminal).  -s's
+            // operands are the positional parameters.
+            set_shell_args(shell::shell_name(), config.args.clone());
             load_core_slosh();
             if Sys::is_tty(STDIN_FILENO) {
                 load_sloshrc_inner();
@@ -654,13 +660,13 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 if config.interactive {
                     load_sloshrc_inner();
                 }
-                status = run_shell_with_stdin();
+                status = run_units(StdinScript::new(), config.mode, shell::shell_name());
             }
-        } else if let Some(mut command) = config.command {
-            for a in &config.args {
-                command.push(' ');
-                command.push_str(a);
-            }
+        } else if let Some(command) = config.command {
+            // As sh -c: the operands are $0 (the shell's name without one) and $1 ...
+            let mut args = config.args.into_iter();
+            let arg0 = args.next().unwrap_or_else(shell::shell_name);
+            set_shell_args(arg0.clone(), args.collect());
             // Core Lisp but not init.slosh (as sh -c does not read a startup file), unless -i
             // (as bash -i -c reads .bashrc; editors run `$SHELL -i -l -c env` to get the user's
             // environment).
@@ -669,7 +675,26 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                 load_sloshrc_inner();
             }
             // No job control for -c (as in sh): commands stay in slosh's process group.
-            status = run_units(command.as_bytes());
+            // Errors say "$0: line 2: ..." (as bash).
+            status = run_units(command.as_bytes(), config.mode, arg0);
+            SHELL_ENV.with(|jobs| {
+                jobs.borrow_mut().reap_procs();
+            });
+        } else if let Some(file) = posix {
+            // A POSIX script (see posix_script) runs as sh runs it: no startup file, $0 is its
+            // name and its operands are $1 ...
+            let file = match file {
+                Ok(file) => file,
+                Err(status) => return status,
+            };
+            let script = config.script.unwrap_or_default();
+            set_shell_args(script.clone(), config.args);
+            load_core_slosh();
+            // No job control for scripts (as in sh): commands stay in slosh's process group.
+            shell::set_script_name(Some(script));
+            let mut file = file;
+            status = SHELL_ENV
+                .with(|jobs| shell::posix::exec::run_script(&mut file, &mut jobs.borrow_mut()));
             SHELL_ENV.with(|jobs| {
                 jobs.borrow_mut().reap_procs();
             });
@@ -737,6 +762,7 @@ fn run_shell_tty() -> i32 {
     });
     let mut status = 0;
     let mut input_errors = 0;
+    let mut next_line = 1;
     loop {
         SHELL_ENV.with(|jobs| {
             jobs.borrow_mut().reap_procs();
@@ -771,11 +797,16 @@ fn run_shell_tty() -> i32 {
             },
         };
 
+        // $LINENO counts the lines typed (as bash, empty ones too), from the line this one
+        // starts on.
+        let line = next_line;
+        next_line += res.lines().count().max(1);
         if res.is_empty() {
             continue;
         }
 
         con.history.push(&res).expect("Failed to push history.");
+        shell::set_lineno(line);
         status = exec_expr_or_run_command(&res, status).0;
     }
     status
@@ -784,7 +815,7 @@ fn run_shell_tty() -> i32 {
 /// Run some input as Lisp or as a shell command, as mode::classify decides.  Returns the
 /// status of the shell command; for Lisp, 1 on an error, otherwise status unchanged.
 /// Run res as Lisp or a shell command (mode::classify).  Returns the status, and true if it was
-/// a shell command with a syntax error (which ends a script, as in sh).
+/// a shell command that ends a script (see run_command).
 fn exec_expr_or_run_command(res: &str, status: i32) -> (i32, bool) {
     let mode = ENV.with(|env| mode::classify(res, &mut env.borrow_mut()));
     match mode {
@@ -805,7 +836,7 @@ fn exec_expr_or_run_command(res: &str, status: i32) -> (i32, bool) {
                 // Probably a Lisp mistake (a misspelled function), say why it ran as a command.
                 eprintln!(
                     "{}: this ran as a shell command because it is not valid Lisp: {err}",
-                    shell::shell_name()
+                    shell::msg_prefix()
                 );
             }
             (status, syntax_error)
@@ -813,18 +844,21 @@ fn exec_expr_or_run_command(res: &str, status: i32) -> (i32, bool) {
     }
 }
 
-/// Run a shell command.  Returns its status, and true if it had a syntax error (status 2).
+/// Run a shell command.  Returns its status, and true if a script should end there: a syntax
+/// error (status 2), or an error that ends a non-interactive shell (POSIX 2.8.1: an expansion
+/// or assignment error, a special built-in's error; see Jobs::take_aborted).
 fn run_command(res: &str) -> (i32, bool) {
-    let (status, syntax_error) =
-        SHELL_ENV.with(
-            |jobs| match shell::run::run_one_command(res, &mut jobs.borrow_mut()) {
-                Ok(status) => (status, false),
-                Err(err) => {
-                    eprintln!("{}: {err}", shell::shell_name());
-                    (2, err.kind() == ErrorKind::InvalidInput)
-                }
-            },
-        );
+    let (status, syntax_error) = SHELL_ENV.with(|jobs| {
+        let mut jobs = jobs.borrow_mut();
+        jobs.take_aborted();
+        match shell::run::run_one_command(res, &mut jobs) {
+            Ok(status) => (status, jobs.take_aborted()),
+            Err(err) => {
+                eprintln!("{}: {err}", shell::msg_prefix());
+                (2, err.kind() == ErrorKind::InvalidInput)
+            }
+        }
+    });
     ENV.with(|env| {
         let mut env = env.borrow_mut();
         env.set_named_global("*last-status*", status.into());
@@ -834,9 +868,79 @@ fn run_command(res: &str) -> (i32, bool) {
     (status, syntax_error)
 }
 
-/// Run stdin when it is not a terminal (`slosh < file`, `cmd | slosh`), see run_units.
-fn run_shell_with_stdin() -> i32 {
-    run_units(StdinScript::new())
+/// Set `$0` and the positional parameters.
+fn set_shell_args(arg0: String, positional: Vec<String>) {
+    SHELL_ENV.with(|jobs| jobs.borrow_mut().set_args(arg0, positional));
+}
+
+/// If script is a POSIX script (shell::config::script_mode: the flag, its `#!` line or a .sh
+/// name), its file, opened at fd 10 or above (as dash does) so the script's own redirections
+/// of fds 3-9 (exec 3>file) don't meet it; or the status to exit with if it can't be opened
+/// (127 if it doesn't exist, 126 otherwise, as sh).  None for a Lisp script.  A file that can't
+/// be read and gives no sign of being POSIX is left to the Lisp loader, which reports it.
+fn posix_script(script: &str, flag: Option<ScriptMode>) -> Option<Result<File, i32>> {
+    use std::io::Seek;
+    let file = File::open(script).and_then(|file| {
+        // A directory opens, but can't be read.
+        if file.metadata()?.is_dir() {
+            Err(std::io::Error::new(
+                ErrorKind::IsADirectory,
+                "Is a directory",
+            ))
+        } else {
+            Ok(file)
+        }
+    });
+    let mut first_line = String::new();
+    // The #! line is only looked at without a flag, and only in a file that can be read again
+    // from the start: what is read from a pipe (/dev/stdin, <(...)) would be lost.
+    if flag.is_none()
+        && let Ok(mut file) = file.as_ref()
+        && file.stream_position().is_ok()
+    {
+        // The first line only, from the first 256 bytes (a binary file has no newline).
+        let mut head = [0u8; 256];
+        let n = std::io::Read::read(&mut file, &mut head).unwrap_or(0);
+        let line = head[..n].split(|&b| b == b'\n').next().unwrap_or_default();
+        first_line = String::from_utf8_lossy(line).into_owned();
+        if file.seek(std::io::SeekFrom::Start(0)).is_err() {
+            first_line.clear();
+        }
+    }
+    // A directory is no script of either kind (126, as sh).
+    let is_dir = file
+        .as_ref()
+        .is_err_and(|err| err.kind() == ErrorKind::IsADirectory);
+    if !is_dir
+        && shell::config::script_mode(script, first_line.trim_end(), flag) != ScriptMode::Posix
+    {
+        return None;
+    }
+    let file = match file {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!(
+                "{}: {script}: {}",
+                shell::shell_name(),
+                shell::error_reason(&err)
+            );
+            return Some(Err(if err.kind() == ErrorKind::NotFound {
+                127
+            } else {
+                126
+            }));
+        }
+    };
+    use shell::platform::FromFileDesc;
+    let fd = file.into();
+    let fd = match Sys::dup_fd_high(fd) {
+        Ok(high) => {
+            let _ = Sys::close_fd(fd);
+            high
+        }
+        Err(_) => fd,
+    };
+    Some(Ok(unsafe { File::from_file_desc(fd) }))
 }
 
 /// Where run_units reads script text from.
@@ -918,15 +1022,23 @@ impl ScriptSource for StdinScript {
     }
 }
 
-/// Run script text (from `slosh -c` or stdin) one unit at a time.  Lines are collected until
-/// they make a complete unit (balanced Lisp, or a complete shell command), then the unit runs
-/// as Lisp or a shell command (mode::classify).  So multi-line Lisp forms, shell commands
-/// continued with `\`, `|` or an open quote, and Lisp and shell lines mixed together all work.
-/// Returns the status of the last shell command.
-fn run_units(mut input: impl ScriptSource) -> i32 {
+/// Run script text (from `slosh -c`, stdin or a POSIX script) one unit at a time.  Lines are
+/// collected until they make a complete unit (balanced Lisp, or a complete shell command), then
+/// the unit runs as Lisp or a shell command: as mode says (--posix, --lisp, a POSIX script),
+/// else as mode::classify decides.  So multi-line Lisp forms, shell commands continued with
+/// `\`, `|` or an open quote, and Lisp and shell lines mixed together all work.  Returns the
+/// status of the last shell command.
+///
+/// name is the script's, for error messages ("name: line 3: ..."), and the lines of each unit
+/// are counted (`$LINENO`, see shell::set_script_name).
+fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: String) -> i32 {
     let mut status = 0;
     let mut unit = String::new();
     let mut line = Vec::new();
+    // The line the next line read is, and the line the unit started on.
+    let mut next_line = 1;
+    let mut unit_line = 1;
+    shell::set_script_name(Some(name));
     loop {
         line.clear();
         // Read bytes, not a String: a line that is not UTF-8 (a Latin-1 comment, say) must not
@@ -936,12 +1048,21 @@ fn run_units(mut input: impl ScriptSource) -> i32 {
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
-                eprintln!("{}: error reading input: {err}", shell::shell_name());
+                eprintln!(
+                    "{}: error reading input: {}",
+                    shell::msg_prefix(),
+                    shell::error_reason(&err)
+                );
+                status = 2;
                 break;
             }
         }
+        if unit.is_empty() {
+            unit_line = next_line;
+        }
+        next_line += 1;
         unit.push_str(&String::from_utf8_lossy(&line));
-        if !mode::input_complete(&unit) {
+        if !unit_complete(&unit, mode) {
             continue;
         }
         input.sync();
@@ -950,9 +1071,9 @@ fn run_units(mut input: impl ScriptSource) -> i32 {
         });
         if !unit.trim().is_empty() {
             let syntax_error;
-            (status, syntax_error) =
-                exec_expr_or_run_command(unit.trim_end_matches(['\n', '\r']), status);
-            // As in sh, a syntax error ends a script.
+            shell::set_lineno(unit_line);
+            (status, syntax_error) = run_unit(unit.trim_end_matches(['\n', '\r']), status, mode);
+            // As in sh, a syntax error or an error such as ${x?} ends a script.
             if syntax_error {
                 unit.clear();
                 break;
@@ -960,14 +1081,49 @@ fn run_units(mut input: impl ScriptSource) -> i32 {
         }
         unit.clear();
     }
-    // Run what is left at the end (it is incomplete, so this reports the error).
+    // Run what is left at the end: it is incomplete (the parser reports the line where it
+    // ends), or complete only with aliases the completeness check doesn't know.
     if !unit.trim().is_empty() {
-        status = exec_expr_or_run_command(unit.trim_end_matches(['\n', '\r']), status).0;
+        shell::set_lineno(unit_line);
+        // With its last newline: an unexpected end is after it, on the next line (as bash).
+        let mut text = unit.trim_end_matches(['\n', '\r']).to_string();
+        if unit.ends_with('\n') {
+            text.push('\n');
+        }
+        status = run_unit(&text, status, mode).0;
     }
     SHELL_ENV.with(|jobs| {
         jobs.borrow_mut().reap_procs();
     });
     status
+}
+
+/// Is a unit of script text complete (see run_units)?
+fn unit_complete(unit: &str, mode: Option<ScriptMode>) -> bool {
+    match mode {
+        None => mode::input_complete(unit),
+        Some(ScriptMode::Lisp) => unit.trim().is_empty() || mode::lisp_balanced(unit.trim()),
+        // Trailing blanks matter ("ls \ " is complete), so check the text as written.
+        Some(ScriptMode::Posix) => {
+            shell::posix::completeness(unit.trim_start()) != shell::posix::Completeness::Incomplete
+        }
+    }
+}
+
+/// Run a unit of script text (see run_units): returns the status, and true if it was a shell
+/// command with a syntax error.
+fn run_unit(unit: &str, status: i32, mode: Option<ScriptMode>) -> (i32, bool) {
+    match mode {
+        None => exec_expr_or_run_command(unit, status),
+        Some(ScriptMode::Posix) => run_command(unit),
+        Some(ScriptMode::Lisp) => {
+            if ENV.with(|env| exec_expression(unit.to_string(), &mut env.borrow_mut())) {
+                (status, false)
+            } else {
+                (1, false)
+            }
+        }
+    }
 }
 
 fn read_expression_to_list(res: String, env: &mut SloshVm) -> Result<Vec<Value>, ReadError> {

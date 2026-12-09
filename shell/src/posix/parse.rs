@@ -34,14 +34,82 @@ pub type Aliases<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// Parse text as a complete shell program.  aliases gives the text of an alias (pass
 /// `&|_| None` for none).
 pub fn parse(text: &str, aliases: Aliases) -> Result<Program> {
-    let mut parser = Parser::new(text, aliases);
-    let mut program = parser.program(None, &[])?;
-    // Every here-document needs its body, and a line continued at the end needs the next line.
-    if !parser.pending.is_empty() || parser.continued_at_end {
-        return Err(ParseError::Incomplete);
+    parse_lines(text, aliases, 1, false, &mut Vec::new()).0
+}
+
+/// parse, for text that starts on line first_line of its script, to run: each command gets its
+/// line (Command::line) counted from there, and an error makes its line the current one
+/// (crate::lineno), so the message says where it is (for an unexpected end, where the text
+/// ends).  The text is all there is, so as in sh its end ends a here-document, and a backslash
+/// at the end is itself.
+pub fn parse_at(text: &str, aliases: Aliases, first_line: usize) -> Result<Program> {
+    let mut warnings = Vec::new();
+    let (result, line) = parse_lines(text, aliases, first_line, true, &mut warnings);
+    if result.is_err() {
+        crate::set_lineno(line);
+    } else {
+        print_warnings(warnings);
     }
-    parser.fill_heredocs_program(&mut program)?;
-    Ok(program)
+    result
+}
+
+/// Print the warnings of a parse that is run (not one that only checks if text is complete, or
+/// is done again with more text).
+fn print_warnings(warnings: Vec<String>) {
+    for warning in warnings {
+        errln!("{}: warning: {warning}", crate::msg_prefix());
+    }
+}
+
+/// parse_at for the first command line of text only (the and-or lists up to a newline, and the
+/// bodies of its here-documents after it), as sh reads a script: returns it and how many bytes
+/// of text it took.  Unless whole (the text is all there is), a line that may go on in more
+/// text is Incomplete.  Blank lines and comments alone are an empty program.
+pub fn parse_first(
+    text: &str,
+    aliases: Aliases,
+    first_line: usize,
+    whole: bool,
+) -> Result<(Program, usize)> {
+    let mut parser = Parser::new(text, aliases, first_line);
+    parser.whole = whole;
+    parser.one_line = true;
+    let result = parser.program(None, &[]).and_then(|mut program| {
+        parser.finish(&mut program)?;
+        // Where it ends in text (alias substitutions changed the chars).
+        let used = parser.pos.saturating_add_signed(-parser.spliced);
+        let bytes = text
+            .char_indices()
+            .nth(used)
+            .map_or(text.len(), |(at, _)| at);
+        Ok((program, bytes))
+    });
+    if result.is_err() {
+        crate::set_lineno(parser.error_line(&result));
+    } else {
+        print_warnings(parser.warnings);
+    }
+    result
+}
+
+/// parse_at, without making the line of an error the current one (it is returned) or printing
+/// warnings (they are added to warnings).
+fn parse_lines(
+    text: &str,
+    aliases: Aliases,
+    first_line: usize,
+    whole: bool,
+    warnings: &mut Vec<String>,
+) -> (Result<Program>, usize) {
+    let mut parser = Parser::new(text, aliases, first_line);
+    parser.whole = whole;
+    let result = parser.program(None, &[]).and_then(|mut program| {
+        parser.finish(&mut program)?;
+        Ok(program)
+    });
+    let line = parser.error_line(&result);
+    warnings.append(&mut parser.warnings);
+    (result, line)
 }
 
 /// A here-document whose body is read after the next newline.
@@ -55,6 +123,13 @@ struct PendingHereDoc {
 }
 
 struct Parser<'a> {
+    /// The line the text starts on (see parse_at).
+    first_line: usize,
+    /// The last place line_at was asked about, and its line (from 0).
+    line_at: std::cell::Cell<(usize, usize)>,
+    /// Once an alias was substituted: for each char, whether it is the script's own (an
+    /// alias's newlines are not lines of the script).
+    own_chars: Option<Vec<bool>>,
     chars: Vec<char>,
     pos: usize,
     aliases: Aliases<'a>,
@@ -70,6 +145,14 @@ struct Parser<'a> {
     bodies: Vec<Option<Word>>,
     /// The text ends with a line continuation (a backslash-newline outside quotes).
     continued_at_end: bool,
+    /// The text is all there is (see parse_at): its end ends a here-document.
+    whole: bool,
+    /// Parse only the first command line (see parse_first).
+    one_line: bool,
+    /// How many chars alias substitutions added (or took away, if negative).
+    spliced: isize,
+    /// Warnings to print if what was parsed runs (see print_warnings).
+    warnings: Vec<String>,
     /// How many $(...) the parser is inside.
     depth: usize,
 }
@@ -106,8 +189,11 @@ fn syntax_near(token: &str) -> ParseError {
 }
 
 impl<'a> Parser<'a> {
-    fn new(text: &str, aliases: Aliases<'a>) -> Self {
+    fn new(text: &str, aliases: Aliases<'a>, first_line: usize) -> Self {
         Self {
+            first_line,
+            line_at: std::cell::Cell::new((0, 0)),
+            own_chars: None,
             chars: text.chars().collect(),
             pos: 0,
             aliases,
@@ -116,6 +202,10 @@ impl<'a> Parser<'a> {
             pending: Vec::new(),
             bodies: Vec::new(),
             continued_at_end: false,
+            whole: false,
+            one_line: false,
+            spliced: 0,
+            warnings: Vec::new(),
             depth: 0,
         }
     }
@@ -132,6 +222,29 @@ impl<'a> Parser<'a> {
         text.chars()
             .enumerate()
             .all(|(i, ch)| self.peek_at(i) == Some(ch))
+    }
+
+    /// Is the char at pos the text's own (not from an alias)?
+    fn own_char(&self, pos: usize) -> bool {
+        self.own_chars.as_ref().is_none_or(|own| own[pos])
+    }
+
+    /// The line (counted from first_line) of the char at pos.  Lines are counted from the last
+    /// place asked about, as commands are parsed in order.
+    fn line_at(&self, pos: usize) -> usize {
+        let (from, line) = self.line_at.get();
+        let pos = pos.min(self.chars.len());
+        let newlines = |a: usize, b: usize| match &self.own_chars {
+            None => self.chars[a..b].iter().filter(|&&c| c == '\n').count(),
+            Some(own) => (a..b).filter(|&i| self.chars[i] == '\n' && own[i]).count(),
+        };
+        let line = if pos >= from {
+            line + newlines(from, pos)
+        } else {
+            line - newlines(pos, from)
+        };
+        self.line_at.set((pos, line));
+        self.first_line + line
     }
 
     fn text(&self, start: usize, end: usize) -> String {
@@ -176,9 +289,34 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// After the program was read: every here-document needs its body, and a line continued at
+    /// the end needs the next line, unless the text is all there is.  Then fill the bodies in.
+    fn finish(&mut self, program: &mut Program) -> Result<()> {
+        if self.whole {
+            self.read_bodies()?;
+        } else if !self.pending.is_empty() || self.continued_at_end {
+            return Err(ParseError::Incomplete);
+        }
+        self.fill_heredocs_program(program)
+    }
+
+    /// The line to report an error in result at: where the parser stopped, or for an
+    /// unexpected end, where the text ends.
+    fn error_line<T>(&self, result: &Result<T>) -> usize {
+        match result {
+            Err(ParseError::Incomplete) => self.line_at(self.chars.len()),
+            _ => self.line_at(self.pos),
+        }
+    }
+
     /// Consume a newline and read the bodies of the here-documents waiting for it.
     fn newline(&mut self) -> Result<()> {
         self.pos += 1;
+        self.read_bodies()
+    }
+
+    /// Read the bodies of the here-documents waiting (here, after a newline).
+    fn read_bodies(&mut self) -> Result<()> {
         let (here, other) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|heredoc| heredoc.depth == self.depth);
@@ -208,10 +346,41 @@ impl<'a> Parser<'a> {
     /// closing `)` or word is not consumed.
     fn program(&mut self, close: Option<char>, ends: &[&str]) -> Result<Program> {
         let mut items = Vec::new();
+        let first_line_only = self.one_line && close.is_none() && ends.is_empty();
         loop {
+            if first_line_only && !items.is_empty() {
+                // The line ends here (at a newline of the text, not of an alias), or goes on
+                // after a ; or &.
+                let mut line_ends = false;
+                loop {
+                    self.skip_blanks();
+                    match self.peek() {
+                        Some('\n') if self.own_char(self.pos) => {
+                            self.newline()?;
+                            line_ends = true;
+                            break;
+                        }
+                        // An alias's newline: the line goes on.
+                        Some('\n') => self.newline()?,
+                        None if !self.whole => return Err(ParseError::Incomplete),
+                        _ => break,
+                    }
+                }
+                if line_ends {
+                    break;
+                }
+            }
             self.skip_linebreaks()?;
             match self.peek() {
                 None if close.is_some() || !ends.is_empty() => {
+                    return Err(ParseError::Incomplete);
+                }
+                // More text could go on with the line (a comment or word cut short).
+                None if first_line_only
+                    && !self.whole
+                    && self.pos > 0
+                    && (self.chars[self.pos - 1] != '\n' || !self.own_char(self.pos - 1)) =>
+                {
                     return Err(ParseError::Incomplete);
                 }
                 None => break,
@@ -321,6 +490,7 @@ impl<'a> Parser<'a> {
                     },
                     redirects: Vec::new(),
                     text: self.text(start, self.pos),
+                    line: self.line_at(start),
                 });
             }
             // (( expression )) (bash), unless it is a subshell in a subshell: ((a) | b).
@@ -362,6 +532,7 @@ impl<'a> Parser<'a> {
             kind,
             redirects,
             text,
+            line: self.line_at(start),
         })
     }
 
@@ -738,6 +909,7 @@ impl<'a> Parser<'a> {
             kind: CommandKind::Simple { assigns, words },
             redirects,
             text,
+            line: self.line_at(start),
         })
     }
 
@@ -756,6 +928,15 @@ impl<'a> Parser<'a> {
         let removed = self.pos - start;
         let old_end = self.pos;
         self.chars.splice(start..self.pos, value);
+        self.spliced += len as isize - removed as isize;
+        let own = self
+            .own_chars
+            .get_or_insert_with(|| vec![true; self.chars.len() - len + removed]);
+        own.splice(start..old_end, std::iter::repeat_n(false, len));
+        // Places after the alias moved.
+        if self.line_at.get().0 > start {
+            self.line_at.set((0, 0));
+        }
         for (_, end) in self.active_aliases.iter_mut() {
             // Ends after the replaced word move with the text; one inside it ends here.
             *end = if *end >= old_end {
@@ -843,6 +1024,11 @@ impl<'a> Parser<'a> {
             }
             let part = match ch {
                 '\\' => match self.peek_at(1) {
+                    // At the end of all the text, a backslash is itself (as sh).
+                    None if self.whole => {
+                        self.pos += 1;
+                        WordPart::Quoted("\\".into())
+                    }
                     None => return Err(ParseError::Incomplete),
                     Some('\n') => {
                         self.continuation();
@@ -1048,11 +1234,12 @@ impl<'a> Parser<'a> {
     /// nothing consumed, if bash would read it as a subshell (an unmatched `)` before the
     /// `))`).
     fn try_arith(&mut self) -> Result<Option<Word>> {
-        let (start, pending, bodies, continued) = (
+        let (start, pending, bodies, continued, warnings) = (
             self.pos,
             self.pending.len(),
             self.bodies.len(),
             self.continued_at_end,
+            self.warnings.len(),
         );
         self.pos += 2;
         match self.arith_expr(false) {
@@ -1063,6 +1250,7 @@ impl<'a> Parser<'a> {
                 self.pending.truncate(pending);
                 self.bodies.truncate(bodies);
                 self.continued_at_end = continued;
+                self.warnings.truncate(warnings);
                 Ok(None)
             }
             Err(err) => Err(err),
@@ -1336,6 +1524,7 @@ impl<'a> Parser<'a> {
     /// `...` at the opening backquote: a backslash quotes only $ ` and \ (and " inside "..."),
     /// then the text is parsed as a program.
     fn backquote(&mut self, dquoted: bool) -> Result<WordPart> {
+        let line = self.line_at(self.pos);
         self.pos += 1;
         let mut text = String::new();
         loop {
@@ -1355,18 +1544,33 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         self.pos += 1;
-        let program = parse(&text, self.aliases).map_err(|err| match err {
+        // Its text is all there (the closing ` was found).
+        let (program, _) = parse_lines(&text, self.aliases, line, true, &mut self.warnings);
+        let program = program.map_err(|err| match err {
             ParseError::Incomplete => ParseError::Syntax("unexpected end of file in `...`".into()),
             err => err,
         })?;
         Ok(WordPart::CmdSubst(program))
     }
 
+    /// A here-document's body ended at the end of the text (see parse_at): as bash, say so.
+    fn heredoc_at_end(&mut self, heredoc: &PendingHereDoc) {
+        self.warnings.push(format!(
+            "here-document delimited by end-of-file (wanted `{}')",
+            heredoc.delimiter
+        ));
+    }
+
     /// Read a here-document body (the lines after the newline, up to the delimiter line).
     fn heredoc_body(&mut self, heredoc: &PendingHereDoc) -> Result<Word> {
+        let body_line = self.line_at(self.pos);
         let mut body = String::new();
         loop {
             if self.pos >= self.chars.len() {
+                if self.whole {
+                    self.heredoc_at_end(heredoc);
+                    break;
+                }
                 return Err(ParseError::Incomplete);
             }
             let start = self.pos;
@@ -1401,17 +1605,21 @@ impl<'a> Parser<'a> {
             if line == heredoc.delimiter {
                 break;
             }
-            if at_end {
+            if at_end && !self.whole {
                 return Err(ParseError::Incomplete);
             }
             body.push_str(&line);
             body.push('\n');
+            if at_end {
+                self.heredoc_at_end(heredoc);
+                break;
+            }
         }
         if heredoc.quoted {
             return Ok(Word(vec![WordPart::Quoted(body)]));
         }
         // The body is complete, so an unfinished $( or ` in it is a syntax error.
-        let mut parser = Parser::new(&body, self.aliases);
+        let mut parser = Parser::new(&body, self.aliases, body_line);
         let word = parser.dquoted(true).and_then(|parts| {
             let mut word = Word(vec![WordPart::DQuoted(parts)]);
             if !parser.pending.is_empty() {
@@ -1560,6 +1768,39 @@ mod tests {
 
     fn no_aliases(_: &str) -> Option<String> {
         None
+    }
+
+    /// parse_first: how many items the first line has and how many bytes it took.
+    fn first(text: &str, whole: bool) -> Result<(usize, usize)> {
+        let aliases = |name: &str| (name == "two").then(|| "echo a\necho b\n".to_string());
+        parse_first(text, &aliases, 1, whole).map(|(program, used)| (program.0.len(), used))
+    }
+
+    #[test]
+    fn first_line() {
+        assert_eq!(first("a; b &\nc\n", false), Ok((2, 7)));
+        assert_eq!(first("\n# c\nb\nc", false), Ok((1, 7)));
+        assert_eq!(first("\n\n", false), Ok((0, 2)));
+        // Text that could go on.
+        assert_eq!(first("a", false), Err(ParseError::Incomplete));
+        assert_eq!(first("a", true), Ok((1, 1)));
+        assert_eq!(first("# comm", false), Err(ParseError::Incomplete));
+        assert_eq!(first("a;", false), Err(ParseError::Incomplete));
+        assert_eq!(first("a \\\n", false), Err(ParseError::Incomplete));
+        assert_eq!(first("a \\\n", true), Ok((1, 4)));
+        assert_eq!(first("a &&\nb\nc\n", false), Ok((1, 7)));
+        assert_eq!(first("if a\nthen b\nfi\nc\n", false), Ok((1, 15)));
+        assert_eq!(first("if a\nthen b\n", false), Err(ParseError::Incomplete));
+        // The here-document's body is part of the line.
+        assert_eq!(first("cat <<E\nx\nE\nb\n", false), Ok((1, 12)));
+        assert_eq!(first("cat <<E\nx\n", false), Err(ParseError::Incomplete));
+        // Bytes, not chars; an alias's text doesn't count.
+        assert_eq!(first("é; b\nc", false), Ok((2, 6)));
+        assert_eq!(first("two\nc", false), Ok((2, 4)));
+        assert_eq!(first("x; two\nc", false), Ok((3, 7)));
+        // An alias at the end of what was read could be the start of a longer word.
+        assert_eq!(first("x; two", false), Err(ParseError::Incomplete));
+        assert!(matches!(first("fi\n", false), Err(ParseError::Syntax(_))));
     }
 
     fn check(input: &str, expected: &str) {

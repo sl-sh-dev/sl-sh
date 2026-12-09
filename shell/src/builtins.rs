@@ -13,7 +13,31 @@ use std::rc::Rc;
 
 /// Print an error from a builtin the way bash does: "slosh: cd: /x: No such file or directory".
 fn builtin_error(builtin: &str, msg: impl Display) {
-    errln!("{}: {builtin}: {msg}", crate::shell_name());
+    note_error();
+    errln!("{}: {builtin}: {msg}", crate::msg_prefix());
+}
+
+/// Print an error as builtin_error does, for one that doesn't end a script even from a special
+/// built-in (as bash: a count out of range, too many arguments; but not a count that isn't a
+/// number).
+fn builtin_warning(builtin: &str, msg: impl Display) {
+    errln!("{}: {builtin}: {msg}", crate::msg_prefix());
+}
+
+thread_local! {
+    /// A built-in reported an error (see note_error).
+    static ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A built-in failed with an error, not just a false status: for a special built-in that ends a
+/// script (see exec::run_builtin_here).
+pub(crate) fn note_error() {
+    ERROR.with(|error| error.set(true));
+}
+
+/// Did a built-in report an error since the last call?
+pub(crate) fn take_error() -> bool {
+    ERROR.with(|error| error.replace(false))
 }
 
 /// True if name is a valid sh variable name: a letter or underscore followed by letters, digits
@@ -593,9 +617,10 @@ fn umask(mask_str: Option<OsString>) -> i32 {
 /// False (after saying so) if the variable is readonly.
 pub(crate) fn writable(jobs: &Jobs, name: &OsStr) -> bool {
     if jobs.is_readonly(name) {
+        note_error();
         errln!(
             "{}: {}: readonly variable",
-            crate::shell_name(),
+            crate::msg_prefix(),
             name.to_string_lossy()
         );
         return false;
@@ -1065,7 +1090,15 @@ fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         "+" if args.get(1).is_some_and(|arg| arg == "--") => 2,
         "--" | "-" | "+" => 1,
         opt if opt.len() > 1 && (opt.starts_with('-') || opt.starts_with('+')) => {
-            builtin_error("set", format!("{opt}: options are not supported yet"));
+            // sh's options aren't done yet: say so, without ending a script that sets them.
+            if opt[1..].chars().all(|ch| "abCefhmnuvxo".contains(ch)) {
+                errln!(
+                    "{}: set: {opt}: options are not supported yet",
+                    crate::msg_prefix()
+                );
+            } else {
+                builtin_error("set", format!("{opt}: invalid option"));
+            }
             return 2;
         }
         _ => 0,
@@ -1084,7 +1117,7 @@ fn shift(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         [] => 1,
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             Ok(n) if n < 0 => {
-                builtin_error("shift", format!("{n}: shift count out of range"));
+                builtin_warning("shift", format!("{n}: shift count out of range"));
                 return 1;
             }
             Ok(n) => n as usize,
@@ -1097,13 +1130,13 @@ fn shift(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
         },
         _ => {
-            builtin_error("shift", "too many arguments");
+            builtin_warning("shift", "too many arguments");
             return 2;
         }
     };
     let mut positional = jobs.replace_positional(Vec::new());
     if n > positional.len() {
-        builtin_error("shift", format!("{n}: shift count out of range"));
+        builtin_warning("shift", format!("{n}: shift count out of range"));
         jobs.replace_positional(positional);
         return 1;
     }
@@ -1369,8 +1402,8 @@ fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
         },
         _ => {
-            builtin_error("return", "too many arguments");
-            return 1;
+            builtin_warning("return", "too many arguments");
+            return 2;
         }
     };
     jobs.set_jump(Some(crate::jobs::Jump::Return(status)));
@@ -1430,7 +1463,7 @@ pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
     if val.as_bytes().contains(&0) {
         errln!(
             "{}: {}: a value can not contain a NUL byte",
-            crate::shell_name(),
+            crate::msg_prefix(),
             key.to_string_lossy()
         );
         return 1;
@@ -1930,7 +1963,7 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         [arg] => match arg.to_string_lossy().parse::<i64>() {
             Ok(n) if n <= 0 => {
                 // As bash: an error, and it leaves every loop.
-                builtin_error(name, format!("{n}: loop count out of range"));
+                builtin_warning(name, format!("{n}: loop count out of range"));
                 if jobs.loop_depth() > 0 {
                     jobs.set_jump(Some(crate::jobs::Jump::Break(jobs.loop_depth())));
                 }
@@ -1942,12 +1975,12 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                     name,
                     format!("{}: numeric argument required", arg.to_string_lossy()),
                 );
-                return 1;
+                return 2;
             }
         },
         _ => {
-            builtin_error(name, "too many arguments");
-            return 1;
+            builtin_warning(name, "too many arguments");
+            return 2;
         }
     };
     let count = count.min(jobs.loop_depth());
@@ -1976,8 +2009,8 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
         },
         _ => {
-            builtin_error("exit", "too many arguments");
-            return 1;
+            builtin_warning("exit", "too many arguments");
+            return 2;
         }
     };
     let _ = std::io::Write::flush(&mut std::io::stdout());

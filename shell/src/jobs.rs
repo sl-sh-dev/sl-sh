@@ -305,6 +305,8 @@ pub struct Jobs {
     jump: Option<Jump>,
     /// Shell functions by name: the compound command (with its redirections) each runs.
     functions: HashMap<String, Rc<Command>>,
+    /// The script each function was defined in (for its error messages), if any.
+    function_files: HashMap<String, String>,
     /// One frame per function call running: the variables its `local` saved, to restore when
     /// it returns.
     frames: Vec<Vec<SavedVar>>,
@@ -320,6 +322,8 @@ pub struct Jobs {
     /// getopts' place: the OPTIND it last set and the char in that argument it is at (0 to
     /// start a new argument).
     getopts: (usize, usize),
+    /// The last program run (run_program) was stopped by Jump::Abort (see take_aborted).
+    aborted: bool,
 }
 
 /// A variable's value before a function's `local` (or an assignment in front of a function
@@ -384,12 +388,14 @@ impl Jobs {
             loop_depth: 0,
             jump: None,
             functions: HashMap::new(),
+            function_files: HashMap::new(),
             frames: Vec::new(),
             sourcing: 0,
             readonly: HashSet::new(),
             export_when_set: HashSet::new(),
             nesting: 0,
             getopts: (1, 0),
+            aborted: false,
         }
     }
 
@@ -409,13 +415,23 @@ impl Jobs {
         self.functions.get(name).cloned()
     }
 
-    /// Define (or redefine) a shell function.
+    /// Define (or redefine) a shell function, in the script running (crate::script_name).
     pub fn set_function(&mut self, name: String, body: Rc<Command>) {
+        match crate::script_name() {
+            Some(file) => self.function_files.insert(name.clone(), file),
+            None => self.function_files.remove(&name),
+        };
         self.functions.insert(name, body);
+    }
+
+    /// The script the function called name was defined in, if it was defined in one.
+    pub fn function_file(&self, name: &str) -> Option<String> {
+        self.function_files.get(name).cloned()
     }
 
     /// Remove a shell function; true if there was one.
     pub fn remove_function(&mut self, name: &str) -> bool {
+        self.function_files.remove(name);
         self.functions.remove(name).is_some()
     }
 
@@ -490,7 +506,7 @@ impl Jobs {
         if self.nesting >= MAX_NESTING {
             errln!(
                 "{}: {what}: maximum nesting level exceeded ({MAX_NESTING})",
-                crate::shell_name()
+                crate::msg_prefix()
             );
             self.jump = Some(Jump::Abort);
             return false;
@@ -504,7 +520,7 @@ impl Jobs {
         if crate::stack::low() {
             errln!(
                 "{}: {what}: {}",
-                crate::shell_name(),
+                crate::msg_prefix(),
                 crate::stack::TOO_DEEP
             );
             self.jump = Some(Jump::Abort);
@@ -597,6 +613,16 @@ impl Jobs {
     /// Start a jump (or clear it with None).
     pub fn set_jump(&mut self, jump: Option<Jump>) {
         self.jump = jump;
+    }
+
+    /// Was the last program run stopped by an error that ends a script (Jump::Abort: an
+    /// expansion or assignment error, a special built-in's error, nesting too deep)?  Clears it.
+    pub fn take_aborted(&mut self) -> bool {
+        std::mem::take(&mut self.aborted)
+    }
+
+    pub(crate) fn set_aborted(&mut self) {
+        self.aborted = true;
     }
 
     /// The shell's pid (`$$`, the same in a subshell).

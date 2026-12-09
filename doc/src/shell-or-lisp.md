@@ -154,9 +154,26 @@ Shell commands follow POSIX sh, with a few bash extensions:
 - **`read [-r] [-p prompt] [-d delim] [-u fd] [name...]`** splits a line on `$IFS` as sh
   (the last name gets the rest; `REPLY` without names). `readonly`, `getopts`, and `test`/`[`
   are built-ins too (`test` has bash's `==`, `<`, `>`, `-nt`, `-ot`, `-ef` and `-v`).
-- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...), `trap`, and an error in a
-  special built-in or an assignment (such as to a readonly variable) exiting a script:
-  for now the command fails with status 1 and the script goes on.
+- **Errors that end a script** (POSIX 2.8.1, as bash): an expansion error (`${x?}`,
+  `$((1/0))`), an assignment to a readonly variable (alone or before a special built-in), and
+  a special built-in's error (`export 1x`, a missing `.` file, a syntax error in `eval`,
+  `return` outside a function, `shift abc` or another count that isn't a number, a
+  redirection error on one, `exec 3</nosuch` included), and a readonly `for` variable. They
+  end a script, `-c` text or piped input, or a subshell or `$(...)` (only that); `!` doesn't
+  make them a success. At the prompt, an expansion or assignment error stops the rest of the
+  line and a special built-in's error doesn't. These don't end anything: a command that isn't
+  found, a redirection error on another command, `cd` failing, errors under `command`, a count
+  out of range (`shift 3` past the end, `break 0`), too many arguments (`return 1 2`), a
+  syntax error in a `.` file (the file's lines before it run; the `.` is status 2), and
+  arithmetic errors in `(( ))`. A Lisp `(sh ...)` call only fails.
+- **Line numbers:** `$LINENO` is the line of the command running, counted in its script (in
+  a function, in the file that defines it; in `eval`, from the `eval`'s line). In a script,
+  `-c` text or piped input, error messages say where, as bash: `./s: line 3: foo: command
+  not found` (for `-c`, its `$0`: `slosh: line 3: ...` without one). A `.` file's errors,
+  and those of a function defined in one, name the file and its line. At the prompt messages
+  start with `slosh:`, and `$LINENO` counts the lines typed.
+- **Not yet:** `set` options (`-e`, `-x`, `-o pipefail`...: `set -e` says so but doesn't end
+  a script) and `trap`.
 
 ## Scripts, `-c` and piped input
 
@@ -172,11 +189,14 @@ Shell commands follow POSIX sh, with a few bash extensions:
   ```
 
   `-c` loads the core Lisp library but not `init.slosh` (as `sh -c` reads no startup file).
-  `-i` loads `init.slosh` too.
+  `-i` loads `init.slosh` too. As in sh, the operands after the text are `$0`, `$1` ...:
+  `slosh -c 'echo $1' name a` prints `a`.
 - **Piped input** (`slosh < file`, `cmd | slosh`, `slosh -s`): read the same way, also without
   `init.slosh` unless `-i` is given. As in sh, a command in the script that reads stdin gets
   the rest of the script (`slosh < file` moves the file offset back after each unit, and a pipe
-  is read one byte at a time).
+  is read one byte at a time). `-s`'s operands are `$1` ...
+- **`--posix` and `--lisp`** make `-c`'s text, piped input or a script all shell commands
+  (a line starting with `(` is a subshell) or all Lisp.
 - **Options** work as in sh, so other programs can start slosh as they start sh or bash:
   `-c`, `-i`, `-l`/`--login`, `-s`, combined (`-lc`, `-ilc`) or after `-c` (`slosh -c -l
   'cmd'`), and a login shell from a program name starting with `-`.
@@ -184,4 +204,17 @@ Shell commands follow POSIX sh, with a few bash extensions:
   `nil` prints it, as at the prompt.
 - **The exit status** is that of the last shell command. A Lisp form that works leaves the
   status alone, and a Lisp error sets it to 1.
-- **Script files** (`slosh script`) are Lisp.
+- **Script files** (`slosh script [args]`) are Lisp unless `--posix` is given, the `#!` line
+  names a POSIX shell (`#!/bin/sh`, `#!/usr/bin/env bash`; also `sh`, `dash`, `ksh`, `mksh`,
+  `ash`, `yash`, `posh`) or `slosh --posix`, or the name ends in `.sh`. The `#!` line is only
+  looked at in a file that can be read twice: a script from a pipe (`/dev/stdin`, `<(...)`)
+  needs `--posix`. A POSIX script runs as sh runs one: one command line at a time, read as
+  it goes (a syntax error ends it after the lines before it; an alias defined on a line is
+  there for the next), without `init.slosh`, with `$0` its name and its operands `$1` ...; a
+  missing script is status 127, a directory 126. As in sh, the end of the script ends an
+  unfinished here-document (with a warning), and a `\` at the very end is itself. Lisp
+  scripts load `init.slosh` first, as before.
+- **`(sh-source "file" arg ...)`** runs a POSIX shell file from Lisp in this shell, as `.`
+  does: its variables, functions, aliases and `cd` stay, and the args are `$1` ... while it
+  runs. It returns the status of its last command (a `return` in it ends it). An error that
+  would end a script ends only the file.

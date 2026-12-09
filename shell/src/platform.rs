@@ -33,6 +33,9 @@ pub trait Platform {
     fn anon_pipe() -> Result<(FileDesc, FileDesc), io::Error>;
     /// Close a raw file descriptor.
     fn close_fd(fd: FileDesc) -> Result<(), io::Error>;
+    /// A close-on-exec copy of fd at 255 or above (10 if the fd limit is lower), for the
+    /// shell's own files, out of the way of the fds scripts use.  The original stays open.
+    fn dup_fd_high(fd: FileDesc) -> Result<FileDesc, io::Error>;
 
     /// Fork a process for job.  The child sets its signals back to the defaults, joins the job's
     /// process group (taking the terminal for a foreground job with job control), closes the

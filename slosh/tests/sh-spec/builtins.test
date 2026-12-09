@@ -206,7 +206,6 @@ type cd > /dev/null && echo found
 #### return outside a function is an error
 return 1
 echo not reached
-## slosh-fails: Phase 5: a special built-in's error exits the shell
 ## status: nonzero
 
 #### wait with no jobs
@@ -508,7 +507,7 @@ echo st=$?
 #### readonly
 readonly r=1 s
 readonly -p | grep -E ' (r|s)'
-unset r 2>/dev/null
+(unset r 2>/dev/null)
 echo "$r st=$?"
 ## skip: bash dash
 ## stdout:
@@ -643,12 +642,10 @@ echo $#
 2 a
 2
 
-#### a readonly variable as a for variable or in ${x:=}
+#### a readonly variable as a for variable ends the (sub)shell
 readonly x=1
-for x in a; do echo in; done
-echo st=$?
-## skip: bash dash
-## stdout: st=1
+(for x in a; do echo in; done; echo not reached) || echo failed
+## stdout: failed
 ## stderr: nonempty
 
 #### an assignment before a regular built-in leaves the variable as it was
@@ -692,7 +689,7 @@ echo ${x-unset}
 #### test with too many ( is an error, not a crash
 a=; i=0
 while [ $i -lt 10000 ]; do a="$a \\("; i=$((i + 1)); done
-eval "test $a"; echo not reached
+(eval "test $a"; echo not reached)
 echo next
 ## skip: bash dash
 ## stdout: next

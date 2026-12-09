@@ -43,7 +43,6 @@ echo "[${x:+alt}]"
 unset x
 echo ${x:?is unset}
 echo not reached
-## slosh-fails: Phase 5: an expansion error exits a script
 ## status: nonzero
 ## stderr: nonempty
 

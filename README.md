@@ -6,8 +6,9 @@
 
 ## Note this is a new experimental version, see ./legacy/ for the original version (slush).
 
-Simple Lisp SHell (slosh) is a lisp based shell written in Rust. It is not POSIX
-compliant and makes no effort to be. Sl-sh should run on any *nix platform as
+Simple Lisp SHell (slosh) is a lisp based shell written in Rust. Its command line accepts
+most POSIX sh syntax (see doc/src/shell-or-lisp.md), and it runs scripts written for `/bin/sh`;
+its own scripts are Lisp. Sl-sh should run on any *nix platform as
 well as macOS (CI currently only tests against ubuntu and macOS).It is a Lisp-1
 that is heavily inspired by Clojure and Common Lisp. It is a shell, it is a
 scripting language, and it is a REPL.

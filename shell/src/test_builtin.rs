@@ -15,7 +15,7 @@ pub fn test(name: &str, args: &[OsString], jobs: &Jobs) -> i32 {
     let mut args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     if name == "[" {
         if args.last().map(|arg| arg.as_bytes()) != Some(b"]") {
-            errln!("{}: [: missing `]'", crate::shell_name());
+            errln!("{}: [: missing `]'", crate::msg_prefix());
             return 2;
         }
         args.pop();
@@ -24,7 +24,7 @@ pub fn test(name: &str, args: &[OsString], jobs: &Jobs) -> i32 {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(err) => {
-            errln!("{}: {name}: {err}", crate::shell_name());
+            errln!("{}: {name}: {err}", crate::msg_prefix());
             2
         }
     }

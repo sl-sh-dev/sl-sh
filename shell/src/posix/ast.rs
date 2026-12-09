@@ -41,6 +41,8 @@ pub struct Command {
     pub kind: CommandKind,
     pub redirects: Vec<Redirect>,
     pub text: String,
+    /// The line it starts on, counted in its script (see parse::parse_at).
+    pub line: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

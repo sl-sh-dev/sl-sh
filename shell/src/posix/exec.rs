@@ -3,9 +3,9 @@
 
 use super::ast::*;
 use super::expand::{
-    arith_value, expand_arith, expand_pattern, expand_target, expand_text, expand_words,
+    arith_status, expand_arith, expand_pattern, expand_target, expand_text, expand_words,
 };
-use super::parse::{ParseError, parse};
+use super::parse::{ParseError, parse_at, parse_first};
 use crate::builtins::{self, run_builtin};
 use crate::jobs::{Job, Jobs, Jump};
 use crate::platform::{Platform, Sys};
@@ -21,33 +21,178 @@ use std::rc::Rc;
 /// Parse text (substituting aliases) and run it.  Returns the exit status, or the syntax error
 /// (nothing is run then).
 pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
+    // Its lines are counted from the line it starts on (set by whatever reads the script).
     let program = {
         let jobs = &*jobs;
-        parse(text, &|name| jobs.get_alias(name))?
+        parse_at(text, &|name| jobs.get_alias(name), crate::lineno())?
     };
     Ok(run_program(&program, jobs))
 }
 
-/// eval: parse text and run it as part of what is running, so a break, continue or return in
-/// it acts on the loop or function around the eval.  A syntax error is status 2, as in bash.
-pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
-    let program = {
-        let jobs = &*jobs;
-        parse(text, &|name| jobs.get_alias(name))
-    };
-    match program {
-        Ok(_) if !jobs.enter("eval") => 1,
-        Ok(program) => {
-            let status = run_list(&program, jobs);
-            jobs.leave();
-            status
+/// Run a script read from input as sh runs one: a command line at a time, reading only as
+/// far as the next line needs (so it isn't read again and again for a long here-document or
+/// function, and what comes after an `exit` isn't read).  A syntax error (status 2) or an
+/// error that ends a script (POSIX 2.8.1) ends it.  Returns the exit status.
+pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
+    let mut bytes = Vec::new();
+    let mut text = String::new();
+    // Where in text what is not run yet starts, and its line.
+    let mut at = 0;
+    let mut line = 1;
+    let mut eof = false;
+    let mut status = 0;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let rest = &text[at..];
+        if !rest.is_empty() {
+            match parse_window(rest, line, eof, jobs) {
+                // (A line always takes some text; if not, stop rather than run it forever.)
+                Ok(Some((_, 0))) => break,
+                Ok(Some((program, used))) => {
+                    line += rest[..used].matches('\n').count();
+                    at += used;
+                    if !program.0.is_empty() {
+                        status = run_program(&program, jobs);
+                        jobs.reap_procs();
+                        if jobs.take_aborted() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // The line goes on in text not read yet.
+                Ok(None) => {}
+                Err(err) => {
+                    report(err);
+                    status = 2;
+                    break;
+                }
+            }
+        } else if eof {
+            break;
         }
-        Err(err) => {
-            report(err);
-            abort_if_deep(jobs);
-            2
+        text.drain(..at);
+        at = 0;
+        match input.read(&mut chunk) {
+            Ok(0) => eof = true,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                report(format!(
+                    "error reading input: {}",
+                    crate::error_reason(&err)
+                ));
+                status = 2;
+                break;
+            }
+        }
+        decode(&mut bytes, &mut text, eof);
+    }
+    status
+}
+
+/// Parse the first command line of rest (parse_first), which starts on line `line`, looking
+/// only at whole lines of it: as few as the command needs (a parse costs as much as the text it
+/// is given, so not all the rest each time), and never a line cut short where a read stopped
+/// (`echo a >` is an error, `echo a > file` isn't).  The lines looked at double while the
+/// command needs more.  None if it needs more than rest has and rest isn't all (eof).
+fn parse_window(
+    rest: &str,
+    line: usize,
+    eof: bool,
+    jobs: &Jobs,
+) -> Result<Option<(Program, usize)>, ParseError> {
+    let mut want = 1;
+    loop {
+        // Up to the first newline at or after want bytes (a char boundary: UTF-8 has no '\n'
+        // byte inside a char).
+        let end = match rest.as_bytes()[want - 1..].iter().position(|&b| b == b'\n') {
+            Some(at) => want + at,
+            None if eof => rest.len(),
+            None => return Ok(None),
+        };
+        let whole = eof && end == rest.len();
+        match parse_first(&rest[..end], &|name| jobs.get_alias(name), line, whole) {
+            Err(ParseError::Incomplete) if end < rest.len() => want = end * 2,
+            Err(ParseError::Incomplete) if !eof => return Ok(None),
+            result => return result.map(Some),
+        }
+        want = want.min(rest.len());
+    }
+}
+
+/// Move what bytes holds to text, as UTF-8 (a byte that isn't is U+FFFD, as sh doesn't stop
+/// for one), leaving a char cut off at the end of bytes there for the next read (unless eof).
+fn decode(bytes: &mut Vec<u8>, text: &mut String, eof: bool) {
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                text.push_str(valid);
+                bytes.clear();
+                return;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                text.push_str(&String::from_utf8_lossy(&bytes[..valid]));
+                match err.error_len() {
+                    Some(bad) => {
+                        text.push(char::REPLACEMENT_CHARACTER);
+                        bytes.drain(..valid + bad);
+                    }
+                    None if eof => {
+                        text.push(char::REPLACEMENT_CHARACTER);
+                        bytes.clear();
+                        return;
+                    }
+                    None => {
+                        bytes.drain(..valid);
+                        return;
+                    }
+                }
+            }
         }
     }
+}
+
+/// Run text a command line at a time (as run_script, but it is all there): for eval and `.`,
+/// so the lines before a syntax error run and an alias defined on one line is there for the
+/// next (as sh).  Its first line is line first_line.  Stops at a jump (break, return, an error
+/// that ends a script).  Returns the status of the last command, or the syntax error.
+fn run_lines(text: &str, first_line: usize, jobs: &mut Jobs) -> Result<i32, ParseError> {
+    let mut status = 0;
+    let mut rest = text;
+    let mut line = first_line;
+    while !rest.is_empty() {
+        let Some((program, used)) = parse_window(rest, line, true, jobs)? else {
+            break;
+        };
+        if !program.0.is_empty() {
+            status = run_list(&program, jobs);
+        }
+        line += rest[..used].matches('\n').count();
+        rest = &rest[used..];
+        if jobs.jump().is_some() || used == 0 {
+            break;
+        }
+    }
+    Ok(status)
+}
+
+/// eval: run text as part of what is running, so a break, continue or return in it acts on
+/// the loop or function around the eval.  A syntax error is status 2, as in bash.
+pub(crate) fn eval_text(text: &str, jobs: &mut Jobs) -> i32 {
+    if !jobs.enter("eval") {
+        return 1;
+    }
+    // Its lines are counted from eval's (as bash).
+    let result = run_lines(text, crate::lineno(), jobs);
+    jobs.leave();
+    result.unwrap_or_else(|err| {
+        report(err);
+        builtins::note_error();
+        abort_if_deep(jobs);
+        2
+    })
 }
 
 /// After an error, stop everything if it was for too deep nesting (the stack check fired, even
@@ -72,29 +217,51 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
             .find(|path| path.is_file())
             .or_else(|| std::path::Path::new(name).is_file().then(|| name.into()))
     };
-    let text = match path.map(std::fs::read_to_string) {
-        Some(Ok(text)) => text,
-        Some(Err(err)) => return report(format!("{name}: {err}")),
-        None => return report(format!(".: {name}: file not found")),
-    };
-    let program = {
-        let jobs = &*jobs;
-        parse(&text, &|name| jobs.get_alias(name))
-    };
-    let program = match program {
-        Ok(program) => program,
-        Err(err) => {
-            report(format!("{name}: {err}"));
-            abort_if_deep(jobs);
-            return 2;
+    // Bytes, not a String: a line that isn't UTF-8 (a Latin-1 comment) doesn't stop it.
+    let text = match path.map(std::fs::read) {
+        Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Some(Err(err)) => {
+            builtins::note_error();
+            return report(format!("{name}: {}", crate::error_reason(&err)));
+        }
+        None => {
+            builtins::note_error();
+            return report(format!(".: {name}: file not found"));
         }
     };
+    // Errors in the file say where in it (as bash: "file: line 3: ...").
+    let old_name = crate::set_script_name(Some(name.to_string()));
+    let old_line = crate::lineno();
+    crate::set_lineno(1);
+    let status = source_text(name, &text, args, jobs);
+    crate::set_script_name(old_name);
+    crate::set_lineno(old_line);
+    status
+}
+
+/// `. file args` from outside the shell (Lisp's sh-source): as source_file, then a break,
+/// continue or error that reached the top ends there, as for run_program.
+pub fn source(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32 {
+    crate::stack::take_hit();
+    let status = source_file(name, args, jobs);
+    jobs.set_jump(None);
+    status
+}
+
+/// Run the text of a `.` file (see source_file).
+fn source_text(name: &str, text: &str, args: Vec<String>, jobs: &mut Jobs) -> i32 {
     if !jobs.enter(name) {
         return 1;
     }
     let old_args = (!args.is_empty()).then(|| jobs.replace_positional(args));
     jobs.set_sourcing(true);
-    let mut status = run_list(&program, jobs);
+    // A syntax error ends the file after the lines before it ran, with status 2; as bash, not
+    // the script that ran it.
+    let mut status = run_lines(text, 1, jobs).unwrap_or_else(|err| {
+        report(err);
+        abort_if_deep(jobs);
+        2
+    });
     jobs.set_sourcing(false);
     jobs.leave();
     // Functions called in the file take their own returns: this one is the file's.
@@ -112,7 +279,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
 pub fn capture_text(text: &str, jobs: &mut Jobs) -> Result<String, ParseError> {
     let program = {
         let jobs = &*jobs;
-        parse(text, &|name| jobs.get_alias(name))?
+        parse_at(text, &|name| jobs.get_alias(name), crate::lineno())?
     };
     Ok(capture(&program, jobs))
 }
@@ -128,6 +295,9 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
     // classifying a line): it is about that, not this.
     crate::stack::take_hit();
     let status = run_list(program, jobs);
+    if jobs.jump() == Some(Jump::Abort) {
+        jobs.set_aborted();
+    }
     jobs.set_jump(None);
     status
 }
@@ -285,7 +455,8 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
     if !background && jobs.interactive() && crate::signals::take_interrupt() {
         jobs.set_jump(Some(Jump::Interrupt));
     }
-    let status = if pipeline.bang && !background {
+    // A command stopped by an error (a script ends) is not made a success by !.
+    let status = if pipeline.bang && !background && jobs.jump() != Some(Jump::Abort) {
         i32::from(status == 0)
     } else {
         status
@@ -299,6 +470,7 @@ fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> io::R
     let unattached = job.background() && !job.interactive();
     let mut stdin: Option<RawFd> = None;
     for (i, command) in commands.iter().enumerate() {
+        crate::set_lineno(command.line);
         let (next_stdin, stdout) = if i + 1 < commands.len() {
             let (read, write) = match Sys::anon_pipe() {
                 Ok(pipe) => pipe,
@@ -377,6 +549,7 @@ fn fork(
 
 /// Run a command (not in a pipeline) in the foreground.
 fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
+    crate::set_lineno(command.line);
     let (assigns, words) = match &command.kind {
         CommandKind::Simple { assigns, words } => (assigns, words),
         CommandKind::Subshell(_) => {
@@ -490,21 +663,32 @@ fn exec_builtin(
             builtins::set_exported(jobs, assign.name.clone().into(), value.into())
         };
         if set != 0 {
+            // exec is a special built-in: an assignment error stops it (and ends a script).
+            if !after_command {
+                jobs.set_jump(Some(Jump::Abort));
+            }
             return 1;
         }
     }
+    // As a special built-in's, a redirection error ends a script (not under command).
+    let redirect_failed = |err: String, jobs: &mut Jobs| {
+        if !after_command && !jobs.interactive() {
+            jobs.set_jump(Some(Jump::Abort));
+        }
+        report(err)
+    };
     if args.is_empty() {
         // The redirections stay.
         return match apply_redirects(redirects, jobs, None) {
             Ok(()) => jobs.take_subst_status().unwrap_or(0),
-            Err(err) => report(err),
+            Err(err) => redirect_failed(err, jobs),
         };
     }
     // For the command; undone if it can't be run (an interactive shell goes on).
     let mut saved = Vec::new();
     if let Err(err) = apply_redirects(redirects, jobs, Some(&mut saved)) {
         restore_fds(saved);
-        return report(err);
+        return redirect_failed(err, jobs);
     }
     let _ = io::stdout().flush();
     let status = Sys::exec_shell(args);
@@ -673,6 +857,8 @@ fn run_for(
     let status = run_loop(jobs, |jobs| {
         let value = values.next()?;
         if builtins::set_var(jobs, name.into(), value) != 0 {
+            // An assignment error (POSIX 2.8.1), as in assign_only.
+            jobs.set_jump(Some(Jump::Abort));
             failed = true;
             return None;
         }
@@ -727,8 +913,16 @@ fn call_function(
             let old_args = jobs.replace_positional(args);
             let old_loops = jobs.replace_loop_depth(0);
             jobs.push_frame();
+            // Its errors say the file it was defined in (its lines are that file's), as bash.
+            let name = argv[0].to_string_lossy();
+            let old_file = jobs
+                .function_file(&name)
+                .map(|file| crate::set_script_name(Some(file)));
             // A ( ) body runs in a subshell, the others in this shell.
             let mut status = run_command(body, jobs);
+            if let Some(old_file) = old_file {
+                crate::set_script_name(old_file);
+            }
             if let Some(Jump::Return(n)) = jobs.jump() {
                 jobs.set_jump(None);
                 status = n;
@@ -758,7 +952,7 @@ fn arith_command(expr: &Word, jobs: &mut Jobs) -> Result<Option<i64>, String> {
     if interrupted(jobs) {
         return Ok(None);
     }
-    arith_value(&text?, jobs)
+    arith_status(&text?, jobs)
         .map(Some)
         .map_err(|err| format!("((: {err}"))
 }
@@ -876,10 +1070,12 @@ fn run_builtin_here(
     after_command: bool,
 ) -> i32 {
     // `command` takes a special built-in's special properties away (POSIX 2.14).
-    let special =
-        !after_command && builtins::POSIX_SPECIAL_BUILTINS.contains(&&*argv[0].to_string_lossy());
+    let name = argv[0].to_string_lossy();
+    let special = !after_command && builtins::POSIX_SPECIAL_BUILTINS.contains(&&*name);
     let mut old_vars = Vec::new();
     let mut saved = Vec::new();
+    let mut assign_failed = false;
+    builtins::take_error();
     let mut run = |jobs: &mut Jobs| {
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
@@ -893,13 +1089,22 @@ fn run_builtin_here(
                 builtins::set_exported(jobs, assign.name.clone().into(), value.into())
             };
             if set != 0 {
+                assign_failed = true;
                 return Ok(1);
             }
         }
         apply_redirects(redirects, jobs, Some(&mut saved))?;
         Ok::<i32, String>(run_builtin(argv, jobs).unwrap_or(127))
     };
-    let status = run(jobs).unwrap_or_else(report);
+    let result = run(jobs);
+    // A special built-in's error (an assignment, a redirection or the built-in itself) ends a
+    // script (POSIX 2.8.1; an assignment error stops the command at the prompt too, as bash).
+    // Some errors don't count (see builtins::builtin_warning).
+    let failed = result.is_err() || builtins::take_error();
+    if special && (assign_failed || (failed && !jobs.interactive())) {
+        jobs.set_jump(Some(Jump::Abort));
+    }
+    let status = result.unwrap_or_else(report);
     restore_fds(saved);
     // x=1 local x=2: the local stays (as in bash and dash), not the variable from before.
     let declares = argv[0] == "local";
@@ -923,6 +1128,8 @@ fn assign_only(assigns: &[Assign], redirects: &[Redirect], jobs: &mut Jobs) -> i
         match expand_text(&assign.value, jobs) {
             Ok(value) => {
                 if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
+                    // An assignment error stops the command (and a script, POSIX 2.8.1).
+                    jobs.set_jump(Some(Jump::Abort));
                     return 1;
                 }
             }
@@ -1006,7 +1213,7 @@ fn expansion_failed(err: String, jobs: &mut Jobs) -> i32 {
 /// Print an error the way sh does and return status 1.
 fn report(err: impl std::fmt::Display) -> i32 {
     let _ = io::stdout().flush();
-    errln!("{}: {err}", crate::shell_name());
+    errln!("{}: {err}", crate::msg_prefix());
     1
 }
 
