@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use shell::glob::{GlobOutput, expand_glob};
+use shell::glob::glob_paths;
 
 /// returns ./slosh/tests/ PathBuf
 pub fn get_tests_directory() -> PathBuf {
@@ -18,11 +18,12 @@ pub fn get_slosh_exe() -> PathBuf {
 }
 
 fn glob_to_vec(pat: impl Into<PathBuf>) -> Vec<PathBuf> {
-    match expand_glob(pat) {
-        GlobOutput::Arg(p) => {
-            vec![p]
-        }
-        GlobOutput::Args(ps) => ps,
+    let pat: PathBuf = pat.into();
+    let paths = glob_paths(&pat.to_string_lossy());
+    if paths.is_empty() {
+        vec![pat]
+    } else {
+        paths.into_iter().map(PathBuf::from).collect()
     }
 }
 

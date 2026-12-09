@@ -11,7 +11,7 @@
 //! all use this module so they agree.
 
 use compile_state::state::{CompileState, SloshVm, SloshVmTrait};
-use shell::scan::{self, Completeness};
+use shell::posix::{self, Completeness};
 use sl_compiler::pass1::pass1;
 use sl_compiler::{Reader, compile};
 use slvm::Value;
@@ -111,7 +111,7 @@ pub fn classify(text: &str, env: &mut SloshVm) -> Mode {
     match check_lisp(text, env) {
         Ok(()) => Mode::Lisp,
         Err(err) => {
-            if scan::completeness(text.trim()) == Completeness::Complete {
+            if posix::completeness(text.trim()) == Completeness::Complete {
                 Mode::Posix {
                     lisp_error: Some(err),
                 }
@@ -211,12 +211,12 @@ pub fn input_complete(text: &str) -> bool {
     }
     if starts_as_lisp(trimmed) {
         lisp_balanced(trimmed)
-            || (scan::completeness(trimmed) == Completeness::Complete
+            || (posix::completeness(trimmed) == Completeness::Complete
                 && shell::builtins::is_command(first_word(trimmed)))
     } else {
         // Trailing blanks matter for a line ending in a backslash and a space ("ls \ " is a
-        // complete command), so scan the text as typed.
-        scan::completeness(text.trim_start()) != Completeness::Incomplete
+        // complete command), so check the text as typed.
+        posix::completeness(text.trim_start()) != Completeness::Incomplete
     }
 }
 

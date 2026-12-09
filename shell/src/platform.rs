@@ -1,6 +1,5 @@
 mod unix;
 
-use crate::command_data::{CommandWithArgs, Run};
 use crate::jobs::{Job, Jobs};
 pub use crate::platform::unix::*;
 use std::ffi::OsString;
@@ -30,12 +29,27 @@ pub trait Platform {
     /// Close a raw file descriptor.
     fn close_fd(fd: FileDesc) -> Result<(), io::Error>;
 
-    fn fork_run(run: &Run, job: &mut Job, jobs: &mut Jobs) -> Result<(), io::Error>;
-    fn fork_exec(
-        command: &CommandWithArgs,
+    /// Fork a process for job.  The child sets its signals back to the defaults, joins the job's
+    /// process group (taking the terminal for a foreground job with job control), closes the
+    /// close-on-exec fds except those in keep (see close_cloexec_fds), turns job control off for
+    /// itself, runs child and exits with the status it returns.  The parent adds the process
+    /// (named name) to the job.
+    fn fork_child(
+        name: &str,
         job: &mut Job,
         jobs: &mut Jobs,
+        keep: &[i32],
+        child: &mut dyn FnMut(&mut Jobs) -> i32,
     ) -> Result<(), io::Error>;
+    /// Replace this (forked) process with the program argv\[0\] (found on PATH).  Only returns
+    /// if that fails, after printing the error as sh does, with the status to exit with: 127
+    /// if it was not found, 126 if it could not be run.
+    fn exec_argv(argv: &[OsString]) -> i32;
+    /// Close the fds marked close-on-exec (in a forked child, as exec would).  The shell's
+    /// private fds (saved copies, the Lisp side of `sh` pipes, files Lisp opened) are all
+    /// close-on-exec, so a child that runs shell code without exec (a subshell, a pipeline's
+    /// built-in) does not keep them open either; fds the shell inherited stay open.
+    fn close_cloexec_fds(keep: &[i32]);
     fn try_wait_pid(pid: Pid, job: &mut Job) -> (bool, Option<i32>);
     /// Wait for the job to finish or stop and return its exit status (None for a job with no
     /// processes).

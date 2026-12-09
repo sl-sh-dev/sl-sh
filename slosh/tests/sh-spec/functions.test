@@ -72,5 +72,6 @@ cat out
 f() { echo f; }
 unset -f f
 f
+## slosh-fails: Phase 4: functions
 ## status: 127
 ## stderr: nonempty

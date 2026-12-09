@@ -23,7 +23,6 @@ tr a-z A-Z
 
 #### bang on a pipe
 ! true | false && echo yes
-## slosh-fails: Phase 1: !
 ## stdout: yes
 
 #### pipe into a builtin
@@ -33,7 +32,6 @@ echo done
 
 #### builtin output into a pipe
 export -p | grep -c ' PATH=' > /dev/null && echo found
-## slosh-fails: Phase 1: built-ins in pipes (F6)
 ## stdout: found
 
 #### cd output into a pipe
@@ -61,7 +59,6 @@ nosuchcommand_xyz 2>/dev/null | echo after
 
 #### a subshell in a pipe
 (echo a; echo b) | wc -l | tr -d ' '
-## slosh-fails: Phase 1: subshell in a pipe
 ## stdout: 2
 
 #### a group in a pipe

@@ -6,13 +6,11 @@ echo $x
 #### several assignments on a line
 a=1 b=2
 echo $a$b
-## slosh-fails: Phase 1: several assignments on a line
 ## stdout: 12
 
 #### assignment with no value
 x=
 echo "[$x]"
-## slosh-fails: Phase 1: name termination (F8)
 ## stdout: []
 
 #### assignment value is not split
@@ -34,14 +32,12 @@ echo $x
 #### prefix assignment is only for the command
 X=temp sh -c 'echo $X'
 echo "[$X]"
-## slosh-fails: Phase 1: prefix assignments
 ## stdout:
 temp
 []
 
 #### several prefix assignments
 A=1 B=2 sh -c 'echo $A$B'
-## slosh-fails: Phase 1: prefix assignments
 ## stdout: 12
 
 #### an equals sign after the command is an argument
@@ -56,7 +52,6 @@ echo x=1
 #### assignment then a word is a prefix assignment
 x= echo word
 echo "[$x]"
-## slosh-fails: Phase 1: prefix assignments
 ## stdout:
 word
 []
@@ -72,19 +67,16 @@ test -d "$HOME" && echo set
 
 #### dollar zero is set
 test -n "$0" && echo set
-## slosh-fails: Phase 1: $0
 ## stdout: set
 
 #### dollar bang after a background command
 sleep 0 &
 test -n "$!" && echo set
 wait
-## slosh-fails: Phase 1: $!
 ## stdout: set
 
 #### dollar hash with no arguments
 echo $#
-## slosh-fails: Phase 1: $#
 ## stdout: 0
 
 #### variables with underscores and digits

@@ -9,14 +9,12 @@ sleep 0.1 &
 pid=$!
 wait $pid
 echo $?
-## slosh-fails: Phase 1: $!
 ## stdout: 0
 
 #### wait returns the job status
 sh -c 'exit 3' &
 wait $!
 echo $?
-## slosh-fails: Phase 1: $!
 ## stdout: 3
 
 #### background then foreground output order
@@ -24,7 +22,6 @@ sleep 0.5 && echo second &
 sleep 0.2
 echo first
 wait
-## slosh-fails: Phase 1: & applies to the whole and-or list (F4)
 ## stdout:
 first
 second
@@ -34,7 +31,6 @@ sleep 10 &
 kill $!
 wait $!
 echo $?
-## slosh-fails: Phase 1: $!
 ## stdout: 143
 
 #### background pipeline

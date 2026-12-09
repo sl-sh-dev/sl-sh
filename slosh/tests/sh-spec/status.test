@@ -28,7 +28,6 @@ false
 echo $?
 true
 echo $?
-## slosh-fails: Phase 1: $?
 ## stdout:
 1
 0
@@ -36,19 +35,16 @@ echo $?
 #### dollar question mark after not found
 nosuchcommand_xyz 2>/dev/null
 echo $?
-## slosh-fails: Phase 1: $?
 ## stdout: 127
 
 #### status of an external command
 sh -c 'exit 42'
 echo $?
-## slosh-fails: Phase 1: $?
 ## stdout: 42
 
 #### killed by a signal is 128 plus the signal
 sh -c 'kill -9 $$'
 echo $?
-## slosh-fails: Phase 1: $?
 ## stdout: 137
 
 #### status is from the last command of the script
@@ -65,13 +61,11 @@ echo $?
 #### status of a background command is 0
 false &
 echo $?
-## slosh-fails: Phase 1: $?
 ## stdout: 0
 
 #### status of a pipe with a missing command
 nosuchcommand_xyz 2>/dev/null | cat
 echo $?
-## slosh-fails: Phase 1: $?
 ## stdout: 0
 
 #### a syntax error in eval exits the shell

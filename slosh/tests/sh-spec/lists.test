@@ -46,7 +46,6 @@ false && true
 #### bang inverts the status
 ! false && echo inverted
 ! true
-## slosh-fails: Phase 1: !
 ## stdout: inverted
 ## status: 1
 
@@ -64,7 +63,6 @@ echo after
 
 #### comment after a command
 echo a # comment ; echo b
-## slosh-fails: Phase 1: # comments
 ## stdout: a
 
 #### an error does not stop the next line
@@ -107,19 +105,16 @@ b
 
 #### a lone semicolon is a syntax error
 ;
-## slosh-fails: Phase 1: syntax errors
 ## status: 2
 ## stderr: nonempty
 
 #### two semicolons are a syntax error
 echo a ;; echo b
-## slosh-fails: Phase 1: syntax errors
 ## status: 2
 ## stderr: nonempty
 
 #### unmatched paren is a syntax error
 echo a )
-## slosh-fails: Phase 1: syntax errors
 ## status: 2
 ## stderr: nonempty
 
@@ -127,7 +122,6 @@ echo a )
 echo before
 echo a )
 echo after
-## slosh-fails: Phase 1: syntax errors
 ## stdout: before
 ## status: 2
 ## stderr: nonempty

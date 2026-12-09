@@ -1,172 +1,284 @@
-use std::path::{Path, PathBuf};
+//! sh patterns (XCU 2.13): matching (for ${x#pattern} and case) and pathname expansion.
+//!
+//! A pattern is text where `*`, `?` and `[...]` are special and a backslash makes the next
+//! character literal (the expander escapes quoted characters this way, see escape).
 
-pub enum GlobOutput {
-    Arg(PathBuf),
-    Args(Vec<PathBuf>),
-}
+use std::ffi::OsString;
+use std::path::Path;
 
-pub fn expand_glob(pat: impl Into<PathBuf>) -> GlobOutput {
-    let pat: PathBuf = pat.into();
-    let mut files = Vec::new();
-    // As in sh a wildcard never matches a '/'.  The leading '.' rule is checked by
-    // leading_dot_ok, because glob's require_literal_leading_dot drops every name that starts
-    // with '.', even for a pattern like `.h*`.
-    let options = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: true,
-        require_literal_leading_dot: false,
-    };
-    if let Ok(paths) = glob::glob_with(&pat.to_string_lossy(), options) {
-        for p in paths {
-            match p {
-                Ok(p) => {
-                    if leading_dot_ok(&pat, &p) {
-                        files.push(p);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("glob error while iterating {}, {}", pat.display(), err);
-                }
-            }
+/// Escape text so every character in it matches itself.
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
         }
-        if files.is_empty() {
-            // Got nothing so fall back on pattern.
-            if pat.to_str().unwrap_or("").contains('\\') {
-                GlobOutput::Arg(remove_escapes(pat.to_str().unwrap_or("")).into())
-            } else {
-                GlobOutput::Arg(pat)
-            }
-        } else if pat.starts_with("./") {
-            GlobOutput::Args(
-                files
-                    .iter()
-                    .cloned()
-                    .map(|f| {
-                        let mut nf = PathBuf::new();
-                        nf.push("./");
-                        nf.push(f);
-                        nf
-                    })
-                    .collect(),
-            )
-        } else {
-            GlobOutput::Args(files)
-        }
-    } else if pat.to_str().unwrap_or("").contains('\\') {
-        GlobOutput::Arg(remove_escapes(pat.to_str().unwrap_or("")).into())
-    } else {
-        GlobOutput::Arg(pat)
+        out.push(ch);
     }
+    out
 }
 
-/// sh's rule for names that start with '.': a wildcard does not match the leading '.', so only a
-/// pattern that starts with '.' finds them (`*` skips dotfiles, `.*` finds them).  `.` and `..`
-/// are never matched by a wildcard (as in bash 5.2), so `.*` does not include them.
-fn leading_dot_ok(pat: &Path, found: &Path) -> bool {
-    // The found path has the same parts as the pattern, except that the glob crate drops `.`
-    // parts (`./b` comes back as `b`).  So leave out `.` parts of both, and if the found path
-    // has fewer parts, a wildcard matched `.` (`.*/b` found `./b`), which sh never does.  Split
-    // the text rather than use components(), which drops a trailing `.`.
-    let pat = pat.to_string_lossy();
-    let found = found.to_string_lossy();
-    let parts = |path: &'_ str| {
-        path.split('/')
-            .filter(|part| !part.is_empty() && *part != ".")
-            .map(str::to_string)
-            .collect::<Vec<String>>()
-    };
-    let pat_parts = parts(&pat);
-    let found_parts = parts(&found);
-    if pat_parts.len() != found_parts.len() {
-        return false;
-    }
-    pat_parts.into_iter().zip(found_parts).all(|(pat, name)| {
-        if !pat.contains(['*', '?', '[']) {
-            true
-        } else if name == "." || name == ".." {
-            false
-        } else {
-            !name.starts_with('.') || pat.starts_with('.')
-        }
-    })
-}
-
-fn remove_escapes(pat: &str) -> String {
-    let mut ret = String::new();
-    let mut last_esc = false;
-    for ch in pat.chars() {
+/// True if pattern has an unescaped `*`, `?` or `[` (so it can match more than itself).
+pub fn has_special(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
         match ch {
-            '\\' if last_esc => {
-                ret.push('\\');
-                last_esc = false;
+            '\\' => {
+                chars.next();
             }
-            '\\' => last_esc = true,
-            '*' if last_esc => {
-                ret.push('*');
-                last_esc = false;
-            }
-            '?' if last_esc => {
-                ret.push('?');
-                last_esc = false;
-            }
-            '[' if last_esc => {
-                ret.push('[');
-                last_esc = false;
-            }
-            ']' if last_esc => {
-                ret.push(']');
-                last_esc = false;
-            }
-            _ => {
-                if last_esc {
-                    ret.push('\\');
-                }
-                ret.push(ch);
-                last_esc = false;
-            }
+            '*' | '?' | '[' => return true,
+            _ => {}
         }
     }
-    ret
+    false
+}
+
+/// Remove the backslash escapes from a pattern with nothing special in it.
+fn unescape(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        out.push(if ch == '\\' {
+            chars.next().unwrap_or('\\')
+        } else {
+            ch
+        });
+    }
+    out
+}
+
+/// Does text match pattern?  `*` matches any characters, including `/`.
+pub fn matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    // Where to go back to after the last `*`: the pattern after it and the text it took.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        let step = match pattern.get(p) {
+            Some('*') => {
+                star = Some((p + 1, t));
+                p += 1;
+                continue;
+            }
+            Some('?') => Some(p + 1),
+            Some('[') => match bracket(&pattern, p, text[t]) {
+                Some((true, next)) => Some(next),
+                Some((false, _)) => None,
+                // No closing ], so the [ is just a character.
+                None => (text[t] == '[').then_some(p + 1),
+            },
+            Some('\\') if p + 1 < pattern.len() => (pattern[p + 1] == text[t]).then_some(p + 2),
+            Some(&ch) => (ch == text[t]).then_some(p + 1),
+            None => None,
+        };
+        match (step, star) {
+            (Some(next), _) => {
+                p = next;
+                t += 1;
+            }
+            (None, Some((after, taken))) => {
+                // Let the * take one more character.
+                p = after;
+                t = taken + 1;
+                star = Some((after, taken + 1));
+            }
+            (None, None) => return false,
+        }
+    }
+    pattern[p..].iter().all(|&ch| ch == '*')
+}
+
+/// Match ch against the bracket expression starting at pattern\[start\] (`[`).  Returns
+/// whether it matched and the index after the closing `]`, or None if there is no `]`.
+fn bracket(pattern: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    let negate = matches!(pattern.get(i), Some('!' | '^'));
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    loop {
+        let c = *pattern.get(i)?;
+        if c == ']' && !first {
+            return Some((matched != negate, i + 1));
+        }
+        first = false;
+        if c == '['
+            && pattern.get(i + 1) == Some(&':')
+            && let Some(len) = pattern[i + 2..].windows(2).position(|w| w == [':', ']'])
+        {
+            let class: String = pattern[i + 2..i + 2 + len].iter().collect();
+            matched |= match class.as_str() {
+                "alpha" => ch.is_alphabetic(),
+                "digit" => ch.is_ascii_digit(),
+                "alnum" => ch.is_alphanumeric(),
+                "upper" => ch.is_uppercase(),
+                "lower" => ch.is_lowercase(),
+                "space" => ch.is_whitespace(),
+                "blank" => ch == ' ' || ch == '\t',
+                "punct" => ch.is_ascii_punctuation(),
+                "xdigit" => ch.is_ascii_hexdigit(),
+                "cntrl" => ch.is_control(),
+                "print" => !ch.is_control(),
+                "graph" => !ch.is_control() && !ch.is_whitespace(),
+                _ => false,
+            };
+            i += len + 4;
+            continue;
+        }
+        let (low, next) = if c == '\\' && i + 1 < pattern.len() {
+            (pattern[i + 1], i + 2)
+        } else {
+            (c, i + 1)
+        };
+        if pattern.get(next) == Some(&'-') && pattern.get(next + 1).is_some_and(|&c| c != ']') {
+            let (high, after) = if pattern[next + 1] == '\\' && next + 2 < pattern.len() {
+                (pattern[next + 2], next + 3)
+            } else {
+                (pattern[next + 1], next + 2)
+            };
+            matched |= low <= ch && ch <= high;
+            i = after;
+        } else {
+            matched |= low == ch;
+            i = next;
+        }
+    }
+}
+
+/// The paths matching a pattern, sorted (pathname expansion, 2.13.3).  Empty if nothing
+/// matches.  A wildcard never matches `/`, or a `.` at the start of a name unless the pattern
+/// part starts with `.` (and never `.` or `..`).  The path keeps the pattern's slashes (`*/`
+/// gives `dir/`).
+pub fn glob_paths(pattern: &str) -> Vec<OsString> {
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let mut paths = vec![String::new()];
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            paths.iter_mut().for_each(|path| path.push('/'));
+        }
+        if part.is_empty() {
+            continue;
+        }
+        if !has_special(part) {
+            let part = unescape(part);
+            paths.iter_mut().for_each(|path| path.push_str(&part));
+            continue;
+        }
+        let mut next = Vec::new();
+        for path in &paths {
+            let dir = if path.is_empty() { "." } else { path.as_str() };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut names: Vec<String> = entries
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .filter(|name| {
+                    (!name.starts_with('.') || part.starts_with('.') || part.starts_with("\\."))
+                        && matches(part, name)
+                })
+                .collect();
+            names.sort();
+            next.extend(names.into_iter().map(|name| format!("{path}{name}")));
+        }
+        paths = next;
+        if paths.is_empty() {
+            return Vec::new();
+        }
+    }
+    // Literal parts after the last wildcard have to exist, and a trailing / needs a directory.
+    let dir_only = pattern.ends_with('/');
+    paths.retain(|path| {
+        let path = Path::new(path);
+        if dir_only {
+            path.is_dir()
+        } else {
+            path.symlink_metadata().is_ok()
+        }
+    });
+    paths.sort();
+    paths.into_iter().map(OsString::from).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn names(out: GlobOutput) -> Vec<String> {
-        let paths = match out {
-            GlobOutput::Arg(p) => vec![p],
-            GlobOutput::Args(ps) => ps,
-        };
-        paths
+    #[test]
+    fn matching() {
+        for (pattern, text) in [
+            ("*", ""),
+            ("*", "a/b"),
+            ("a*b", "axxb"),
+            ("a**", "aXXb"),
+            ("a?c", "abc"),
+            ("[abc]x", "bx"),
+            ("[!a]x", "bx"),
+            ("[^a]x", "bx"),
+            ("[a-c]", "b"),
+            ("[]x]", "]"),
+            ("[[:alpha:]]1", "q1"),
+            ("a\\*", "a*"),
+            ("a[", "a["),
+            ("*.tar.gz", "x.tar.gz"),
+        ] {
+            assert!(matches(pattern, text), "{pattern} should match {text}");
+        }
+        for (pattern, text) in [
+            ("a*b", "axxc"),
+            ("[!a]x", "ax"),
+            ("a\\*", "ab"),
+            ("?", ""),
+            ("[[:digit:]]", "a"),
+        ] {
+            assert!(!matches(pattern, text), "{pattern} should not match {text}");
+        }
+        assert_eq!(escape("a*[b]?\\"), "a\\*\\[b\\]\\?\\\\");
+        assert!(matches(&escape("a*[b]"), "a*[b]"));
+    }
+
+    fn names(pattern: String) -> Vec<String> {
+        glob_paths(&pattern)
             .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .map(|p| {
+                Path::new(p)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
             .collect()
     }
 
     #[test]
-    fn leading_dot() {
+    fn paths() {
         let dir = std::env::temp_dir().join(format!("shell-glob-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(".hidden"), "").unwrap();
         std::fs::write(dir.join("plain"), "").unwrap();
         let d = dir.to_string_lossy();
-        assert_eq!(names(expand_glob(format!("{d}/*"))), vec!["plain"]);
-        assert_eq!(names(expand_glob(format!("{d}/.h*"))), vec![".hidden"]);
-        assert_eq!(names(expand_glob(format!("{d}/.*"))), vec![".hidden"]);
-        assert_eq!(names(expand_glob(format!("{d}/[.p]*"))), vec!["plain"]);
-        // A wildcard directory part does not match `.` (the glob crate drops it from `./x`).
+        assert_eq!(names(format!("{d}/*")), vec!["plain"]);
+        assert_eq!(names(format!("{d}/.h*")), vec![".hidden"]);
+        assert_eq!(names(format!("{d}/.*")), vec![".hidden"]);
+        assert_eq!(names(format!("{d}/[.p]*")), vec!["plain"]);
         std::fs::create_dir_all(dir.join(".hd")).unwrap();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join(".hd").join("x"), "").unwrap();
         std::fs::write(dir.join("sub").join("y"), "").unwrap();
-        assert_eq!(names(expand_glob(format!("{d}/.*/*"))), vec!["x"]);
-        assert_eq!(names(expand_glob(format!("{d}/.*/plain"))), vec!["plain"]);
-        assert!(matches!(
-            expand_glob(format!("{d}/.*/plain")),
-            GlobOutput::Arg(_)
-        ));
-        assert_eq!(names(expand_glob(format!("{d}/./*"))), vec!["plain", "sub"]);
+        assert_eq!(names(format!("{d}/.*/*")), vec!["x"]);
+        assert!(glob_paths(&format!("{d}/.*/plain")).is_empty());
+        assert_eq!(names(format!("{d}/./*")), vec!["plain", "sub"]);
+        assert_eq!(
+            glob_paths(&format!("{d}/s*/")),
+            [OsString::from(format!("{d}/sub/"))]
+        );
+        assert_eq!(
+            glob_paths(&format!("{d}//s*")),
+            [OsString::from(format!("{d}//sub"))]
+        );
+        assert_eq!(glob_paths("./Cargo.tom[l]"), ["./Cargo.toml"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

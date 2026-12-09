@@ -1,19 +1,16 @@
-use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString, c_char};
 use std::fmt::{Display, Formatter};
 use std::fs::File;
-use std::io::{self, Error, ErrorKind, Read};
+use std::io::{self, Error, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
 use std::ptr;
 use std::str::FromStr;
 
-use crate::command_data::{Arg, CommandWithArgs, Run};
 use crate::jobs::{Job, JobStatus, Jobs, PidStatus};
 pub use crate::platform::unix::umask::mode_t;
 use crate::platform::{FromFileDesc, Platform, RLimit, RLimitVals};
-use crate::run::run_job;
 use crate::signals::test_clear_sigint;
 use nix::libc;
 use nix::sys::signal::{self, SigHandler, Signal, kill};
@@ -59,7 +56,7 @@ impl Platform for Sys {
         let mut shell_pgid = unistd::getpgrp();
         while unistd::tcgetpgrp(terminal) != Ok(shell_pgid) {
             if let Err(err) = signal::kill(shell_pgid, Signal::SIGTTIN) {
-                eprintln!("Error sending sigttin: {}.", err);
+                errln!("Error sending sigttin: {}.", err);
             }
             shell_pgid = unistd::getpgrp();
         }
@@ -125,115 +122,61 @@ impl Platform for Sys {
         Ok(())
     }
 
-    fn fork_run(run: &Run, job: &mut Job, jobs: &mut Jobs) -> Result<(), io::Error> {
-        let result = unsafe { cvt(libc::fork())? };
-        let pid = unsafe {
-            match result {
-                0 => {
-                    reset_child_signals();
-                    setup_group_term(UnixPid(unistd::getpid().into()), job);
-
-                    let redir_fds = run.get_internal_fds();
-                    close_extra_fds(&redir_fds);
-                    jobs.set_interactive(false);
-                    jobs.set_no_tty();
-                    match run_job(run, jobs, false) {
-                        Ok(status) => libc::_exit(status),
-                        Err(e) => {
-                            eprintln!("Error running subshell: {e}");
-                            libc::_exit(1);
-                        }
-                    }
+    fn fork_child(
+        name: &str,
+        job: &mut Job,
+        jobs: &mut Jobs,
+        keep: &[i32],
+        child: &mut dyn FnMut(&mut Jobs) -> i32,
+    ) -> Result<(), io::Error> {
+        // A child of an interactive shell without job control (a command substitution) is in
+        // the shell's process group, which has the terminal: Ctrl-Z must not stop it (the
+        // shell, waiting for it, could never continue it), so it ignores the stop signals.
+        let ignore_stops = jobs.interactive() && !job.interactive();
+        let pid = unsafe { cvt(libc::fork())? };
+        if pid == 0 {
+            // Join the process group and take the terminal while SIGTTOU is still ignored.
+            setup_group_term(UnixPid(unistd::getpid().into()), job);
+            if ignore_stops {
+                for sig in [Signal::SIGTSTP, Signal::SIGTTIN, Signal::SIGTTOU] {
+                    crate::signals::keep_ignored(sig);
                 }
-                n => n,
             }
-        };
-        setup_group_term(UnixPid(pid), job);
-        // Close any internal FDs (from pipes for instance) in this process.
-        let redir_fds = run.get_internal_fds();
-        for fd in redir_fds {
-            if fd > STDERR_FILENO {
-                let _ = Self::close_fd(fd);
-            }
+            reset_child_signals();
+            close_cloexec_fds(keep);
+            jobs.set_interactive(false);
+            jobs.set_no_tty();
+            let status = child(jobs);
+            let _ = io::Write::flush(&mut io::stdout());
+            unsafe { libc::_exit(status) };
         }
-        job.add_process(UnixPid(pid), format!("{run}"));
+        setup_group_term(UnixPid(pid), job);
+        job.add_process(UnixPid(pid), name);
         Ok(())
     }
 
-    fn fork_exec(
-        command: &CommandWithArgs,
-        job: &mut Job,
-        jobs: &mut Jobs,
-    ) -> Result<(), io::Error> {
-        let program = if let Some(program) = command.command(jobs) {
-            program?
-        } else {
-            return Err(io::Error::other("no program to execute"));
+    fn exec_argv(argv: &[OsString]) -> i32 {
+        let Some(program) = argv.first() else {
+            return 0;
         };
-        let args = command.args_iter();
-        // The child holds the write end of this pipe until it execs (the pipe is close on exec) or
-        // exits.  Reading it to EOF in the parent waits for the child to finish its setup
-        // (process group, terminal), so the parent can't race it.
-        let (UnixFileDesc(input), UnixFileDesc(output)) = Sys::anon_pipe()?;
-        let result = unsafe { cvt(libc::fork())? };
-
-        let pid = unsafe {
-            match result {
-                0 => {
-                    reset_child_signals();
-                    libc::close(input);
-                    jobs.set_no_tty();
-                    jobs.set_interactive(false);
-                    match command.process_redirects(jobs) {
-                        Ok(mut fds) => {
-                            fds.insert(UnixFileDesc(output));
-                            close_extra_fds(&fds);
-                        }
-                        Err(err) => {
-                            // Like sh, report a failed redirect from the child and exit 1.
-                            eprintln!("{}: {}", crate::shell_name(), err);
-                            libc::_exit(1);
-                        }
-                    }
-                    setup_group_term(UnixPid(unistd::getpid().into()), job);
-
-                    // exec only returns on an error.
-                    let status = match exec(&program, args, jobs) {
-                        Ok(()) => 126,
-                        Err(err) => exec_error_status(&program, &err),
-                    };
-                    libc::_exit(status);
-                }
-                n => n,
-            }
-        };
-        setup_group_term(UnixPid(pid), job);
-        unsafe {
-            libc::close(output);
-            // Close any FD for child stdio we don't care about.
-            // This means any FDs we opened for pipes etc.
-            let redir_fds = command.get_internal_fds();
-            for fd in redir_fds {
-                if fd > STDERR_FILENO {
-                    let _ = Self::close_fd(fd);
-                }
-            }
+        let mut saw_nul = false;
+        let args: Vec<CString> = argv.iter().map(|arg| os2c(arg, &mut saw_nul)).collect();
+        if saw_nul {
+            errln!(
+                "{}: {}: an argument contains a NUL byte",
+                crate::shell_name(),
+                program.to_string_lossy()
+            );
+            return 126;
         }
-        // Wait for a foreground child to exec or exit; either closes its end of the pipe.  The
-        // child reports its own errors, so nothing is ever written to this pipe.  Don't wait for
-        // a background child: its redirects can block (opening a FIFO, for instance).
-        let mut input = unsafe { File::from_raw_fd(input) };
-        let mut bytes = [0; 8];
-        while !job.background() {
-            match input.read(&mut bytes) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
-        }
-        job.add_process(UnixPid(pid), command.to_string());
-        Ok(())
+        let mut ptrs: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };
+        exec_error_status(program, &io::Error::last_os_error())
+    }
+
+    fn close_cloexec_fds(keep: &[i32]) {
+        close_cloexec_fds(keep);
     }
 
     fn try_wait_pid(pid: UnixPid, job: &mut Job) -> (bool, Option<i32>) {
@@ -451,6 +394,12 @@ impl Display for UnixFileDesc {
         write!(f, "{}", self.0)
     }
 }
+impl From<UnixFileDesc> for RawFd {
+    fn from(fd: UnixFileDesc) -> Self {
+        fd.0
+    }
+}
+
 impl From<File> for UnixFileDesc {
     fn from(file: File) -> Self {
         Self(file.into_raw_fd())
@@ -512,59 +461,6 @@ fn os2c(s: &OsStr, saw_nul: &mut bool) -> CString {
     })
 }
 
-fn arg_into_args<S: AsRef<OsStr>>(
-    arg: S,
-    argv: &mut Vec<*const c_char>,
-    args_t: &mut Vec<CString>,
-    saw_nul: &mut bool,
-) {
-    // Overwrite the trailing NULL pointer in `argv` and then add a new null
-    // pointer.
-    let arg = os2c(arg.as_ref(), saw_nul);
-    argv[args_t.len()] = arg.as_ptr();
-    argv.push(ptr::null());
-    // Also make sure we keep track of the owned value to schedule a
-    // destructor for this memory.
-    args_t.push(arg);
-}
-
-/// Replace the current (forked child) process with program.
-///
-/// Only returns if the exec failed, with the error.  If an argument can't be built (a failed
-/// expansion, or a NUL byte in it) this prints the error and exits the child with status 1.
-fn exec<'arg, I, P>(program: P, args: I, jobs: &mut Jobs) -> Result<(), io::Error>
-where
-    I: IntoIterator<Item = &'arg Arg>,
-    P: AsRef<OsStr>,
-{
-    let mut saw_nul = false;
-    let program = os2c(program.as_ref(), &mut saw_nul);
-    let mut argv = vec![program.as_ptr(), ptr::null()];
-    let mut args_t = vec![program.clone()];
-    for arg in args {
-        match arg.resolve_arg(jobs) {
-            Ok(arg) => arg_into_args(arg, &mut argv, &mut args_t, &mut saw_nul),
-            Err(err) => {
-                eprintln!("{}: {err}", crate::shell_name());
-                unsafe { libc::_exit(1) };
-            }
-        }
-    }
-    if saw_nul {
-        eprintln!(
-            "{}: {}: an argument contains a NUL byte",
-            crate::shell_name(),
-            program.to_string_lossy()
-        );
-        unsafe { libc::_exit(1) };
-    }
-
-    unsafe {
-        libc::execvp(program.as_ptr(), argv.as_ptr());
-    }
-    Err(io::Error::last_os_error())
-}
-
 /// Set the signals the shell catches or ignores back to the default, in a new child process
 /// (right after fork, before redirects or anything else that can block).  Ignored signals stay
 /// ignored across exec, and the Rust runtime ignores SIGPIPE, so without this a program writing
@@ -572,18 +468,13 @@ where
 /// not be stopped with Ctrl-C or Ctrl-Z.  This can only fail for an invalid signal, so the
 /// errors are ignored.
 fn reset_child_signals() {
-    for sig in [
-        Signal::SIGINT,
-        Signal::SIGHUP,
-        Signal::SIGTERM,
-        Signal::SIGQUIT,
-        Signal::SIGTSTP,
-        Signal::SIGTTIN,
-        Signal::SIGTTOU,
-        Signal::SIGCHLD,
-        Signal::SIGPIPE,
-    ] {
-        let _ = unsafe { signal::signal(sig, SigHandler::SigDfl) };
+    for sig in crate::signals::CHILD_SIGNALS {
+        let handler = if crate::signals::kept_ignored(sig) {
+            SigHandler::SigIgn
+        } else {
+            SigHandler::SigDfl
+        };
+        let _ = unsafe { signal::signal(sig, handler) };
     }
 }
 
@@ -631,7 +522,7 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
                         _ => Signal::SIGKILL,
                     };
                     if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), signal) {
-                        eprintln!("ERROR sending {signal} to child process group {pgid}, {err}");
+                        errln!("ERROR sending {signal} to child process group {pgid}, {err}");
                     }
                     int_cnt += 1;
                 }
@@ -657,8 +548,13 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
 /// (or can't be waited for), false if it is still running or the wait was interrupted.  status
 /// is the sh exit status: the exit code, or 128 plus the signal that killed or stopped it.
 fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
-    let mut opts = WaitPidFlag::WUNTRACED;
-    opts.insert(WaitPidFlag::WCONTINUED);
+    // Only a job under job control stops (and goes back to the shell): without job control a
+    // stopped process is waited for until it ends, as in sh.
+    let mut opts = if job.interactive() {
+        WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED
+    } else {
+        WaitPidFlag::empty()
+    };
     if !block {
         opts.insert(WaitPidFlag::WNOHANG);
     }
@@ -670,7 +566,7 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
             (true, None)
         }
         Err(err) => {
-            eprintln!("Error waiting for pid {pid}, {err}");
+            errln!("Error waiting for pid {pid}, {err}");
             job.process_error(pid);
             (true, None)
         }
@@ -705,24 +601,53 @@ fn exec_error_status(program: &OsStr, err: &io::Error) -> i32 {
     let shell = crate::shell_name();
     let program = program.to_string_lossy();
     let reason = crate::error_reason(err);
-    if err.kind() == ErrorKind::NotFound {
-        if program.contains('/') {
-            eprintln!("{shell}: {program}: {reason}");
-        } else {
-            eprintln!("{shell}: {program}: command not found");
-        }
-        127
+    // The file exec tried: program itself, or the first match on PATH.
+    let path = if program.contains('/') {
+        Some(std::path::PathBuf::from(&*program))
     } else {
-        eprintln!("{shell}: {program}: {reason}");
-        126
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(&*program))
+                .find(|path| path.is_file())
+        })
+    };
+    match path {
+        Some(path) if path.is_dir() => {
+            errln!("{shell}: {program}: Is a directory");
+            126
+        }
+        // The file is there, so the #! interpreter is what is missing.
+        Some(path) if err.kind() == ErrorKind::NotFound && path.exists() => {
+            let mut first = Vec::new();
+            if let Ok(file) = std::fs::File::open(&path) {
+                let _ = io::Read::read_to_end(&mut io::Read::take(file, 256), &mut first);
+            }
+            let first = first.split(|&b| b == b'\n').next().unwrap_or_default();
+            let interpreter =
+                String::from_utf8_lossy(first.strip_prefix(b"#!").unwrap_or_default());
+            let interpreter = interpreter.split_whitespace().next().unwrap_or_default();
+            errln!("{shell}: {program}: {interpreter}: bad interpreter: {reason}");
+            126
+        }
+        _ if err.kind() == ErrorKind::NotFound && !program.contains('/') => {
+            errln!("{shell}: {program}: command not found");
+            127
+        }
+        _ if err.kind() == ErrorKind::NotFound => {
+            errln!("{shell}: {program}: {reason}");
+            127
+        }
+        _ => {
+            errln!("{shell}: {program}: {reason}");
+            126
+        }
     }
 }
 
 /// Close every file descriptor above stderr that is not in opened (call in a forked child).
-unsafe fn close_extra_fds(opened: &HashSet<UnixFileDesc>) {
+fn close_cloexec_fds(keep: &[RawFd]) {
     // List the open descriptors (/dev/fd on macOS and the BSDs, /proc/self/fd on Linux) rather
-    // than calling close on every possible one: the limit can be very high (the review measured
-    // most of a second per command), and this runs for every command.
+    // than trying every possible one: the limit can be very high, and this runs for every fork.
     let fds = ["/proc/self/fd", "/dev/fd"].iter().find_map(|dir| {
         std::fs::read_dir(dir).ok().map(|entries| {
             entries
@@ -730,19 +655,19 @@ unsafe fn close_extra_fds(opened: &HashSet<UnixFileDesc>) {
                 .collect::<Vec<RawFd>>()
         })
     });
-    // The directory's own descriptor is in the list, but it is closed by now, so closing it again
-    // does nothing.
+    // The directory's own descriptor is in the list, but it is closed by now, so F_GETFD fails.
     let close = |fd: RawFd| {
-        if fd > 2 && !opened.contains(&UnixFileDesc(fd)) {
-            unsafe {
-                libc::close(fd);
+        if fd > 2 && !keep.contains(&fd) {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 && flags & libc::FD_CLOEXEC != 0 {
+                unsafe { libc::close(fd) };
             }
         }
     };
     match fds {
         Some(fds) => fds.into_iter().for_each(close),
         None => {
-            let fd_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as RawFd;
+            let fd_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(0, 65536) as RawFd;
             (3..fd_max).for_each(close);
         }
     }

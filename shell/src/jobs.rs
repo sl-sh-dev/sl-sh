@@ -1,10 +1,8 @@
 use crate::builtins::sh_quote;
-use crate::command_data::Run;
-use crate::parse::parse_line;
 use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::{env, fmt, io};
+use std::{env, fmt};
 
 /// Status of a Job.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -280,9 +278,18 @@ pub struct Jobs {
     shell_pid: Pid,
     interactive: bool,
     term_settings: Option<TermSettings>,
-    alias: HashMap<String, Run>,
+    /// Alias name to its text (substituted as text when a command is parsed).
+    alias: HashMap<String, String>,
     local_vars: HashMap<OsString, OsString>,
     last_background_pid: Option<Pid>,
+    /// `$?`
+    last_status: i32,
+    /// `$0`
+    arg0: String,
+    /// `$1`, `$2`, ...
+    positional: Vec<String>,
+    /// The status of the last command substitution (the status of a command with no name).
+    subst_status: Option<i32>,
 }
 
 impl Jobs {
@@ -305,7 +312,50 @@ impl Jobs {
             alias: HashMap::new(),
             local_vars: HashMap::new(),
             last_background_pid: None,
+            last_status: 0,
+            arg0: crate::shell_name(),
+            positional: Vec::new(),
+            subst_status: None,
         }
+    }
+
+    /// The shell's pid (`$$`, the same in a subshell).
+    pub fn shell_pid(&self) -> Pid {
+        self.shell_pid
+    }
+
+    /// Take the status of the last command substitution since the last call.
+    pub fn take_subst_status(&mut self) -> Option<i32> {
+        self.subst_status.take()
+    }
+
+    pub fn set_subst_status(&mut self, status: i32) {
+        self.subst_status = Some(status);
+    }
+
+    /// The exit status of the last command (`$?`).
+    pub fn last_status(&self) -> i32 {
+        self.last_status
+    }
+
+    pub fn set_last_status(&mut self, status: i32) {
+        self.last_status = status;
+    }
+
+    /// `$0`
+    pub fn arg0(&self) -> &str {
+        &self.arg0
+    }
+
+    /// Set `$0` and the positional parameters (`$1` ...).
+    pub fn set_args(&mut self, arg0: String, positional: Vec<String>) {
+        self.arg0 = arg0;
+        self.positional = positional;
+    }
+
+    /// The positional parameters (`$1` ...).
+    pub fn positional(&self) -> &[String] {
+        &self.positional
     }
 
     /// The pid of the last process of the most recent background job (sh's `$!`).
@@ -370,7 +420,7 @@ impl Jobs {
         if self.interactive
             && let Some(job) = self.jobs.iter().find(|job| job.id == id && !job.stealth)
         {
-            eprintln!("{}", self.report_line(job, false));
+            errln!("{}", self.report_line(job, false));
         }
     }
 
@@ -524,7 +574,7 @@ impl Jobs {
         if self.interactive {
             for id in stopped {
                 if let Some(job) = self.jobs.iter().find(|job| job.id == id) {
-                    eprintln!("{}", self.report_line(job, false));
+                    errln!("{}", self.report_line(job, false));
                 }
             }
         }
@@ -536,7 +586,7 @@ impl Jobs {
             .collect();
         for job in self.jobs.iter() {
             if job.status() == JobStatus::Done && !job.stealth && self.interactive {
-                eprintln!("{}", self.report_line(job, false));
+                errln!("{}", self.report_line(job, false));
             }
         }
         // Without job control (a script), a finished job stays until `wait` collects its status,
@@ -558,9 +608,9 @@ impl Jobs {
         for id in ids {
             if let Some(job) = self.jobs.iter().find(|job| job.id == *id && !job.stealth) {
                 if pids_only {
-                    println!("{}", job.pgid());
+                    outln!("{}", job.pgid());
                 } else {
-                    println!("{}", self.report_line(job, long));
+                    outln!("{}", self.report_line(job, long));
                 }
             }
         }
@@ -582,14 +632,14 @@ impl Jobs {
         if let Some(term_settings) = &self.term_settings {
             // Restore terminal settings.
             if let Err(err) = Sys::restore_terminal(term_settings, self.shell_pid) {
-                eprintln!("Error resetting shell terminal settings: {}", err);
+                errln!("Error resetting shell terminal settings: {}", err);
             }
         }
     }
 
-    /// Gets an alias.
-    pub fn get_alias<S: AsRef<str>>(&self, name: S) -> Option<Run> {
-        self.alias.get(name.as_ref()).cloned()
+    /// The text of an alias.
+    pub fn get_alias(&self, name: &str) -> Option<String> {
+        self.alias.get(name).cloned()
     }
 
     /// Clears all the existing aliases.
@@ -598,19 +648,12 @@ impl Jobs {
     }
 
     /// Removes the alias name, return the value if removed..
-    pub fn remove_alias<S: AsRef<str>>(&mut self, name: S) -> Option<Run> {
-        self.alias.remove(name.as_ref())
+    pub fn remove_alias(&mut self, name: &str) -> Option<String> {
+        self.alias.remove(name)
     }
 
     /// Add an alias.
-    pub fn add_alias(&mut self, name: String, value: String) -> Result<(), io::Error> {
-        let runj = parse_line(self, &value)?;
-        self.alias.insert(name, runj.into_run());
-        Ok(())
-    }
-
-    /// Add an already parsed alias.
-    pub fn add_alias_run(&mut self, name: String, value: Run) {
+    pub fn add_alias(&mut self, name: String, value: String) {
         self.alias.insert(name, value);
     }
 
@@ -618,7 +661,7 @@ impl Jobs {
     /// it is not.
     pub fn print_alias(&self, name: &str) -> bool {
         if let Some(value) = self.alias.get(name) {
-            println!("{name}={}", sh_quote(&value.to_string()));
+            outln!("{name}={}", sh_quote(value));
             true
         } else {
             false

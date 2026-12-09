@@ -52,7 +52,6 @@ cat out
 echo a > out
 echo b >| out
 cat out
-## slosh-fails: Phase 3: >|
 ## stdout: b
 
 #### read and write open
@@ -65,7 +64,6 @@ cat <<EOF
 line 1
 line 2
 EOF
-## slosh-fails: Phase 3: here-documents
 ## stdout:
 line 1
 line 2
@@ -75,7 +73,6 @@ x=val
 cat <<EOF
 x is $x and $(echo sub)
 EOF
-## slosh-fails: Phase 3: here-documents
 ## stdout: x is val and sub
 
 #### quoted here document delimiter does not expand
@@ -83,14 +80,12 @@ x=val
 cat <<'EOF'
 x is $x
 EOF
-## slosh-fails: Phase 3: here-documents
 ## stdout: x is $x
 
 #### here document with tabs stripped
 cat <<-EOF
 	indented
 	EOF
-## slosh-fails: Phase 3: here-documents
 ## stdout: indented
 
 #### here document then more commands
@@ -98,7 +93,6 @@ cat <<EOF
 doc
 EOF
 echo after
-## slosh-fails: Phase 3: here-documents
 ## stdout:
 doc
 after
@@ -158,3 +152,77 @@ cat f
 ## stdout:
 X
 c
+
+#### a builtin's redirection is undone after it
+cd / >out.txt
+echo after
+## stdout: after
+
+#### a builtin's output into a file
+export -p >vars.txt
+grep -c HOME vars.txt
+## stdout: 1
+
+#### redirect stdout and stderr together
+ls / /nonexistent-dir &>both.txt
+grep -c nonexistent both.txt
+## stdout: 1
+## skip: dash
+
+#### close stdout of a command
+echo hidden >&-
+echo shown
+## stdout: shown
+
+#### a built-in's redirection to a closed fd is undone
+: 3>f
+echo x >&3 2>/dev/null
+echo $?
+## skip: dash
+## stdout: 1
+
+#### a here-document inside a here-document's $(...)
+cat <<EOF
+a $(cat <<X
+inner
+X
+) b
+EOF
+## stdout: a inner b
+
+#### a here-document after a line with $( on it
+cat <<EOF; echo $(echo x
+echo y)
+body
+EOF
+## stdout:
+body
+x y
+
+#### backslash-newline joins lines before the delimiter is found
+cat <<EOF
+a\
+EOF
+EOF
+## stdout: aEOF
+
+#### an expansion in the delimiter does not quote it
+x=1 y=2
+cat <<$x
+$y
+$x
+## stdout: 2
+
+#### a directory is not a command
+mkdir d
+./d 2>/dev/null
+echo $?
+## stdout: 126
+
+#### a script whose interpreter is missing
+printf '#!/nonexistent/sh\n' > s
+chmod +x s
+./s 2>/dev/null
+echo $?
+## skip: dash
+## stdout: 126
