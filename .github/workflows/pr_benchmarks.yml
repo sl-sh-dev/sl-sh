@@ -5,7 +5,8 @@ on:
     branches:
       - main
   pull_request:
-    types: [opened, reopened, synchronize, closed]
+    # Not closed: pr_benchmarks_closed.yml archives the branch instead of benchmarking it again.
+    types: [opened, reopened, synchronize]
   workflow_dispatch:
 
 env:
@@ -65,24 +66,26 @@ jobs:
       - run: cargo install gungraun-runner --version 0.20.1
       - name: cargo test --no-run benches (debug mode) to check compile
         run: cargo test --benches --no-run
+      # The gate: instruction counts barely depend on the runner's hardware, so an alert here
+      # means the code got slower.  Only the upper boundary: being faster is not an error.
+      # The measure is the slug, estimated-cycles: a name that matches no measure (such as
+      # estimated_cycles) makes a new, empty one, and the threshold then never fires.
       - name: Track Benchmarks with Bencher
         run: |
           echo "Running bencher for branch ${BRANCH}."
-          echo "Lower threshold: ${{ vars.BENCHER_LOWER_THRESHOLD_IAI }}"
           echo "Upper threshold: ${{ vars.BENCHER_UPPER_THRESHOLD_IAI }}"
           bencher run \
           --testbed "ubuntu-latest" \
           --github-actions "${{ secrets.GITHUB_TOKEN }}" \
           --token "${{ secrets.BENCHER_API_TOKEN }}" \
-          --err \
+          --error-on-alert \
           --branch "${BRANCH}" \
-          --branch-start-point "main" \
-          --threshold-measure estimated_cycles \
+          --start-point "main" \
+          --threshold-measure estimated-cycles \
           --threshold-min-sample-size 4 \
           --threshold-test z_score \
-          --threshold-lower-boundary ${{ vars.BENCHER_LOWER_THRESHOLD_IAI }} \
           --threshold-upper-boundary ${{ vars.BENCHER_UPPER_THRESHOLD_IAI }} \
-          --branch-reset \
+          --start-point-reset \
           "cargo bench --all"
 
   benchmark_pr_with_bencher_criterion:
@@ -121,22 +124,21 @@ jobs:
       - name: cargo test --no-run benches (debug mode) to check compile
         run: cargo test --benches --no-run
 
+      # Report only (no --error-on-alert): wall-clock time on shared runners follows the
+      # hardware a run lands on, so its alerts are shown in Bencher but don't fail the job.
       - name: Track Benchmarks with Bencher
         run: |
-          echo "Lower threshold: ${{ vars.BENCHER_LOWER_THRESHOLD_CRITERION }}"
           echo "Upper threshold: ${{ vars.BENCHER_UPPER_THRESHOLD_CRITERION }}"
           echo "Running bencher for branch $BRANCH."
           bencher run \
           --testbed "ubuntu-latest" \
           --github-actions "${{ secrets.GITHUB_TOKEN }}" \
           --token "${{ secrets.BENCHER_API_TOKEN }}" \
-          --err \
           --branch "$BRANCH" \
-          --branch-start-point "main" \
+          --start-point "main" \
           --threshold-measure latency \
           --threshold-min-sample-size 4 \
           --threshold-test z_score \
-          --threshold-lower-boundary ${{ vars.BENCHER_LOWER_THRESHOLD_CRITERION }} \
           --threshold-upper-boundary ${{ vars.BENCHER_UPPER_THRESHOLD_CRITERION }} \
-          --branch-reset \
+          --start-point-reset \
           "cargo bench --all"
