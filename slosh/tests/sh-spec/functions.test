@@ -245,9 +245,10 @@ wrapped
 /
 
 #### deep nesting in the text is an error, not a crash
+# The ulimit: with a larger stack 3000 levels may fit, and the command just runs.
 o=; c=; i=0
 while [ $i -lt 3000 ]; do o="$o{ "; c="$c; }"; i=$((i + 1)); done
-out=$(eval "${o}echo ok$c")
+out=$(ulimit -s 8192 2>/dev/null; eval "${o}echo ok$c")
 echo st=$?
 ## skip: bash dash
 ## stdout: st=2

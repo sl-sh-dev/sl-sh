@@ -692,12 +692,15 @@ echo ${x-unset}
 ## stdout: unset
 
 #### test with too many ( is an error, not a crash
-a=; i=0
-while [ $i -lt 10000 ]; do a="$a \\("; i=$((i + 1)); done
-(eval "test $a"; echo not reached)
-echo next
+# 16384 (: more than an 8 MB stack holds, so slosh stops with "nesting too deep" and the
+# subshell's list ends there.  The ulimit makes that so on runners with a larger stack, and
+# without a working check the subshell would crash.
+a=' \('; i=0
+while [ $i -lt 14 ]; do a="$a$a"; i=$((i + 1)); done
+(ulimit -s 8192 2>/dev/null; eval "test $a"; echo not reached)
+echo "status $?"
 ## skip: bash dash
-## stdout: next
+## stdout: status 2
 ## stderr: nonempty
 
 #### test counts any number of !
