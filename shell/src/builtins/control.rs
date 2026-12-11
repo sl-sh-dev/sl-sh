@@ -7,9 +7,7 @@ use std::ffi::OsString;
 
 /// `. file [args]` and `source file [args]`: run a file's commands in this shell.
 pub(super) fn dot(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
-    let mut args = args
-        .into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned());
+    let mut args = args.into_iter();
     if let Some(first) = args.next() {
         let file = if first == "--" {
             args.next()
@@ -17,6 +15,8 @@ pub(super) fn dot(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             Some(first)
         };
         if let Some(file) = file {
+            // The file's name as given: it need not be UTF-8.
+            let args = args.map(|arg| arg.to_string_lossy().into_owned());
             return crate::posix::exec::source_file(&file, args.collect(), jobs);
         }
     }

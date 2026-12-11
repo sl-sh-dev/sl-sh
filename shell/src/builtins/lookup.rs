@@ -5,28 +5,31 @@ use crate::jobs::Jobs;
 use crate::posix::ast::Command;
 use nix::libc;
 use std::env;
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// Write the pieces and a newline to standard output, as bytes: a path need not be UTF-8.
+fn out_bytes(pieces: &[&[u8]]) {
+    let mut line = pieces.concat();
+    line.push(b'\n');
+    crate::write_stdout(&line);
+}
+
 /// hash [-r] [name ...]: remember where each name's program is on $PATH (an error if it isn't
 /// there; a built-in or function is skipped), forget them all (-r), or write the remembered
-/// paths.
-pub(super) fn hash(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
-    let mut args: Vec<String> = args
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+/// paths.  A name is bytes (it need not be UTF-8).
+pub(super) fn hash(mut args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     while let Some(arg) = args.first() {
-        match arg.as_str() {
-            "--" => {
+        match arg.as_bytes() {
+            b"--" => {
                 args.remove(0);
                 break;
             }
-            "-r" => jobs.hashed_mut().clear(),
-            arg if arg.starts_with('-') && arg.len() > 1 => {
-                builtin_error("hash", format!("{arg}: invalid option"));
+            b"-r" => jobs.hashed_mut().clear(),
+            [b'-', _, ..] => {
+                builtin_error("hash", format!("{}: invalid option", arg.to_string_lossy()));
                 errln!("hash: usage: hash [-r] [name ...]");
                 return 2;
             }
@@ -36,13 +39,16 @@ pub(super) fn hash(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     }
     if args.is_empty() {
         for path in jobs.hashed().values() {
-            outln!("{}", path.display());
+            out_bytes(&[path.as_os_str().as_bytes()]);
         }
         return 0;
     }
     let mut status = 0;
     for name in args {
-        if name.contains('/') || is_builtin(&name) || jobs.function(&name).is_some() {
+        let shell_name = name
+            .to_str()
+            .is_some_and(|name| is_builtin(name) || jobs.function(name).is_some());
+        if name.as_bytes().contains(&b'/') || shell_name {
             continue;
         }
         match find_files(&name, false).into_iter().next() {
@@ -50,7 +56,7 @@ pub(super) fn hash(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 jobs.hashed_mut().insert(name, path);
             }
             None => {
-                builtin_error("hash", format!("{name}: not found"));
+                builtin_error("hash", format!("{}: not found", name.to_string_lossy()));
                 status = 1;
             }
         }
@@ -67,22 +73,25 @@ enum Found {
     File(PathBuf),
 }
 
-/// Every way name could run, in the order the shell looks (all: not just the first).
-fn find_command(name: &str, jobs: &Jobs, all: bool) -> Vec<Found> {
+/// Every way name could run, in the order the shell looks (all: not just the first).  A name
+/// that isn't UTF-8 can only be a file.
+fn find_command(name: &OsStr, jobs: &Jobs, all: bool) -> Vec<Found> {
     let mut found = Vec::new();
-    if let Some(text) = jobs.get_alias(name) {
-        found.push(Found::Alias(text));
-    }
-    if crate::posix::parse::RESERVED.contains(&name) || name == "!" {
-        found.push(Found::Keyword);
-    }
-    if let Some(body) = jobs.function(name) {
-        found.push(Found::Function(body));
-    }
-    if is_builtin(name) {
-        found.push(Found::Builtin {
-            special: is_special(name),
-        });
+    if let Some(name) = name.to_str() {
+        if let Some(text) = jobs.get_alias(name) {
+            found.push(Found::Alias(text));
+        }
+        if crate::posix::parse::RESERVED.contains(&name) || name == "!" {
+            found.push(Found::Keyword);
+        }
+        if let Some(body) = jobs.function(name) {
+            found.push(Found::Function(body));
+        }
+        if is_builtin(name) {
+            found.push(Found::Builtin {
+                special: is_special(name),
+            });
+        }
     }
     if all || found.is_empty() {
         found.extend(find_files(name, all).into_iter().map(Found::File));
@@ -106,7 +115,7 @@ fn standard_path() -> OsString {
 }
 
 /// The program name runs, found on the standard PATH (command -p).
-pub(crate) fn find_standard(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_standard(name: &OsStr) -> Option<PathBuf> {
     find_files_in(name, false, Some(standard_path()))
         .into_iter()
         .next()
@@ -114,12 +123,12 @@ pub(crate) fn find_standard(name: &str) -> Option<PathBuf> {
 
 /// The executable files name runs (with a `/`, itself; else the first, or all, on the shell's
 /// $PATH, exported or not).
-fn find_files(name: &str, all: bool) -> Vec<PathBuf> {
+fn find_files(name: &OsStr, all: bool) -> Vec<PathBuf> {
     find_files_in(name, all, crate::posix::exec::shell_path())
 }
 
 /// find_files on path (a $PATH value).
-pub(crate) fn find_files_in(name: &str, all: bool, path: Option<OsString>) -> Vec<PathBuf> {
+pub(crate) fn find_files_in(name: &OsStr, all: bool, path: Option<OsString>) -> Vec<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &Path| {
         path.metadata()
@@ -128,7 +137,7 @@ pub(crate) fn find_files_in(name: &str, all: bool, path: Option<OsString>) -> Ve
     if name.is_empty() {
         return Vec::new();
     }
-    if name.contains('/') {
+    if name.as_bytes().contains(&b'/') {
         let path = PathBuf::from(name);
         return if executable(&path) {
             vec![path]
@@ -158,12 +167,22 @@ pub(crate) fn find_files_in(name: &str, all: bool, path: Option<OsString>) -> Ve
 
 /// Print what name is, as bash's type (verbose) or command -v (short).  False (after an error
 /// message) if a function is nested too deep to write out here.
-fn describe(name: &str, found: &Found, verbose: bool) -> bool {
+fn describe(name: &OsStr, found: &Found, verbose: bool) -> bool {
+    if let Found::File(path) = found {
+        // As bytes: neither need be UTF-8.
+        let path = path.as_os_str().as_bytes();
+        match verbose {
+            true => out_bytes(&[name.as_bytes(), b" is ", path]),
+            false => out_bytes(&[path]),
+        }
+        return true;
+    }
+    let name = name.to_string_lossy();
     match (found, verbose) {
         (Found::Alias(text), true) => outln!("{name} is aliased to `{text}'"),
         (Found::Alias(text), false) => outln!("alias {name}={}", sh_quote(text)),
         (Found::Keyword, true) => outln!("{name} is a shell keyword"),
-        (Found::Function(body), true) => match crate::posix::ast::function_text(name, body) {
+        (Found::Function(body), true) => match crate::posix::ast::function_text(&name, body) {
             Some(text) => outln!("{name} is a function\n{text}"),
             None => {
                 builtin_error("type", format!("{name}: {}", crate::stack::TOO_DEEP));
@@ -172,8 +191,7 @@ fn describe(name: &str, found: &Found, verbose: bool) -> bool {
         },
         (Found::Builtin { special: true }, true) => outln!("{name} is a special shell builtin"),
         (Found::Builtin { .. }, true) => outln!("{name} is a shell builtin"),
-        (Found::File(path), true) => outln!("{name} is {}", path.display()),
-        (Found::File(path), false) => outln!("{}", path.display()),
+        (Found::File(_), _) => {}
         (_, false) => outln!("{name}"),
     }
     true
@@ -184,9 +202,10 @@ fn describe(name: &str, found: &Found, verbose: bool) -> bool {
 pub(super) fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut verbose = None;
     let mut standard = false;
-    let mut names = args.iter().map(|arg| arg.to_string_lossy()).peekable();
+    let mut names = args.iter().peekable();
     while let Some(opt) = names
         .peek()
+        .map(|arg| arg.to_string_lossy())
         .filter(|arg| arg.starts_with('-') && arg.len() > 1)
     {
         if opt == "--" {
@@ -213,10 +232,13 @@ pub(super) fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     };
     let mut status = 0;
     for name in names {
-        let mut found = find_command(&name, jobs, false);
-        if standard && matches!(found.first(), None | Some(Found::File(_))) && !name.contains('/') {
+        let mut found = find_command(name, jobs, false);
+        if standard
+            && matches!(found.first(), None | Some(Found::File(_)))
+            && !name.as_bytes().contains(&b'/')
+        {
             // -p: a program is looked for on the standard PATH.
-            found = find_standard(&name).map(Found::File).into_iter().collect();
+            found = find_standard(name).map(Found::File).into_iter().collect();
         }
         // A program is written as an absolute path (./foo, or found by a relative $PATH entry).
         if let Some(Found::File(path)) = found.first_mut()
@@ -230,12 +252,13 @@ pub(super) fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
         match found.first() {
             Some(found) => {
-                if !describe(&name, found, verbose) {
+                if !describe(name, found, verbose) {
                     status = 1;
                 }
             }
             None => {
                 if verbose {
+                    let name = name.to_string_lossy();
                     builtin_error("command", format!("{name}: not found"));
                 }
                 status = 1;
@@ -248,9 +271,10 @@ pub(super) fn command(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// type [-afptP] name...: what each name runs (bash's type).
 pub(super) fn type_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let (mut all, mut kind_only, mut path_only, mut force_path) = (false, false, false, false);
-    let mut names = args.iter().map(|arg| arg.to_string_lossy()).peekable();
+    let mut names = args.iter().peekable();
     while let Some(opt) = names
         .peek()
+        .map(|arg| arg.to_string_lossy())
         .filter(|arg| arg.starts_with('-') && arg.len() > 1)
     {
         if opt == "--" {
@@ -276,15 +300,13 @@ pub(super) fn type_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     for name in names {
         let found = if force_path {
-            find_files(&name, all)
-                .into_iter()
-                .map(Found::File)
-                .collect()
+            find_files(name, all).into_iter().map(Found::File).collect()
         } else {
-            find_command(&name, jobs, all)
+            find_command(name, jobs, all)
         };
         if found.is_empty() {
             if !kind_only && !path_only && !force_path {
+                let name = name.to_string_lossy();
                 builtin_error("type", format!("{name}: not found"));
             }
             status = 1;
@@ -301,9 +323,9 @@ pub(super) fn type_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 outln!("{kind}");
             } else if path_only || force_path {
                 if let Found::File(path) = found {
-                    outln!("{}", path.display());
+                    out_bytes(&[path.as_os_str().as_bytes()]);
                 }
-            } else if !describe(&name, found, true) {
+            } else if !describe(name, found, true) {
                 status = 1;
             }
         }
@@ -316,5 +338,5 @@ pub(super) fn type_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// functions are not checked.)
 pub fn is_command(name: &str) -> bool {
     let path = crate::posix::exec::shell_path();
-    is_builtin(name) || !find_files_in(name, false, path).is_empty()
+    is_builtin(name) || !find_files_in(OsStr::new(name), false, path).is_empty()
 }

@@ -322,8 +322,8 @@ fn sh_source(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         return Err(VMError::new_compile("sh-source: needs a file"));
     };
     let args = args.collect();
-    let status =
-        SHELL_ENV.with(|jobs| shell::posix::exec::source(&file, args, &mut jobs.borrow_mut()));
+    let status = SHELL_ENV
+        .with(|jobs| shell::posix::exec::source(file.as_ref(), args, &mut jobs.borrow_mut()));
     Ok(status.into())
 }
 

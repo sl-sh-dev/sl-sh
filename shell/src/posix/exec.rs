@@ -486,8 +486,10 @@ pub(crate) fn shell_path() -> Option<OsString> {
 /// `. file [args]`: run a file's commands in this shell.  A name without a `/` is looked for
 /// in $PATH, then (as bash does outside POSIX mode) in the current directory.  args, if any,
 /// are the positional parameters while it runs.  `return` leaves the file.
-pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32 {
-    let path = if name.contains('/') {
+/// The file name is bytes as given (it need not be UTF-8).
+pub(crate) fn source_file(name: &OsStr, args: Vec<String>, jobs: &mut Jobs) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    let path = if name.as_bytes().contains(&b'/') {
         Some(std::path::PathBuf::from(name))
     } else {
         shell_path()
@@ -497,6 +499,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
             .find(|path| path.is_file())
             .or_else(|| std::path::Path::new(name).is_file().then(|| name.into()))
     };
+    let name = name.to_string_lossy();
     // Bytes, not a String: a line that isn't UTF-8 (a Latin-1 comment) doesn't stop it.
     let text = match path.map(std::fs::read) {
         Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -513,7 +516,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
     let old_name = crate::set_script_name(Some(name.to_string()));
     let old_line = crate::lineno();
     crate::set_lineno(1);
-    let status = source_text(name, &text, args, jobs);
+    let status = source_text(&name, &text, args, jobs);
     crate::set_script_name(old_name);
     crate::set_lineno(old_line);
     status
@@ -521,7 +524,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
 
 /// `. file args` from outside the shell (Lisp's sh-source): as source_file, then a break,
 /// continue or error that reached the top ends there, as for run_program.
-pub fn source(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32 {
+pub fn source(name: &OsStr, args: Vec<String>, jobs: &mut Jobs) -> i32 {
     crate::stack::take_hit();
     let status = source_file(name, args, jobs);
     jobs.set_jump(None);
@@ -1643,10 +1646,10 @@ fn exec_simple(
     // command -p: a program is looked for on the standard PATH, not $PATH.
     let resolved: Vec<OsString>;
     if standard
-        && let Some(name) = argv.first().map(|name| name.to_string_lossy())
-        && !name.contains('/')
-        && !builtins::is_builtin(&name)
-        && let Some(path) = builtins::find_standard(&name)
+        && let Some(name) = argv.first()
+        && !std::os::unix::ffi::OsStrExt::as_bytes(name.as_os_str()).contains(&b'/')
+        && !builtins::is_builtin(&name.to_string_lossy())
+        && let Some(path) = builtins::find_standard(name)
     {
         resolved = std::iter::once(path.into_os_string())
             .chain(argv[1..].iter().cloned())

@@ -1139,3 +1139,30 @@ set=1
 printf 'echo "$#"\n' > n.sh
 $SH n.sh "$(printf 'a\377b')" x
 ## stdout: 2
+
+#### a program or file whose name isn't UTF-8, given as a glob, is the one found
+# xargs makes the names (the shell's $(...) would make them U+FFFD).  macOS's file system
+# refuses such names: nothing to test there.
+printf '#!/bin/sh\necho ran\n' > prog
+printf 'echo sourced\n' > src
+if printf 'p\377\n' | xargs cp prog 2>/dev/null && printf 's\377\n' | xargs cp src 2>/dev/null
+then
+    chmod +x p?
+    PATH=$PWD:$PATH
+    env printf '%s\n' "$PWD"/p? > want
+    command -v p? > got
+    cmp -s want got && echo "command -v finds it"
+    type p? >/dev/null; echo "type $?"
+    hash p?; echo "hash $?"
+    p?
+    . ./s?
+else
+    printf '%s\n' "command -v finds it" "type 0" "hash 0" ran sourced
+fi
+## stdout:
+command -v finds it
+type 0
+hash 0
+ran
+sourced
+

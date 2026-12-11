@@ -41,7 +41,7 @@ pub struct Jobs {
     /// Shell functions by name: the compound command (with its redirections) each runs.
     functions: HashMap<String, Rc<Command>>,
     /// The programs `hash` remembered, by name (forgotten when $PATH changes).
-    hashed: BTreeMap<String, std::path::PathBuf>,
+    hashed: BTreeMap<std::ffi::OsString, std::path::PathBuf>,
     /// The script each function was defined in (for its error messages), if any.
     function_files: HashMap<String, String>,
     /// One frame per function call running: the variables its `local` saved, to restore when
@@ -406,11 +406,11 @@ impl Jobs {
     }
 
     /// The programs `hash` remembered, by name.
-    pub(crate) fn hashed(&self) -> &BTreeMap<String, std::path::PathBuf> {
+    pub(crate) fn hashed(&self) -> &BTreeMap<std::ffi::OsString, std::path::PathBuf> {
         &self.hashed
     }
 
-    pub(crate) fn hashed_mut(&mut self) -> &mut BTreeMap<String, std::path::PathBuf> {
+    pub(crate) fn hashed_mut(&mut self) -> &mut BTreeMap<std::ffi::OsString, std::path::PathBuf> {
         &mut self.hashed
     }
 

@@ -121,12 +121,12 @@ pub fn read_startup_files(login: bool, interactive: bool, jobs: &mut Jobs) {
         return;
     }
     if login {
-        source_if_exists("/etc/profile", jobs);
+        source_if_exists(OsStr::new("/etc/profile"), jobs);
         if let Some(home) = vars::get(OsStr::new("HOME")) {
             // Joined as text, as sh: HOME="" is /.profile, not .profile here.
             let mut profile = home;
             profile.push("/.profile");
-            source_if_exists(&profile.to_string_lossy(), jobs);
+            source_if_exists(&profile, jobs);
         }
     }
     if interactive
@@ -135,7 +135,7 @@ pub fn read_startup_files(login: bool, interactive: bool, jobs: &mut Jobs) {
     {
         let file = expand_quietly(&file, jobs);
         if !file.is_empty() {
-            source_if_exists(&file, jobs);
+            source_if_exists(OsStr::new(&file), jobs);
         }
     }
 }
@@ -156,14 +156,15 @@ pub(crate) fn drop_privileges() -> bool {
 }
 
 /// `. file` if file is there.  The name must have a '/' so `.` doesn't look in `$PATH`.
-fn source_if_exists(file: &str, jobs: &mut Jobs) {
+fn source_if_exists(file: &OsStr, jobs: &mut Jobs) {
+    use std::os::unix::ffi::OsStrExt;
     if Path::new(file).is_file() {
-        let file = if file.contains('/') {
-            file.to_string()
-        } else {
-            format!("./{file}")
-        };
-        crate::posix::exec::source(&file, Vec::new(), jobs);
+        let mut path = std::ffi::OsString::new();
+        if !file.as_bytes().contains(&b'/') {
+            path.push("./");
+        }
+        path.push(file);
+        crate::posix::exec::source(&path, Vec::new(), jobs);
     }
 }
 
