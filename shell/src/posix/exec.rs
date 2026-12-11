@@ -71,14 +71,17 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
     let mut chunk = vec![0u8; 64 * 1024];
     // End-of-file in a row that set -o ignoreeof ignored (see crate::startup::ignore_eof).
     let mut eofs = 0;
-    // While a here-document body waits for its delimiter: what it waits for, and where in text
-    // the lines not looked at yet start.
-    let mut waiting: Option<crate::posix::parse::HereDocWait> = None;
+    // While the last parse waits for a line that may complete it (see
+    // crate::posix::parse::wait): what it waits for, and where in text the lines not looked at
+    // yet start.
+    let mut waiting: Option<crate::posix::parse::Wait> = None;
     let mut scanned = 0;
+    // How much of the text from at is known not to be a whole command (see parse_window_to).
+    let mut known = 0;
     // A command read a line at a time (StdinInput): see LineByLine.
     let mut lines = crate::posix::parse::LineByLine::default();
     loop {
-        // More of a here-document body that can't end it: no need to parse it all again.
+        // More lines that can't end what the parse waits for: no need to parse it all again.
         if let Some(wait) = &mut waiting
             && !eof
         {
@@ -100,12 +103,13 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
             let result = if !eof && lines.still_incomplete(rest, &|name| jobs.get_alias(name)) {
                 Ok(None)
             } else {
-                let result = parse_window_to(rest, line, eof, jobs);
+                let result = parse_window_to(rest, line, eof, jobs, &mut known);
                 lines.parsed(rest, matches!(result, Ok(None)));
                 result
             };
             if !matches!(result, Ok(None)) {
                 lines.reset();
+                known = 0;
             }
             match result {
                 // (A line always takes some text; if not, stop rather than run it forever.)
@@ -128,7 +132,7 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
                 }
                 // The line goes on in text not read yet.
                 Ok(None) => {
-                    waiting = crate::posix::parse::heredoc_wait();
+                    waiting = crate::posix::parse::wait();
                     scanned = text.rfind('\n').map_or(at, |end| end + 1).max(at);
                 }
                 Err((err, end)) => {
@@ -216,7 +220,7 @@ pub fn run_typed(text: &str, first_line: usize, jobs: &mut Jobs) -> i32 {
     let mut line = first_line;
     let mut status = jobs.last_status();
     while !rest.is_empty() {
-        match parse_window_to(rest, line, true, jobs) {
+        match parse_window_to(rest, line, true, jobs, &mut 0) {
             Ok(Some((_, 0))) | Ok(None) => break,
             Ok(Some((program, used))) => {
                 if jobs.option(Opt::Verbose) {
@@ -292,26 +296,29 @@ fn parse_window(
     eof: bool,
     jobs: &Jobs,
 ) -> Result<Option<(Program, usize)>, ParseError> {
-    parse_window_to(rest, line, eof, jobs).map_err(|(err, _)| err)
+    parse_window_to(rest, line, eof, jobs, &mut 0).map_err(|(err, _)| err)
 }
 
 /// parse_window, with an error also giving how much of rest to skip: an interactive shell goes
 /// on after the line the error was found on, as bash (the rest of that line is dropped, the
-/// lines after it are read again), or after all of rest if it ended too soon.
+/// lines after it are read again), or after all of rest if it ended too soon.  known: how much
+/// of rest an earlier call found incomplete (it goes on from there; it is set when this one
+/// finds more).
 fn parse_window_to(
     rest: &str,
     line: usize,
     eof: bool,
     jobs: &Jobs,
+    known: &mut usize,
 ) -> Result<Option<(Program, usize)>, (ParseError, usize)> {
-    let mut want = 1;
+    let mut want = known.saturating_mul(2).clamp(1, rest.len().max(1));
     // The end of the text the last parse looked at.
-    let mut tried = 0;
+    let mut tried = *known;
     loop {
         // Up to the first newline at or after want bytes (a char boundary: UTF-8 has no '\n'
         // byte inside a char).  If there is none, all the lines there are, if that is more
         // than was looked at: the caller then waits for what may end a here-document in them
-        // (see crate::posix::parse::heredoc_wait), so they must all be read.
+        // (see crate::posix::parse::wait), so they must all be read.
         let end = match rest.as_bytes()[want - 1..].iter().position(|&b| b == b'\n') {
             Some(at) => want + at,
             None if eof => rest.len(),
@@ -322,7 +329,11 @@ fn parse_window_to(
         };
         tried = end;
         let whole = eof && end == rest.len();
-        match parse_first(&rest[..end], &|name| jobs.get_alias(name), line, whole) {
+        let result = parse_first(&rest[..end], &|name| jobs.get_alias(name), line, whole);
+        if matches!(result, Err(ParseError::Incomplete)) {
+            *known = end;
+        }
+        match result {
             Err(ParseError::Incomplete) if end < rest.len() => want = end * 2,
             Err(ParseError::Incomplete) if !eof => return Ok(None),
             Err(ParseError::Incomplete) => return Err((ParseError::Incomplete, end)),
@@ -769,8 +780,14 @@ fn and_or_text(and_or: &AndOr) -> String {
     text
 }
 
+/// A command's name in the job table: its text as the shell writes it (as bash and dash name
+/// jobs), not as typed.
+fn job_name(command: &Command) -> String {
+    super::ast::try_text(command).unwrap_or_else(|| "...".into())
+}
+
 fn pipeline_text(pipeline: &Pipeline) -> String {
-    let commands: Vec<&str> = pipeline.commands.iter().map(|c| c.text.as_str()).collect();
+    let commands: Vec<String> = pipeline.commands.iter().map(job_name).collect();
     let text = commands.join(" | ");
     if pipeline.bang {
         format!("! {text}")
@@ -843,7 +860,7 @@ fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> Resul
         let ends = [(stdin.as_ref(), 0), (stdout.as_ref(), 1)]
             .map(|(fd, target)| fd.map(|fd| (fd.as_raw_fd(), target)));
         let keep: Vec<RawFd> = ends.iter().flatten().map(|(fd, _)| *fd).collect();
-        let result = fork(job, jobs, &command.text, &keep, |jobs| {
+        let result = fork(job, jobs, &job_name(command), &keep, |jobs| {
             if unattached {
                 background_child_setup(i == 0 && ends[0].is_none());
             }
@@ -1157,7 +1174,7 @@ fn exec_builtin(
 
 fn fork_and_wait(command: &Command, jobs: &mut Jobs, child: impl FnMut(&mut Jobs) -> i32) -> i32 {
     let mut job = jobs.new_job();
-    match fork(&mut job, jobs, &command.text, &[], child) {
+    match fork(&mut job, jobs, &job_name(command), &[], child) {
         Ok(()) => finish_run(false, job, jobs),
         Err(err) => {
             jobs.restore_terminal();
@@ -1785,7 +1802,13 @@ fn redirect_subshell(command: &Command, jobs: &mut Jobs) -> i32 {
             report(err)
         }
     };
-    let status = match fork(&mut job, jobs, &command.text, &[write.as_raw_fd()], child) {
+    let status = match fork(
+        &mut job,
+        jobs,
+        &job_name(command),
+        &[write.as_raw_fd()],
+        child,
+    ) {
         Ok(()) => finish_run(false, job, jobs),
         Err(err) => {
             jobs.restore_terminal();

@@ -175,3 +175,15 @@ $SH q.sh
 # dash reads $(( as arithmetic only.
 ## skip: dash
 ## stdout: $\ x
+#### a line continuation between the two ) of $(( )) with parentheses
+printf 'echo $(((1+2)*3)\\\n)\necho next\n' > a.sh
+$SH a.sh
+## stdout:
+9
+next
+
+#### a line continuation in single quotes inside `...` is removed, as the `...` is read
+printf "echo \`echo 'a\\\\\nb'\`\n" > b.sh
+$SH b.sh
+## stdout: ab
+

@@ -35,12 +35,11 @@ pub(crate) struct Pipeline {
     pub(crate) commands: Vec<Command>,
 }
 
-/// One command with its redirections.  text is the command as typed (for job names).
+/// One command with its redirections.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
     pub(crate) kind: CommandKind,
     pub(crate) redirects: Vec<Redirect>,
-    pub(crate) text: String,
     /// The line it starts on, counted in its script (see parse::parse_at).
     pub(crate) line: usize,
 }

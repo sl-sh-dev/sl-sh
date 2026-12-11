@@ -447,6 +447,33 @@ $SH -c "$(cat big.sh)" | tr -d ' '
 6000
 6000
 
+#### long continued, quoted and chained commands read from a pipe aren't parsed again for every line
+i=0; { printf '%s\n' 'set -- \'; while [ $i -lt 3000 ]; do printf '%s\n' 'a \'; i=$((i+1)); done; printf '%s\n' b 'echo $#'; } > cont.sh
+i=0; { printf '%s\n' "x='"; while [ $i -lt 3000 ]; do printf '%s\n' line; i=$((i+1)); done; printf '%s\n' "'" 'echo ${#x}'; } > quote.sh
+i=0; { while [ $i -lt 3000 ]; do printf '%s\n' 'true &&'; i=$((i+1)); done; printf '%s\n' 'echo chain'; } > chain.sh
+i=0; { printf '%s\n' 'case a in'; while [ $i -lt 3000 ]; do printf '%s\n' "p$i) echo $i;;"; i=$((i+1)); done; printf '%s\n' 'a) echo case;;' esac; } > case.sh
+i=0; { printf '%s\n' 'if false; then :'; while [ $i -lt 1000 ]; do printf '%s\n' "elif [ $i = x ]; then echo $i"; i=$((i+1)); done; printf '%s\n' 'else echo elif' fi; } > elif.sh
+for f in cont quote chain case elif; do cat $f.sh | $SH; done
+## stdout:
+3001
+15001
+chain
+case
+elif
+
+#### a syntax error found while a command read from a pipe waits for a quote or a continuation
+printf 'echo one\necho "$(\nfi\n)"\necho two\n' | $SH 2>err
+sed -n '1s/.*line \([0-9]*\).*/error on line \1/p' err
+printf 'echo one\necho a \\\n) \\\nb\necho two\n' | $SH 2>err
+sed -n '1s/.*line \([0-9]*\).*/error on line \1/p' err
+# dash: the same, its messages don't say "line".
+## skip: dash
+## stdout:
+one
+error on line 3
+one
+error on line 3
+
 #### Lisp output to a closed pipe is a Lisp error, not a panic
 printf '(loop (i) (0) (do (prn "y") (recur (+ i 1))))\n' > l
 $SH l 2>err | head -1

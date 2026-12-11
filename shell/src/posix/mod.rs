@@ -6,6 +6,7 @@ pub mod exec;
 pub mod expand;
 mod fds;
 pub mod parse;
+mod source;
 
 pub use parse::{ParseError, parse, parse_at};
 

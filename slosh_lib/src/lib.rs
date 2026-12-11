@@ -1325,7 +1325,8 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
     let mut unit_line = 1;
     let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
     let prompts = interactive && POSIX_FIRST.get() && input.prompts();
-    let mut heredoc: Option<shell::posix::parse::HereDocWait> = None;
+    // What a shell command that needs more lines waits for (see shell::posix::parse::wait).
+    let mut waiting: Option<shell::posix::parse::Wait> = None;
     // A shell command read a line at a time (see shell::posix::parse::LineByLine).
     let mut lines = shell::posix::parse::LineByLine::default();
     let mut commands = 1;
@@ -1390,18 +1391,17 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         next_line += 1;
         let text = String::from_utf8_lossy(&line);
         unit.push_str(&text);
-        // More of a here-document body that can't end it: still incomplete (see
-        // shell::posix::parse::heredoc_wait), so don't check the whole unit again.
-        if let Some(wait) = &mut heredoc {
+        // A line that can't end what the command waits for (a here-document's delimiter, a
+        // quote, a line continuation): still incomplete, so don't check the whole unit again.
+        if let Some(wait) = &mut waiting {
             if !wait.line_may_end(&text) {
                 continue;
             }
-            heredoc = None;
+            waiting = None;
         }
         if !unit_complete_by_line(&unit, mode, &mut lines) {
-            // A shell command waiting for a here-document's delimiter.
-            heredoc = shell_unit(&unit, mode)
-                .then(shell::posix::parse::heredoc_wait)
+            waiting = shell_unit(&unit, mode)
+                .then(shell::posix::parse::wait)
                 .flatten();
             // With the rest of the text there, take the rest of the command at once.
             let Some(extra) = input
@@ -1415,7 +1415,7 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             next_line += more.matches('\n').count();
             unit.push_str(&more);
             input.consume(extra);
-            heredoc = None;
+            waiting = None;
         }
         input.sync();
         SHELL_ENV.with(|jobs| {

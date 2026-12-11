@@ -189,6 +189,23 @@ X
 EOF
 ## stdout: a inner b
 
+#### here-documents nested three deep, and <<- bodies nested
+cat <<A
+1 $(cat <<B
+2 $(cat <<C
+3
+C
+)
+B
+) 4
+A
+printf 'cat <<-A\n\tx $(cat <<-B\n\t\ty\n\t\tB\n\t)\n\tA\necho done\n' > t.sh
+$SH t.sh
+## stdout:
+1 2 3 4
+x y
+done
+
 #### a here-document after a line with $( on it
 cat <<EOF; echo $(echo x
 echo y)

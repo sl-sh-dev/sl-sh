@@ -295,6 +295,30 @@ alias run='env ' greet='echo hello'
 run greet
 ## stdout: hello
 
+#### after a blank-ended alias, an alias for the next word, and the first word of its text, are substituted
+alias s='sudo ' sudo='echo sudo -E' ll='ls -l' ls='ls --color'
+s ll
+alias run='echo ' two='run x'
+run two
+## stdout:
+sudo -E ls --color -l
+echo x
+
+#### after a blank-ended alias, a redirection is the next word: the word after it isn't alias-checked
+alias e='echo ' z=ZZ
+e 2>&1 z
+## stdout: z
+
+#### an alias met while $(( is tried as arithmetic is substituted once when it is a command
+alias echo='echo A'
+echo $(( echo $(echo 1; :) ) | cat )
+echo $( ( echo $(echo 1; :) ) | cat )
+# bash substitutes one alias fewer on the first line; dash reads $(( as arithmetic only.
+## skip: bash dash
+## stdout:
+A A A 1
+A A A 1
+
 #### set lists variables so they read back
 x='a b'
 set | grep '^x='
