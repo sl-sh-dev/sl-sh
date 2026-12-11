@@ -59,9 +59,13 @@ impl Platform for Sys {
     /// in the background (`shell -i &`), the shell's group stops itself with SIGTTIN (its
     /// default action, even if it was ignored) until it is brought to the foreground, as bash.
     /// False if terminal has no foreground group to wait for (it is not the controlling
-    /// terminal): the shell then has no job control.
+    /// terminal), or the shell's group can't stop (the shell then has no job control).
     fn terminal_foreground(terminal: UnixFileDesc) -> bool {
-        loop {
+        // The kernel discards a stop signal sent to an orphaned process group (no parent in
+        // another group of the session to start it again), so SIGTTIN does nothing: give up
+        // after a few tries rather than send it for ever (as bash).
+        const TRIES: u32 = 16;
+        for _ in 0..=TRIES {
             match unistd::tcgetpgrp(terminal) {
                 Ok(foreground) if foreground == unistd::getpgrp() => return true,
                 Ok(_) => {
@@ -94,6 +98,11 @@ impl Platform for Sys {
                 }
             }
         }
+        errln!(
+            "{}: can't stop until the terminal is ours (an orphaned process group?): no job control in this shell",
+            crate::msg_prefix()
+        );
+        false
     }
 
     /// Puts the running process into its own process group.
