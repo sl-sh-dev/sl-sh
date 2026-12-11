@@ -2,12 +2,11 @@ use std::ffi::{CStr, CString, OsStr, OsString, c_char};
 use std::fmt::{Display, Formatter};
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
-use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, RawFd};
+use std::os::fd::{BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::ptr;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::jobs::{Job, JobStatus, Jobs};
@@ -40,7 +39,7 @@ impl Platform for Sys {
 
     /// If terminal is a terminal then get it's term settings.
     fn get_term_settings(terminal: UnixFileDesc) -> Result<UnixTermSettings, io::Error> {
-        Ok(UnixTermSettings(termios::tcgetattr(terminal)?))
+        Ok(UnixTermSettings(termios::tcgetattr(terminal.fd())?))
     }
 
     /// Restore terminal settings and put the shell's process group back into the foreground
@@ -49,8 +48,8 @@ impl Platform for Sys {
     fn restore_terminal(term_settings: &UnixTermSettings) -> Result<(), io::Error> {
         let terminal = Self::terminal();
         ttou_blocked(|| {
-            termios::tcsetattr(terminal, termios::SetArg::TCSANOW, &term_settings.0)?;
-            unistd::tcsetpgrp(terminal, unistd::getpgrp())?;
+            termios::tcsetattr(terminal.fd(), termios::SetArg::TCSANOW, &term_settings.0)?;
+            unistd::tcsetpgrp(terminal.fd(), unistd::getpgrp())?;
             Ok(())
         })
     }
@@ -66,7 +65,7 @@ impl Platform for Sys {
         // after a few tries rather than send it for ever (as bash).
         const TRIES: u32 = 16;
         for _ in 0..=TRIES {
-            match unistd::tcgetpgrp(terminal) {
+            match unistd::tcgetpgrp(terminal.fd()) {
                 Ok(foreground) if foreground == unistd::getpgrp() => return true,
                 Ok(_) => {
                     // Safety: setting a signal's action, put back after.
@@ -124,7 +123,7 @@ impl Platform for Sys {
     fn grab_terminal(terminal: UnixFileDesc) -> Result<(), io::Error> {
         /* Grab control of the terminal.  */
         let pgid = unistd::getpid();
-        Ok(unistd::tcsetpgrp(terminal, pgid)?)
+        Ok(unistd::tcsetpgrp(terminal.fd(), pgid)?)
     }
 
     fn keep_terminal(terminal: UnixFileDesc) {
@@ -143,7 +142,7 @@ impl Platform for Sys {
     }
 
     fn take_terminal() -> Result<(), io::Error> {
-        ttou_blocked(|| unistd::tcsetpgrp(Self::terminal(), unistd::getpgrp()))?;
+        ttou_blocked(|| unistd::tcsetpgrp(Self::terminal().fd(), unistd::getpgrp()))?;
         Ok(())
     }
 
@@ -153,7 +152,7 @@ impl Platform for Sys {
         [libc::STDIN_FILENO, libc::STDERR_FILENO]
             .into_iter()
             .map(UnixFileDesc)
-            .find(|&fd| unistd::tcgetpgrp(fd).is_ok())
+            .find(|fd| unistd::tcgetpgrp(fd.fd()).is_ok())
             .filter(|&fd| Self::terminal_foreground(fd))
     }
 
@@ -374,7 +373,7 @@ impl Platform for Sys {
     fn foreground_job(job: &mut Job) -> Result<i32, io::Error> {
         let pgid = job.pgid();
         job.set_background(false);
-        ttou_blocked(|| unistd::tcsetpgrp(Self::terminal(), unistd::Pid::from_raw(pgid.0)))?;
+        ttou_blocked(|| unistd::tcsetpgrp(Self::terminal().fd(), unistd::Pid::from_raw(pgid.0)))?;
         if let JobStatus::Stopped = job.status() {
             signal::kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGCONT)?;
         }
@@ -516,7 +515,7 @@ impl Platform for Sys {
     }
 
     fn is_tty(terminal: UnixFileDesc) -> bool {
-        unistd::isatty(terminal).unwrap_or(false)
+        unistd::isatty(terminal.fd()).unwrap_or(false)
     }
 
     fn set_rlimit(rlimit: RLimit, values: RLimitVals) -> Result<(), io::Error> {
@@ -583,18 +582,19 @@ impl From<UnixPid> for i32 {
     }
 }
 
-/// Raw file descriptor for the target platform.
+/// Raw file descriptor for the target platform.  Only this module makes one, and only from a
+/// descriptor that is open (a standard one, or one a call just returned): never -1.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct UnixFileDesc(RawFd);
 
-impl FromStr for UnixFileDesc {
-    type Err = io::Error;
-
-    fn from_str(fd_str: &str) -> Result<Self, Self::Err> {
-        match fd_str.parse::<i32>() {
-            Ok(fd) => Ok(Self(fd)),
-            Err(err) => Err(io::Error::other(err)),
-        }
+impl UnixFileDesc {
+    /// The descriptor as nix's calls take it, for this module's own calls (not AsFd, which
+    /// would let anyone borrow any value).
+    fn fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: never -1 (see UnixFileDesc).  It is open while borrowed, unless a copy of the
+        // value was closed first: the call then fails with EBADF (or acts on whatever was
+        // opened there since); no memory is involved either way.
+        unsafe { BorrowedFd::borrow_raw(self.0) }
     }
 }
 
@@ -617,12 +617,6 @@ impl From<File> for UnixFileDesc {
 impl FromFileDesc for File {
     unsafe fn from_file_desc(fd: UnixFileDesc) -> Self {
         unsafe { File::from_raw_fd(fd.0) }
-    }
-}
-
-impl AsFd for UnixFileDesc {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        unsafe { BorrowedFd::borrow_raw(self.0) }
     }
 }
 
@@ -944,7 +938,7 @@ fn setup_group_term(pid: UnixPid, job: &Job) {
         // Only a foreground job gets the terminal.  (Ignore an error: this is done in both
         // parent and child.)
         if !job.background() {
-            let _ = ttou_blocked(|| unistd::tcsetpgrp(Sys::terminal(), pgid));
+            let _ = ttou_blocked(|| unistd::tcsetpgrp(Sys::terminal().fd(), pgid));
         }
     }
     // Without job control a child stays in the process group it was born in (the shell's, or a
