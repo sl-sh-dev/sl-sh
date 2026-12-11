@@ -40,7 +40,11 @@ pub(crate) fn setup_shell_tty(shell_terminal: FileDesc) -> bool {
             true
         }
         Err(err) => {
-            errln!("Couldn't grab control of terminal: {err}");
+            errln!(
+                "{}: cannot take control of the terminal: {}",
+                crate::msg_prefix(),
+                crate::error_reason(&err)
+            );
             false
         }
     };

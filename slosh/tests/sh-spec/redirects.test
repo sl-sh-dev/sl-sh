@@ -353,3 +353,16 @@ echo "x=$x"
 hi
 grp
 x=hi
+
+#### a failed system call says what failed, in the system's words
+exec 2>err
+ulimit -n 10
+exec 3</dev/null 4</dev/null 5</dev/null 6</dev/null 7</dev/null 8</dev/null 9</dev/null
+x=$(echo hi)
+exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
+[ -s err ] && echo error
+grep -q 'os error' err || echo clean
+## stdout:
+error
+clean
+## skip: dash

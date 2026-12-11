@@ -17,6 +17,7 @@
 
 use super::ast::{RedirOp, Redirect};
 use super::expand::{expand_target, expand_text};
+use crate::error::{Doing, ShellError};
 use crate::jobs::Jobs;
 use crate::platform::{Platform, Sys};
 use nix::libc;
@@ -63,7 +64,7 @@ impl Saved {
     }
 
     /// Remember fd before a redirection changes it, unless this frame did already.
-    fn save(&self, fd: RawFd) -> Result<(), String> {
+    fn save(&self, fd: RawFd) -> Result<(), ShellError> {
         let saved_here = SAVED.with(|saved| saved.borrow()[self.mark..].iter().any(|s| s.fd == fd));
         if saved_here {
             return Ok(());
@@ -80,7 +81,7 @@ impl Saved {
             // A closed fd is put back by closing it.
             Err(err) if err.raw_os_error() == Some(libc::EBADF) => None,
             // Out of fds: the original would be lost, so the redirection fails.
-            Err(err) => return Err(format!("{fd}: {}", crate::error_reason(&err))),
+            Err(err) => return Err(ShellError::about(fd, &err)),
         };
         SAVED.with(|saved| saved.borrow_mut().push(SavedFd { fd, copy }));
         Ok(())
@@ -166,7 +167,7 @@ fn copy_high(fd: RawFd) -> io::Result<OwnedFd> {
 
 /// About to change fd: if a saved copy is on that number (the fd limit put it low), move the
 /// copy elsewhere first.
-fn make_room(fd: RawFd) -> Result<(), String> {
+fn make_room(fd: RawFd) -> Result<(), ShellError> {
     SAVED.with(|saved| {
         let mut saved = saved.borrow_mut();
         let Some((copy, _)) = saved
@@ -177,14 +178,13 @@ fn make_room(fd: RawFd) -> Result<(), String> {
             return Ok(());
         };
         // The old copy is closed when replaced; the redirection then takes its number.
-        *copy = copy_high(copy.as_raw_fd())
-            .map_err(|err| format!("{fd}: {}", crate::error_reason(&err)))?;
+        *copy = copy_high(copy.as_raw_fd()).map_err(|err| ShellError::about(fd, &err))?;
         Ok(())
     })
 }
 
 /// Get ready to change fd: move a saved copy off it, and save it in saved (if given).
-fn prepare(fd: RawFd, saved: Option<&Saved>) -> Result<(), String> {
+fn prepare(fd: RawFd, saved: Option<&Saved>) -> Result<(), ShellError> {
     make_room(fd)?;
     match saved {
         Some(saved) => saved.save(fd),
@@ -256,10 +256,9 @@ pub(crate) fn stdin_from_null() {
 
 /// Open path for `>` with set -C (noclobber): a new file, or one that isn't a regular file
 /// (/dev/null, a FIFO), but not a regular file that exists.
-fn open_new(path: &OsString) -> Result<OwnedFd, String> {
-    let failed =
-        |err: io::Error| format!("{}: {}", path.to_string_lossy(), crate::error_reason(&err));
-    let exists = || format!("{}: cannot overwrite existing file", path.to_string_lossy());
+fn open_new(path: &OsString) -> Result<OwnedFd, ShellError> {
+    let failed = |err: io::Error| ShellError::about(path.to_string_lossy(), &err);
+    let exists = || format!("{}: cannot overwrite existing file", path.to_string_lossy()).into();
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => Ok(file.into()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -288,7 +287,7 @@ pub(crate) fn apply_redirects(
     redirects: &[Redirect],
     jobs: &mut Jobs,
     saved: Option<&Saved>,
-) -> Result<(), String> {
+) -> Result<(), ShellError> {
     apply_redirects_with(redirects, None, jobs, saved)
 }
 
@@ -298,7 +297,7 @@ pub(crate) fn apply_redirects(
 pub(crate) fn expand_redirect_targets(
     redirects: &[Redirect],
     jobs: &mut Jobs,
-) -> Result<Vec<Option<OsString>>, String> {
+) -> Result<Vec<Option<OsString>>, ShellError> {
     redirects
         .iter()
         .map(|redirect| match redirect.op {
@@ -310,13 +309,13 @@ pub(crate) fn expand_redirect_targets(
 
 /// The fd number a `>&word` or `<&word` names: Some(Ok(n)) for digits, Some(Err) for digits
 /// too large for an fd, None for anything else (a file for `>&file`, as bash).
-fn fd_number(word: &str) -> Option<Result<RawFd, String>> {
+fn fd_number(word: &str) -> Option<Result<RawFd, ShellError>> {
     if word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     Some(
         word.parse::<RawFd>()
-            .map_err(|_| format!("{word}: Bad file descriptor")),
+            .map_err(|_| format!("{word}: Bad file descriptor").into()),
     )
 }
 
@@ -327,11 +326,11 @@ pub(crate) fn apply_redirects_with(
     targets: Option<&[Option<OsString>]>,
     jobs: &mut Jobs,
     saved: Option<&Saved>,
-) -> Result<(), String> {
+) -> Result<(), ShellError> {
     let put = |fd: OwnedFd, target: RawFd, saved: Option<&Saved>| {
         prepare(target, saved)?;
         let number = fd.as_raw_fd();
-        put_on(fd, target).map_err(|err| format!("{number}: {}", crate::error_reason(&err)))
+        put_on(fd, target).map_err(|err| ShellError::about(number, &err))
     };
     let copy = |source: RawFd, target: RawFd, saved: Option<&Saved>| {
         prepare(target, saved)?;
@@ -341,7 +340,7 @@ pub(crate) fn apply_redirects_with(
         // Safety: dup2 onto a number this redirection changes (saved above).
         if unsafe { libc::dup2(source, target) } < 0 {
             let err = io::Error::last_os_error();
-            return Err(format!("{source}: {}", crate::error_reason(&err)));
+            return Err(ShellError::about(source, &err));
         }
         Ok(())
     };
@@ -356,11 +355,7 @@ pub(crate) fn apply_redirects_with(
         prepare(fd, saved)?;
         let open = |path: &OsString, options: &mut OpenOptions| match options.open(path) {
             Ok(file) => Ok(OwnedFd::from(file)),
-            Err(err) => Err(format!(
-                "{}: {}",
-                path.to_string_lossy(),
-                crate::error_reason(&err)
-            )),
+            Err(err) => Err(ShellError::about(path.to_string_lossy(), &err)),
         };
         let mut options = OpenOptions::new();
         let noclobber = jobs.option(crate::options::Opt::Noclobber);
@@ -416,7 +411,7 @@ pub(crate) fn apply_redirects_with(
                         copy(1, 2, saved)?;
                         continue;
                     }
-                    None => return Err(format!("{target}: ambiguous redirect")),
+                    None => return Err(format!("{target}: ambiguous redirect").into()),
                 }
             }
             RedirOp::HereString | RedirOp::HereDoc | RedirOp::HereDocTabs => {
@@ -440,17 +435,15 @@ const PIPE_BODY: usize = 4096;
 
 /// An fd to read a here-document from: a pipe holding it, or for a larger body an unlinked
 /// temporary file that only this user can read, opened read-only.
-fn here_doc(body: &str) -> Result<OwnedFd, String> {
-    let error = |err: io::Error| format!("here-document: {}", crate::error_reason(&err));
+fn here_doc(body: &str) -> Result<OwnedFd, ShellError> {
+    const DOING: &str = "here-document";
     if body.len() <= PIPE_BODY {
-        let (read, write) = pipe().map_err(error)?;
-        File::from(write)
-            .write_all(body.as_bytes())
-            .map_err(error)?;
+        let (read, write) = pipe().doing(DOING)?;
+        File::from(write).write_all(body.as_bytes()).doing(DOING)?;
         return Ok(read);
     }
-    let (read, mut write) = temp_file().map_err(error)?;
-    write.write_all(body.as_bytes()).map_err(error)?;
+    let (read, mut write) = temp_file().doing(DOING)?;
+    write.write_all(body.as_bytes()).doing(DOING)?;
     Ok(read)
 }
 
@@ -513,13 +506,15 @@ mod tests {
 
     #[test]
     fn fd_numbers() {
-        assert_eq!(fd_number("2"), Some(Ok(2)));
-        assert_eq!(fd_number("012"), Some(Ok(12)));
-        assert!(matches!(fd_number("99999999999999999999"), Some(Err(_))));
-        assert_eq!(fd_number("+1"), None);
-        assert_eq!(fd_number("-1"), None);
-        assert_eq!(fd_number(""), None);
-        assert_eq!(fd_number("1x"), None);
+        assert!(matches!(fd_number("2"), Some(Ok(2))));
+        assert!(matches!(fd_number("012"), Some(Ok(12))));
+        let too_big = fd_number("99999999999999999999");
+        assert!(too_big.is_some_and(|err| {
+            err.is_err_and(|err| err.to_string() == "99999999999999999999: Bad file descriptor")
+        }));
+        for word in ["+1", "-1", "", "1x"] {
+            assert!(fd_number(word).is_none(), "{word}");
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ macro_rules! errln {
 
 pub mod builtins;
 pub mod config;
+mod error;
 pub mod glob;
 pub mod input;
 mod job_table;
@@ -40,6 +41,8 @@ pub mod startup;
 mod test_builtin;
 pub mod traps;
 pub mod vars;
+
+pub use error::ShellError;
 
 /// The shell's argv\[0\] as it was started (`$0` of `sh -c` without a name, or of a script
 /// read from stdin): `/bin/sh`, `-sh` ...

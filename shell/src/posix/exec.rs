@@ -6,6 +6,7 @@ use super::expand::{arith_status, expand_arith, expand_pattern, expand_text, exp
 use super::fds::{self, Saved, apply_redirects, apply_redirects_with, expand_redirect_targets};
 use super::parse::{ParseError, parse_at, parse_first};
 use crate::builtins::{self, run_builtin};
+use crate::error::{Doing, ShellError};
 use crate::jobs::{Job, Jobs, Jump};
 use crate::options::Opt;
 use crate::platform::{Platform, Sys};
@@ -479,7 +480,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
         Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
         Some(Err(err)) => {
             builtins::note_error();
-            return report(format!("{name}: {}", crate::error_reason(&err)));
+            return report(ShellError::about(name, &err));
         }
         None => {
             builtins::note_error();
@@ -690,7 +691,11 @@ pub(crate) fn exit_shell(status: i32, jobs: &mut Jobs) -> ! {
 /// /dev/null unless a pipe goes to fd 0.  The job has no job control (it stays in the shell's
 /// process group, so Ctrl-C reaches it and it can't be stopped for reading the terminal) and
 /// is a stealth job (not listed or reported).  Returns the pid of the process running program.
-pub fn run_piped(program: &Program, pipes: &[(RawFd, RawFd)], jobs: &mut Jobs) -> io::Result<i32> {
+pub fn run_piped(
+    program: &Program,
+    pipes: &[(RawFd, RawFd)],
+    jobs: &mut Jobs,
+) -> Result<i32, ShellError> {
     if !jobs.interactive() {
         // Collect the earlier ones (an interactive shell does at each prompt).
         jobs.reap_procs();
@@ -823,14 +828,14 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
 }
 
 /// Fork every command of a pipeline, each reading the one before it.
-fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> io::Result<()> {
+fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> Result<(), ShellError> {
     let unattached = job.background() && !job.interactive();
     // The read end of the pipe from the command before (closed in the shell once forked).
     let mut stdin: Option<OwnedFd> = None;
     for (i, command) in commands.iter().enumerate() {
         crate::set_lineno(command.line);
         let (next_stdin, stdout) = if i + 1 < commands.len() {
-            let (read, write) = fds::pipe()?;
+            let (read, write) = fds::pipe().doing("cannot make a pipe")?;
             (Some(read), Some(write))
         } else {
             (None, None)
@@ -874,7 +879,7 @@ fn fork(
     name: &str,
     keep: &[RawFd],
     mut child: impl FnMut(&mut Jobs) -> i32,
-) -> io::Result<()> {
+) -> Result<(), ShellError> {
     // Output still buffered would be written by both processes.
     let _ = io::stdout().flush();
     jobs.before_fork();
@@ -883,6 +888,7 @@ fn fork(
         jobs.enter_subshell();
         child(jobs)
     })
+    .doing("cannot fork")
 }
 
 /// Run a command (not in a pipeline) in the foreground.
@@ -986,7 +992,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
             return 1;
         }
         if let Some(err) = failed {
-            return expansion_failed(err.to_string(), jobs);
+            return expansion_failed(err, jobs);
         }
         // Ctrl-C in a $(...) of an assignment stops the command, as in sh.
         if interrupted(jobs) {
@@ -1010,7 +1016,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
 /// A simple command's words expanded into its arguments.  After a declaration utility (export,
 /// readonly, local; also after `command`), an argument written NAME=value is expanded as an
 /// assignment's value is: not split or globbed (POSIX 2.9.1.1).
-fn expand_command_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, String> {
+fn expand_command_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, ShellError> {
     let declaration = words
         .iter()
         .find(|word| word.as_literal() != Some("command"))
@@ -1121,7 +1127,7 @@ fn exec_builtin(
     // set -x: the words as given (command exec ...).
     trace(words, jobs);
     // As a special built-in's, a redirection error ends a script (not under command).
-    let redirect_failed = |err: String, jobs: &mut Jobs| {
+    let redirect_failed = |err: ShellError, jobs: &mut Jobs| {
         if !after_command && !jobs.interactive() {
             jobs.set_jump(Some(Jump::Abort));
         }
@@ -1320,7 +1326,7 @@ fn run_for(
     words: Option<&[Word]>,
     body: &Program,
     jobs: &mut Jobs,
-) -> Result<i32, String> {
+) -> Result<i32, ShellError> {
     let values: Vec<OsString> = match words {
         Some(words) => {
             let values = expand_words(words, jobs)?;
@@ -1359,7 +1365,7 @@ fn run_for(
 
 /// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
 /// redefined, and trying ends a script.
-fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i32, String> {
+fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i32, ShellError> {
     if builtins::is_special(name) {
         if !jobs.interactive() {
             jobs.set_jump(Some(Jump::Abort));
@@ -1447,14 +1453,14 @@ fn call_function(
 /// The value of the expression of a (( )) command or a for (( )), or None if Ctrl-C
 /// interrupted a $(...) in it.  Its errors have bash's `((: ` in front (not the errors of its
 /// expansions).
-fn arith_command(expr: &Word, jobs: &mut Jobs) -> Result<Option<i64>, String> {
+fn arith_command(expr: &Word, jobs: &mut Jobs) -> Result<Option<i64>, ShellError> {
     let text = expand_arith(expr, jobs);
     if interrupted(jobs) {
         return Ok(None);
     }
     arith_status(&text?, jobs)
         .map(Some)
-        .map_err(|err| format!("((: {err}"))
+        .map_err(|err| format!("((: {err}").into())
 }
 
 /// for ((init; cond; step)): init once, then the body while cond is not 0 (an empty cond is
@@ -1465,7 +1471,7 @@ fn run_arith_for(
     step: &Word,
     body: &Program,
     jobs: &mut Jobs,
-) -> Result<i32, String> {
+) -> Result<i32, ShellError> {
     const INTERRUPTED: i32 = 128 + libc::SIGINT;
     if arith_command(init, jobs)?.is_none() {
         return Ok(INTERRUPTED);
@@ -1474,7 +1480,7 @@ fn run_arith_for(
     let mut stop = None;
     let status = run_loop(jobs, |jobs| {
         // None: Ctrl-C in a $(...) of the step or condition.
-        let mut test = || -> Result<Option<bool>, String> {
+        let mut test = || -> Result<Option<bool>, ShellError> {
             if !std::mem::take(&mut first) && arith_command(step, jobs)?.is_none() {
                 return Ok(None);
             }
@@ -1501,7 +1507,7 @@ fn run_arith_for(
 
 /// case: run the body of the first arm with a pattern matching the word.  The status is the
 /// body's, or 0 if no pattern matched.
-fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, String> {
+fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, ShellError> {
     let word = expand_text(word, jobs)?;
     if interrupted(jobs) {
         return Ok(128 + libc::SIGINT);
@@ -1686,7 +1692,7 @@ fn run_builtin_here(
         }
         trace(argv, jobs);
         apply_redirects(redirects, jobs, Some(&saved))?;
-        Ok::<i32, String>(run_builtin(argv, jobs).unwrap_or(127))
+        Ok::<i32, ShellError>(run_builtin(argv, jobs).unwrap_or(127))
     };
     let result = run(jobs);
     // A special built-in's error (an assignment, a redirection or the built-in itself) ends a
@@ -1765,7 +1771,7 @@ fn may_assign(parts: &[WordPart]) -> bool {
 /// A command's redirections, with no command name, done in a forked child.  An expansion error
 /// in them still ends a script (POSIX 2.8.1): the child says so with a byte on a pipe.
 fn redirect_subshell(command: &Command, jobs: &mut Jobs) -> i32 {
-    let (mut read, write) = match fds::pipe() {
+    let (mut read, write) = match fds::pipe().doing("cannot make a pipe") {
         Ok((read, write)) => (File::from(read), File::from(write)),
         Err(err) => return report(err),
     };
@@ -1806,7 +1812,8 @@ pub(crate) fn capture(program: &Program, jobs: &mut Jobs) -> String {
     // As in sh, a command substitution has no job control: it stays in the shell's process
     // group and never takes the terminal.
     job.set_no_job_control();
-    let started = fds::pipe().and_then(|(read, write)| {
+    let pipe = fds::pipe().doing("cannot make a pipe for $(...)");
+    let started = pipe.and_then(|(read, write)| {
         let raw_write = write.as_raw_fd();
         let result = fork(&mut job, jobs, "$(...)", &[raw_write], |jobs| {
             jobs.enter_substitution();
@@ -1814,7 +1821,11 @@ pub(crate) fn capture(program: &Program, jobs: &mut Jobs) -> String {
             run_program_last(program, jobs)
         });
         drop(write);
-        result.and_then(|()| File::from(read).read_to_end(&mut output).map(|_| ()))
+        result?;
+        File::from(read)
+            .read_to_end(&mut output)
+            .doing("cannot read the output of $(...)")
+            .map(|_| ())
     });
     let status = match started {
         Ok(()) => {
@@ -1851,7 +1862,7 @@ fn interrupted(jobs: &mut Jobs) -> bool {
 
 /// An expansion failed: report it, unless Ctrl-C interrupted a $(...) in it (the error is then
 /// a result of that: `$(( 2 + $(sleep 5) ))`).
-fn expansion_failed(err: String, jobs: &mut Jobs) -> i32 {
+fn expansion_failed(err: ShellError, jobs: &mut Jobs) -> i32 {
     abort_if_deep(jobs);
     if interrupted(jobs) {
         128 + libc::SIGINT
@@ -1946,8 +1957,6 @@ fn trace_quote(word: &str) -> String {
 }
 
 /// Print an error the way sh does and return status 1.
-fn report(err: impl std::fmt::Display) -> i32 {
-    let _ = io::stdout().flush();
-    errln!("{}: {err}", crate::msg_prefix());
-    1
+fn report(err: impl Into<ShellError>) -> i32 {
+    err.into().report()
 }

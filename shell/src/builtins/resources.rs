@@ -265,7 +265,7 @@ pub(super) fn umask(args: Vec<OsString>) -> i32 {
         [mode] => match Sys::merge_and_set_umask(current, mode) {
             Ok(_) => 0,
             Err(err) => {
-                builtin_error("umask", err.to_string());
+                builtin_error("umask", crate::error_reason(&err));
                 1
             }
         },

@@ -7,7 +7,7 @@ use crate::jobs::Jobs;
 use std::ffi::OsString;
 
 /// A failed expansion (`${x?}`, a bad substitution): the message to print.
-pub(crate) type Error = String;
+pub(crate) type Error = crate::error::ShellError;
 
 /// A field being built: its text, and the same text as a glob pattern (quoted characters
 /// escaped).
@@ -264,7 +264,7 @@ impl<'a> Fields<'a> {
             } else {
                 "$"
             };
-            return Err(format!("{dollar}{name}: unbound variable"));
+            return Err(format!("{dollar}{name}: unbound variable").into());
         }
         if param.length {
             let len = if all_args {
@@ -295,11 +295,11 @@ impl<'a> Fields<'a> {
             "+" => {}
             "=" if !set => {
                 if !crate::builtins::is_var_name(name) {
-                    return Err(format!("${name}: cannot assign in this way"));
+                    return Err(format!("${name}: cannot assign in this way").into());
                 }
                 let value = expand_text(word, self.jobs)?;
                 if crate::vars::is_readonly(name.as_ref()) {
-                    return Err(format!("{name}: readonly variable"));
+                    return Err(format!("{name}: readonly variable").into());
                 }
                 crate::builtins::set_var(self.jobs, name.into(), value.clone().into());
                 self.result(&value, quoted);
@@ -307,11 +307,11 @@ impl<'a> Fields<'a> {
             "?" if !set => {
                 let message = expand_text(word, self.jobs)?;
                 return Err(if message.is_empty() && op.starts_with(':') {
-                    format!("{name}: parameter null or not set")
+                    format!("{name}: parameter null or not set").into()
                 } else if message.is_empty() {
-                    format!("{name}: parameter not set")
+                    format!("{name}: parameter not set").into()
                 } else {
-                    format!("{name}: {message}")
+                    format!("{name}: {message}").into()
                 });
             }
             // Of each parameter, as bash: "${@%/}" is each without a trailing /.
@@ -677,7 +677,7 @@ pub(crate) fn arith_value(text: &str, jobs: &mut Jobs) -> Result<i64, Error> {
 /// Evaluate an expanded arithmetic expression for `(( ))` and `for (( ))`, where an error is
 /// only a failed command (as bash), not one that stops it.
 pub(crate) fn arith_status(text: &str, jobs: &mut Jobs) -> Result<i64, Error> {
-    super::arith::eval(text, &mut ShellVars(jobs))
+    Ok(super::arith::eval(text, &mut ShellVars(jobs))?)
 }
 
 /// The shell's variables, for arithmetic.
@@ -726,7 +726,7 @@ pub(crate) fn expand_target(word: &Word, jobs: &mut Jobs) -> Result<OsString, Er
     } else {
         // Writing the word out can fail near the stack's end (format! would panic).
         let text = super::ast::try_text(word).unwrap_or_else(|| "...".into());
-        Err(format!("{text}: ambiguous redirect"))
+        Err(format!("{text}: ambiguous redirect").into())
     }
 }
 

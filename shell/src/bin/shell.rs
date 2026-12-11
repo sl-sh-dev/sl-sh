@@ -162,7 +162,8 @@ fn read_line(con: &mut Context, prompt: String, jobs: &mut Jobs) -> Option<Optio
                     // input is gone.
                     errors += 1;
                     if errors > 3 {
-                        errln!("{}: error on input: {err}", shell::shell_name());
+                        let reason = shell::error_reason(&err);
+                        errln!("{}: error on input: {reason}", shell::shell_name());
                         return None;
                     }
                     jobs.restore_terminal();

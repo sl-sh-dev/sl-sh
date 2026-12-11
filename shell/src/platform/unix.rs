@@ -730,7 +730,11 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
                         _ => Signal::SIGKILL,
                     };
                     if let Err(err) = kill(unistd::Pid::from_raw(-pgid.0), signal) {
-                        errln!("ERROR sending {signal} to child process group {pgid}, {err}");
+                        errln!(
+                            "{}: cannot send {signal} to process group {pgid}: {}",
+                            crate::msg_prefix(),
+                            err.desc()
+                        );
                     }
                     int_cnt += 1;
                 }
@@ -777,7 +781,11 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
             (true, None)
         }
         Err(err) => {
-            errln!("Error waiting for pid {pid}, {err}");
+            errln!(
+                "{}: cannot wait for {pid}: {}",
+                crate::msg_prefix(),
+                err.desc()
+            );
             job.process_error(pid);
             (true, None)
         }
