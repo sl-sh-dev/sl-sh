@@ -103,3 +103,43 @@ st=137
 1
 st=130
 0
+
+#### a subshell lists the parent's running jobs, but can't wait for them
+sleep 3 & p=$!
+n=$(jobs -p | wc -l)
+echo "listed $((n))"
+(wait $p; echo "wait $?") 2>/dev/null
+kill $p
+# dash lists no jobs in a subshell.
+## skip: dash
+## stdout:
+listed 1
+wait 127
+
+#### $(jobs -p) counts the jobs still running, so a throttle loop ends
+n=0
+for i in 1 2 3 4; do
+    while [ "$(jobs -p | wc -l)" -ge 2 ]; do
+        sleep 0.1
+        n=$((n + 1))
+        [ $n -gt 60 ] && { echo stuck; exit 9; }
+    done
+    sleep 0.3 &
+done
+wait
+echo done
+## stdout: done
+
+#### wait collects a finished job's status once, after jobs reported it
+{ exit 4; } & p=$!
+sleep 0.2
+jobs >/dev/null
+wait $p
+echo "first $?"
+wait $p 2>/dev/null
+echo "again $?"
+# dash forgets it once jobs has reported it.
+## skip: dash
+## stdout:
+first 4
+again 127

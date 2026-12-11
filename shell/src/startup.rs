@@ -178,6 +178,7 @@ pub fn interactive_signals(job_control: bool) {
     signals::forget_entry_ignored();
     let mut ignored = vec![Signal::SIGTERM, Signal::SIGQUIT];
     if job_control {
+        signals::take_stop_signals();
         ignored.extend([Signal::SIGTSTP, Signal::SIGTTIN, Signal::SIGTTOU]);
     }
     for sig in ignored {

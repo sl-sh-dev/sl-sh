@@ -877,8 +877,10 @@ fn fork(
 ) -> io::Result<()> {
     // Output still buffered would be written by both processes.
     let _ = io::stdout().flush();
+    jobs.before_fork();
     Sys::fork_child(name, job, jobs, keep, &mut |jobs: &mut Jobs| {
         fds::forget_saved();
+        jobs.enter_subshell();
         child(jobs)
     })
 }

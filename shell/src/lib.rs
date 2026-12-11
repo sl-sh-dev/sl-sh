@@ -27,6 +27,7 @@ pub mod builtins;
 pub mod config;
 pub mod glob;
 pub mod input;
+mod job_table;
 pub mod jobs;
 pub mod options;
 pub mod platform;

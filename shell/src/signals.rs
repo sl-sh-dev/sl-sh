@@ -439,6 +439,16 @@ pub(crate) fn default_action() -> libc::sigaction {
     action
 }
 
+/// The shell has job control at a terminal: the stop signals are its to manage, so its jobs
+/// get their default actions even if they were ignored when it started (tmux starts every
+/// pane's command with SIGTTIN and SIGTTOU ignored; a job reading the terminal in the
+/// background must stop, not get EIO), as in bash and dash.
+pub(crate) fn take_stop_signals() {
+    for sig in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+        set_kept_ignored(sig, false);
+    }
+}
+
 /// Keep sig ignored in children (on), or not.  Only the record: see keep_ignored.
 pub(crate) fn set_kept_ignored(sig: i32, on: bool) {
     if on {
@@ -657,6 +667,7 @@ pub(crate) fn install_sigint_handler() -> bool {
 }
 
 pub fn mask_signals() {
+    take_stop_signals();
     /* Ignore interactive and job-control signals.  */
     unsafe {
         // Do not ignore SIGINT because we want the thread below to handle it (block it instead).

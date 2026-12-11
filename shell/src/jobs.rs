@@ -1,311 +1,20 @@
+//! The shell's state: the job table, variables, functions, aliases, options and what is
+//! running.
+
 use crate::builtins::sh_quote;
+pub use crate::job_table::Job;
+pub(crate) use crate::job_table::{JobStatus, JobTable};
 use crate::options::{Opt, Options};
-use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
+use crate::platform::{Pid, Platform, STDIN_FILENO, Sys, TermSettings};
 use crate::posix::ast::Command;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::rc::Rc;
-use std::{env, fmt};
-
-/// Status of a Job.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum JobStatus {
-    /// New job, not initialized.
-    New,
-    /// Running job.
-    Running,
-    /// Job is paused in background.
-    Stopped,
-    /// Job is done.
-    Done,
-}
-
-impl fmt::Display for JobStatus {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            JobStatus::New => write!(f, "New"),
-            JobStatus::Running => write!(f, "Running"),
-            JobStatus::Stopped => write!(f, "Stopped"),
-            JobStatus::Done => write!(f, "Done"),
-        }
-    }
-}
-
-/// Status of a process that is part of a job.
-#[derive(Copy, Clone, Debug)]
-pub(crate) enum PidStatus {
-    /// Process is running (or stopped), contains the pid.
-    Running(Pid),
-    /// Process is done, contains the pid and status code.
-    Done(Pid, i32), // pid, status
-    /// Process had an error, no status code available.  Contains the pid.
-    Error(Pid),
-    /// Process was killed by a signal.  Contains the pid and the signal.
-    Signaled(Pid, OsSignal),
-}
-
-impl PidStatus {
-    pub(crate) fn pid(&self) -> Pid {
-        match self {
-            PidStatus::Running(pid) => *pid,
-            PidStatus::Done(pid, _) => *pid,
-            PidStatus::Error(pid) => *pid,
-            PidStatus::Signaled(pid, _) => *pid,
-        }
-    }
-
-    /// True if the process has finished (exited, was killed or can't be waited for).
-    pub(crate) fn finished(&self) -> bool {
-        !matches!(self, PidStatus::Running(_))
-    }
-
-    /// The sh exit status of a finished process: its exit code, or 128 plus the signal that
-    /// killed it.
-    pub(crate) fn exit_status(&self) -> i32 {
-        match self {
-            PidStatus::Done(_, status) => *status,
-            PidStatus::Signaled(_, signal) => 128 + signal,
-            // The status was lost (the wait failed), treat it as a failure.
-            PidStatus::Error(_) | PidStatus::Running(_) => 1,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Job {
-    /// The job number shown to the user, 0 until the job goes on the jobs list (and always 0
-    /// for a stealth job).
-    id: u32,
-    pgid: Pid,
-    pids: Vec<PidStatus>,
-    names: Vec<String>,
-    status: JobStatus,
-    /// Job control: the job gets its own process group (and the terminal, if in the
-    /// foreground).  Without it the processes stay in the shell's process group.
-    interactive: bool,
-    /// The signal that stopped it last (SIGTSTP, SIGSTOP...).
-    stop_signal: i32,
-    background: bool,
-    stealth: bool, // If true don't report when background job ends.
-    /// set -o pipefail when it started: its status is that of its last process that failed.
-    pipefail: bool,
-}
-
-impl Job {
-    /// Create a new empty job.
-    fn new(shell_pid: Pid, interactive: bool) -> Self {
-        Self {
-            id: 0,
-            pgid: shell_pid,
-            pids: vec![],
-            names: vec![],
-            status: JobStatus::New,
-            interactive,
-            stop_signal: nix::libc::SIGTSTP,
-            background: false,
-            stealth: false,
-            pipefail: false,
-        }
-    }
-
-    /// True if this job is empty (contains no processes).
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pids.is_empty()
-    }
-
-    /// The process group id for the job.  Should be equal to the first pid.
-    pub(crate) fn pgid(&self) -> Pid {
-        self.pgid
-    }
-
-    /// Pids with status that make up a job.
-    pub(crate) fn pids(&self) -> &[PidStatus] {
-        &self.pids[..]
-    }
-
-    /// Status of this job.
-    pub(crate) fn status(&self) -> JobStatus {
-        self.status
-    }
-
-    /// Mark the job as stopped.
-    pub(crate) fn mark_stopped(&mut self, signal: i32) {
-        self.status = JobStatus::Stopped;
-        self.stop_signal = signal;
-    }
-
-    /// The signal that stopped the job (for its status, 128 plus it).
-    pub(crate) fn stop_signal(&self) -> i32 {
-        self.stop_signal
-    }
-
-    /// After a foreground job: if a signal killed it (its last process), other than SIGINT
-    /// and SIGPIPE, say so on stderr, as dash (`Killed: 9`).
-    pub(crate) fn report_killed(&self) {
-        if let Some(PidStatus::Signaled(_, signal)) = self.pids.last()
-            && *signal != nix::libc::SIGINT
-            && *signal != nix::libc::SIGPIPE
-        {
-            errln!("{}", Sys::signal_description(*signal));
-        }
-    }
-
-    /// True if a process of the job was killed by a signal.
-    pub(crate) fn signaled(&self) -> bool {
-        self.pids
-            .iter()
-            .any(|pid| matches!(pid, PidStatus::Signaled(..)))
-    }
-
-    /// Mark the job as running.
-    pub(crate) fn mark_running(&mut self) {
-        self.status = JobStatus::Running;
-    }
-
-    /// Mark the job status to done.
-    pub(crate) fn mark_done(&mut self) {
-        self.status = JobStatus::Done;
-    }
-
-    /// Add pid to list of pids as Running with name (the command text).
-    /// If the pid list is currently empty record this pid as the pgid (process group) for the job.
-    pub(crate) fn add_process(&mut self, pid: Pid, name: impl Into<String>) {
-        if self.pids.is_empty() {
-            self.pgid = pid;
-        }
-        self.pids.push(PidStatus::Running(pid));
-        self.names.push(name.into());
-    }
-
-    fn set_pid_status(&mut self, pid: Pid, status: PidStatus) {
-        // A pid that is not part of the job is ignored (it can't be updated).
-        if let Some(proc) = self.pids.iter_mut().find(|proc| proc.pid() == pid) {
-            *proc = status;
-        }
-    }
-
-    /// Move the process pid to the done state with status.
-    pub(crate) fn process_done(&mut self, pid: Pid, status: i32) {
-        self.set_pid_status(pid, PidStatus::Done(pid, status));
-    }
-
-    /// Move the process pid to the error state.
-    pub(crate) fn process_error(&mut self, pid: Pid) {
-        self.set_pid_status(pid, PidStatus::Error(pid));
-    }
-
-    /// Move the process pid to the signaled (killed) state.
-    pub(crate) fn process_signaled(&mut self, pid: Pid, signal: OsSignal) {
-        self.set_pid_status(pid, PidStatus::Signaled(pid, signal));
-    }
-
-    /// True if a process of the job was killed by signal.
-    pub(crate) fn killed_by(&self, signal: OsSignal) -> bool {
-        self.pids
-            .iter()
-            .any(|pid| matches!(pid, PidStatus::Signaled(_, sig) if *sig == signal))
-    }
-
-    /// True if every process in the job has finished.
-    pub(crate) fn all_finished(&self) -> bool {
-        self.pids.iter().all(PidStatus::finished)
-    }
-
-    /// The exit status of a finished job: the status of its last process, as sh does for a
-    /// pipeline; with pipefail, of its last process that failed (0 if none did).
-    pub(crate) fn exit_status(&self) -> i32 {
-        if self.pipefail {
-            self.pids
-                .iter()
-                .rev()
-                .map(PidStatus::exit_status)
-                .find(|status| *status != 0)
-                .unwrap_or(0)
-        } else {
-            self.pids.last().map(PidStatus::exit_status).unwrap_or(0)
-        }
-    }
-
-    /// Set the stealth flag, if true then do NOT print out when a background job ends (be stealthy...).
-    /// A stealth job is not shown by `jobs` and has no job number.
-    pub(crate) fn set_stealth(&mut self, stealth: bool) {
-        self.stealth = stealth;
-    }
-
-    /// Is this a stealth job (do not report when complete if in the background)?
-    pub(crate) fn stealth(&self) -> bool {
-        self.stealth
-    }
-
-    /// Is this job under job control (its own process group)?
-    pub(crate) fn interactive(&self) -> bool {
-        self.interactive
-    }
-
-    /// Turn job control off for this job: its processes stay in the shell's process group and
-    /// never take the terminal (used for command substitution, as in sh).
-    pub(crate) fn set_no_job_control(&mut self) {
-        self.interactive = false;
-    }
-
-    /// Set whether the job runs in the background (a background job never takes the terminal).
-    pub(crate) fn set_background(&mut self, background: bool) {
-        self.background = background;
-    }
-
-    /// Does this job run in the background?
-    pub(crate) fn background(&self) -> bool {
-        self.background
-    }
-
-    /// The command line of the job (the commands of a pipeline joined with `|`).
-    pub(crate) fn command(&self) -> String {
-        self.names.join(" | ")
-    }
-
-    /// The status as bash shows it: Running, Stopped, Done, `Exit 2`, or the description of the
-    /// signal that killed the job.
-    pub(crate) fn status_text(&self) -> String {
-        match self.status {
-            JobStatus::New | JobStatus::Running => "Running".to_string(),
-            JobStatus::Stopped => "Stopped".to_string(),
-            JobStatus::Done => match self.pids.last() {
-                Some(PidStatus::Done(_, 0)) | None => "Done".to_string(),
-                Some(PidStatus::Done(_, status)) => format!("Exit {status}"),
-                Some(PidStatus::Signaled(_, signal)) => Sys::signal_description(*signal),
-                Some(PidStatus::Error(_)) | Some(PidStatus::Running(_)) => "Done".to_string(),
-            },
-        }
-    }
-
-    /// The line `jobs` prints for this job, as in bash: `[1]+  Running    sleep 10 &`.  mark is
-    /// '+' for the current job, '-' for the previous one, otherwise ' '.  With long, the process
-    /// group id is shown too.
-    pub(crate) fn report_line(&self, mark: char, long: bool) -> String {
-        let pid = if long {
-            format!(" {}", self.pgid)
-        } else {
-            " ".to_string()
-        };
-        let amp = if self.status == JobStatus::Running {
-            " &"
-        } else {
-            ""
-        };
-        format!(
-            "[{}]{mark}{pid} {:<22}  {}{amp}",
-            self.id,
-            self.status_text(),
-            self.command()
-        )
-    }
-}
 
 pub struct Jobs {
-    jobs: Vec<Job>,
-    /// Job numbers from the oldest to the most recent use (the last is the current job, `%+`,
-    /// the one before it the previous job, `%-`).
-    recent: Vec<u32>,
+    /// The background and stopped jobs.
+    table: JobTable,
     shell_pid: Pid,
     /// The shell is interactive (a prompt, or -i): errors don't end it, Ctrl-C stops a command.
     interactive: bool,
@@ -430,8 +139,7 @@ impl Jobs {
             None
         };
         Self {
-            jobs: vec![],
-            recent: vec![],
+            table: JobTable::default(),
             shell_pid,
             interactive,
             job_control: interactive,
@@ -874,61 +582,40 @@ impl Jobs {
         job
     }
 
-    /// Put a job on the jobs list (a background or stopped job) and return its job number.  A
-    /// job gets the number after the highest one in use, as in bash; a stealth job gets none.
-    pub(crate) fn push_job(&mut self, mut job: Job) -> u32 {
-        if !job.stealth {
-            if job.id == 0 {
-                job.id = self.jobs.iter().map(|job| job.id).max().unwrap_or(0) + 1;
-            }
-            self.make_current(job.id);
-        }
-        let id = job.id;
-        self.jobs.push(job);
-        id
+    /// Put a job on the jobs list (a background or stopped job) and return its job number
+    /// (see JobTable::push).
+    pub(crate) fn push_job(&mut self, job: Job) -> u32 {
+        self.table.push(job)
     }
 
-    /// Make job id the current job (`%+`).
-    fn make_current(&mut self, id: u32) {
-        self.recent.retain(|recent| *recent != id);
-        self.recent.push(id);
+    /// The job table.
+    pub(crate) fn job_table(&self) -> &JobTable {
+        &self.table
     }
 
-    /// The mark `jobs` shows for job id: '+' for the current job, '-' for the previous one.
-    fn mark(&self, id: u32) -> char {
-        let mut recent = self.recent.iter().rev();
-        if recent.next() == Some(&id) {
-            '+'
-        } else if recent.next() == Some(&id) {
-            '-'
-        } else {
-            ' '
-        }
+    /// The job table.
+    pub(crate) fn job_table_mut(&mut self) -> &mut JobTable {
+        &mut self.table
     }
 
     /// The line to report for a job (`[1]+  Done   sleep 3`).
     pub(crate) fn report_line(&self, job: &Job, long: bool) -> String {
-        job.report_line(self.mark(job.id), long)
+        job.report_line(self.table.mark(job.id()), long)
     }
 
     /// Report a job's status on stderr (`[1]+  Stopped   sleep 10`) if the shell is
     /// interactive, as sh does when a job stops.
     pub(crate) fn report_job(&self, id: u32) {
         if self.interactive
-            && let Some(job) = self.jobs.iter().find(|job| job.id == id && !job.stealth)
+            && let Some(job) = self.table.get(id)
         {
             errln!("{}", self.report_line(job, false));
         }
     }
 
-    /// Take a job off the jobs list.
+    /// Take a job off the jobs list (see JobTable::take).
     pub(crate) fn take_job(&mut self, id: u32) -> Option<Job> {
-        let index = self
-            .jobs
-            .iter()
-            .position(|job| job.id == id && !job.stealth)?;
-        self.recent.retain(|recent| *recent != id);
-        Some(self.jobs.remove(index))
+        self.table.take(id)
     }
 
     /// Set not on a tty.
@@ -959,149 +646,38 @@ impl Jobs {
 
     /// Get the mutable job for job_id if it exists.
     pub(crate) fn get_job_mut(&mut self, job_id: u32) -> Option<&mut Job> {
-        self.jobs
-            .iter_mut()
-            .find(|job| job.id == job_id && !job.stealth)
+        self.table.get_mut(job_id)
     }
 
     /// The job numbers of the jobs on the list (not the stealth ones), in order.
     pub(crate) fn job_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = self
-            .jobs
-            .iter()
-            .filter(|job| !job.stealth)
-            .map(|job| job.id)
-            .collect();
-        ids.sort();
-        ids
-    }
-
-    /// The job number of the job with pid as one of its processes.
-    pub(crate) fn job_for_pid(&self, pid: Pid) -> Option<u32> {
-        self.jobs
-            .iter()
-            .find(|job| !job.stealth && job.pids.iter().any(|proc| proc.pid() == pid))
-            .map(|job| job.id)
-    }
-
-    /// Find the job for a job spec, as bash does: `%n` or `n` (job number), `%%`, `%+` or `%`
-    /// (current job), `%-` (previous job), `%name` (the job whose command starts with name) or
-    /// `%?text` (the job whose command contains text).
-    pub(crate) fn find_job(&self, spec: &str) -> Result<u32, String> {
-        let no_job = || format!("{spec}: no such job");
-        let visible = || self.jobs.iter().filter(|job| !job.stealth);
-        let spec_body = spec.strip_prefix('%').unwrap_or(spec);
-        if let Ok(id) = spec_body.parse::<u32>() {
-            return visible()
-                .find(|job| job.id == id)
-                .map(|job| job.id)
-                .ok_or_else(no_job);
-        }
-        if !spec.starts_with('%') {
-            return Err(no_job());
-        }
-        match spec_body {
-            "" | "%" | "+" => self
-                .recent
-                .last()
-                .copied()
-                .ok_or_else(|| "current: no such job".to_string()),
-            "-" => {
-                let mut recent = self.recent.iter().rev();
-                let current = recent.next();
-                recent
-                    .next()
-                    .or(current)
-                    .copied()
-                    .ok_or_else(|| "previous: no such job".to_string())
-            }
-            _ => {
-                let matches: Vec<u32> = if let Some(text) = spec_body.strip_prefix('?') {
-                    visible()
-                        .filter(|job| job.command().contains(text))
-                        .map(|job| job.id)
-                        .collect()
-                } else {
-                    visible()
-                        .filter(|job| job.command().starts_with(spec_body))
-                        .map(|job| job.id)
-                        .collect()
-                };
-                match matches.as_slice() {
-                    [id] => Ok(*id),
-                    [] => Err(no_job()),
-                    _ => Err(format!("{spec}: ambiguous job spec")),
-                }
-            }
-        }
+        self.table.ids()
     }
 
     /// Check every job without blocking and record what happened to its processes.  Returns the
     /// numbers of the jobs that stopped since the last check.
     pub(crate) fn update_jobs(&mut self) -> Vec<u32> {
-        let mut stopped = Vec::new();
-        for job in self.jobs.iter_mut() {
-            if job.status() == JobStatus::Done {
-                continue;
-            }
-            let was = job.status();
-            let pids: Vec<Pid> = job
-                .pids()
-                .iter()
-                .filter(|proc| !proc.finished())
-                .map(|proc| proc.pid())
-                .collect();
-            for pid in pids {
-                Sys::try_wait_pid(pid, job);
-            }
-            if job.all_finished() {
-                job.mark_done();
-            } else if job.status() == JobStatus::Stopped
-                && was != JobStatus::Stopped
-                && !job.stealth
-            {
-                // A hidden job (from the Lisp sh) has no number, so it can't be current.
-                stopped.push(job.id);
-            }
-        }
-        for id in &stopped {
-            self.make_current(*id);
-        }
-        stopped
+        self.table.update(|pid, job| {
+            Sys::try_wait_pid(pid, job);
+        })
     }
 
-    /// Check on the jobs (call before each prompt).  Finished jobs are removed from the list.
-    /// In an interactive shell, finished and newly stopped jobs are reported, as in sh.
+    /// Check on the jobs (call before each prompt).  In an interactive shell, finished and
+    /// newly stopped jobs are reported and the finished ones removed, as in sh; a script keeps
+    /// finished jobs until `wait` or `jobs` reports them.
     pub fn reap_procs(&mut self) {
         let stopped = self.update_jobs();
         if self.interactive {
             for id in stopped {
-                if let Some(job) = self.jobs.iter().find(|job| job.id == id) {
+                self.report_job(id);
+            }
+            for job in self.table.iter() {
+                if job.status() == JobStatus::Done && !job.stealth() {
                     errln!("{}", self.report_line(job, false));
                 }
             }
         }
-        let done: Vec<u32> = self
-            .jobs
-            .iter()
-            .filter(|job| job.status() == JobStatus::Done)
-            .map(|job| job.id)
-            .collect();
-        for job in self.jobs.iter() {
-            if job.status() == JobStatus::Done && !job.stealth && self.interactive {
-                errln!("{}", self.report_line(job, false));
-            }
-        }
-        // Without job control (a script), a finished job stays until `wait` collects its status,
-        // as in sh.  An interactive shell drops it once reported.
-        let interactive = self.interactive;
-        let gone = |job: &Job| job.status() == JobStatus::Done && (interactive || job.stealth);
-        let done: Vec<u32> = done
-            .into_iter()
-            .filter(|id| self.jobs.iter().any(|job| job.id == *id && gone(job)))
-            .collect();
-        self.jobs.retain(|job| !gone(job));
-        self.recent.retain(|id| !done.contains(id));
+        self.table.drop_done(self.interactive);
     }
 
     /// Print the jobs (the `jobs` builtin).  Finished jobs are shown once, then removed.  With
@@ -1109,7 +685,7 @@ impl Jobs {
     pub(crate) fn print_jobs(&mut self, ids: &[u32], long: bool, pids_only: bool) {
         self.update_jobs();
         for id in ids {
-            if let Some(job) = self.jobs.iter().find(|job| job.id == *id && !job.stealth) {
+            if let Some(job) = self.table.get(*id) {
                 if pids_only {
                     outln!("{}", job.pgid());
                 } else {
@@ -1117,14 +693,27 @@ impl Jobs {
                 }
             }
         }
-        let done: Vec<u32> = self
-            .jobs
-            .iter()
-            .filter(|job| job.status() == JobStatus::Done && !job.stealth && ids.contains(&job.id))
-            .map(|job| job.id)
-            .collect();
-        for id in done {
-            self.take_job(id);
+        for id in ids {
+            if self
+                .table
+                .get(*id)
+                .is_some_and(|job| job.status() == JobStatus::Done)
+            {
+                self.table.take_reported(*id);
+            }
+        }
+    }
+
+    /// The shell forked: this is the child, a subshell (see JobTable::enter_subshell).
+    pub(crate) fn enter_subshell(&mut self) {
+        self.table.enter_subshell();
+    }
+
+    /// The shell is about to fork a subshell: bring the jobs' statuses up to date first, so
+    /// `$(jobs)` in it shows what is running now.
+    pub(crate) fn before_fork(&mut self) {
+        if self.table.any_unfinished() {
+            self.update_jobs();
         }
     }
 
@@ -1164,9 +753,9 @@ impl Jobs {
         }
         self.update_jobs();
         if !self
-            .jobs
+            .table
             .iter()
-            .any(|job| job.status() == JobStatus::Stopped && !job.stealth)
+            .any(|job| job.status() == JobStatus::Stopped && !job.stealth())
         {
             return true;
         }

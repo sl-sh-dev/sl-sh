@@ -1979,7 +1979,7 @@ fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
     };
     jobs.update_jobs();
-    let id = match jobs.find_job(spec) {
+    let id = match jobs.job_table().find_own(spec) {
         Ok(id) => id,
         Err(err) => {
             builtin_error("fg", err);
@@ -2034,7 +2034,7 @@ fn bg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     jobs.update_jobs();
     let mut status = 0;
     for spec in specs {
-        let id = match jobs.find_job(&spec) {
+        let id = match jobs.job_table().find_own(&spec) {
             Ok(id) => id,
             Err(err) => {
                 builtin_error("bg", err);
@@ -2090,7 +2090,7 @@ fn jobs_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     } else {
         let mut ids = Vec::new();
         for spec in specs {
-            match jobs.find_job(&spec) {
+            match jobs.job_table().find(&spec) {
                 Ok(id) => ids.push(id),
                 Err(err) => {
                     builtin_error("jobs", err);
@@ -2111,30 +2111,46 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     jobs.update_jobs();
     let args = lossy_args(args);
     let mut status = 0;
-    let mut targets = Vec::new();
+    // (A job number, or the status of a pid whose job already left the list.)
+    let mut targets: Vec<Result<u32, i32>> = Vec::new();
     if args.is_empty() {
-        targets = jobs.job_ids();
+        targets = jobs.job_table().own_ids().into_iter().map(Ok).collect();
     }
     for arg in &args {
         let target = if arg.starts_with('%') {
-            jobs.find_job(arg)
+            jobs.job_table().find_own(arg).map(Ok)
         } else {
             match arg.parse::<i32>() {
-                Ok(pid) => jobs
-                    .job_for_pid(Sys::pid_from_raw(pid))
-                    .ok_or_else(|| format!("pid {pid} is not a child of this shell")),
+                Ok(pid) => {
+                    let pid = Sys::pid_from_raw(pid);
+                    let table = jobs.job_table_mut();
+                    match table.job_for_pid(pid) {
+                        Some(id) => Ok(Ok(id)),
+                        None => table
+                            .take_finished_status(pid)
+                            .map(Err)
+                            .ok_or_else(|| format!("pid {pid} is not a child of this shell")),
+                    }
+                }
                 Err(_) => Err(format!("`{arg}': not a pid or valid job spec")),
             }
         };
         match target {
-            Ok(id) => targets.push(id),
+            Ok(target) => targets.push(target),
             Err(err) => {
                 builtin_error("wait", err);
                 status = 127;
             }
         }
     }
-    for id in targets {
+    for target in targets {
+        let id = match target {
+            Ok(id) => id,
+            Err(finished) => {
+                status = finished;
+                continue;
+            }
+        };
         let Some(mut job) = jobs.take_job(id) else {
             continue;
         };
@@ -2286,7 +2302,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     for target in rest {
         let result = if target.starts_with('%') {
             jobs.update_jobs();
-            match jobs.find_job(target) {
+            match jobs.job_table().find_own(target) {
                 Ok(id) => match jobs.get_job_mut(id) {
                     Some(job) => {
                         let stopped = job.status() == JobStatus::Stopped && wakes.contains(&signal);
