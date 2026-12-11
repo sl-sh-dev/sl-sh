@@ -192,7 +192,12 @@ impl<'a> Source<'a> {
         if frame.pos < frame.end {
             let bytes = frame.text.as_str().as_bytes();
             let byte = bytes[frame.pos];
-            if byte.is_ascii() && byte != b'\\' && bytes.get(frame.pos + 1) != Some(&b'\\') {
+            // (Not the frame's last: a continuation can start in the text under it.)
+            if byte.is_ascii()
+                && byte != b'\\'
+                && frame.pos + 1 < frame.end
+                && bytes[frame.pos + 1] != b'\\'
+            {
                 frame.pos += 1;
                 self.last = Some((byte as char, frame.origin.is_none()));
                 self.escaped = false;
@@ -219,19 +224,47 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Skip the line continuations at the next character.
+    /// Skip the line continuations at the next character.  One can start at the end of an
+    /// alias's text (`alias c='echo \\'`) and end in the text under it, as in bash and dash.
     pub(super) fn normalize(&mut self) {
-        let alone = self.frames.len() == 1;
-        let frame = self.frames.last_mut().expect("the script's frame");
-        let bytes = frame.text.as_str().as_bytes();
-        while frame.pos + 1 < frame.end
-            && bytes[frame.pos] == b'\\'
-            && bytes[frame.pos + 1] == b'\n'
-        {
-            frame.pos += 2;
+        while let Some(i) = self.current() {
+            let frame = &self.frames[i];
+            let bytes = frame.text.as_str().as_bytes();
+            if frame.pos >= frame.end || bytes[frame.pos] != b'\\' {
+                return;
+            }
+            if frame.pos + 1 < frame.end {
+                if bytes[frame.pos + 1] != b'\n' {
+                    return;
+                }
+                self.frames[i].pos += 2;
+            } else {
+                match self.after(i) {
+                    Some((j, pos)) if self.frames[j].text.as_str().as_bytes()[pos] == b'\n' => {
+                        self.frames[i].pos = self.frames[i].end;
+                        self.frames[j].pos = pos + 1;
+                    }
+                    _ => return,
+                }
+            }
             self.continuations += 1;
-            if alone && frame.pos == frame.end {
+            if self.current().is_none_or(|i| i == 0) && self.frames[0].pos == self.frames[0].end {
                 self.continued_at_end.set(true);
+            }
+        }
+    }
+
+    /// Where the text goes on after frame i's: the frame under it with text left, and its
+    /// position (not past a here-document body's end).
+    fn after(&self, mut i: usize) -> Option<(usize, usize)> {
+        loop {
+            if self.frames[i].body || i == 0 {
+                return None;
+            }
+            i -= 1;
+            let frame = &self.frames[i];
+            if frame.pos < frame.end {
+                return Some((i, frame.pos));
             }
         }
     }
@@ -374,6 +407,23 @@ pub(super) struct Ahead<'s, 'a> {
     escaped: bool,
 }
 
+impl Ahead<'_, '_> {
+    /// Where the text goes on after the current frame's (see Source::after).
+    fn after_frame(&self) -> Option<(usize, usize)> {
+        let mut i = self.frame;
+        loop {
+            if self.source.frames[i].body || i == 0 {
+                return None;
+            }
+            i -= 1;
+            let frame = &self.source.frames[i];
+            if frame.pos < frame.end {
+                return Some((i, frame.pos));
+            }
+        }
+    }
+}
+
 impl Iterator for Ahead<'_, '_> {
     type Item = char;
 
@@ -391,16 +441,24 @@ impl Iterator for Ahead<'_, '_> {
             }
             let bytes = frame.text.as_str().as_bytes();
             let byte = bytes[self.pos];
-            if byte == b'\\'
-                && !self.escaped
-                && self.pos + 1 < frame.end
-                && bytes[self.pos + 1] == b'\n'
-            {
-                self.pos += 2;
-                if self.frame == 0 && self.pos == frame.end {
-                    self.source.continued_at_end.set(true);
+            if byte == b'\\' && !self.escaped {
+                // A line continuation, in this frame's text or (at its end) into the text under
+                // it (see Source::normalize).
+                let next = if self.pos + 1 < frame.end {
+                    Some((self.frame, self.pos + 1))
+                } else {
+                    self.after_frame()
+                };
+                if let Some((i, pos)) = next
+                    && self.source.frames[i].text.as_str().as_bytes()[pos] == b'\n'
+                {
+                    self.frame = i;
+                    self.pos = pos + 1;
+                    if self.frame == 0 && self.pos == self.source.frames[0].end {
+                        self.source.continued_at_end.set(true);
+                    }
+                    continue;
                 }
-                continue;
             }
             if byte.is_ascii() {
                 self.pos += 1;
@@ -463,6 +521,19 @@ mod tests {
         assert!(source.take_after_blank_alias());
         assert_eq!(read_all(&mut source), ";y");
         assert_eq!(source.script_read(), 3);
+        // A line continuation from the end of an alias's text into the script's.
+        for (value, read) in [("a\\", "ab"), ("a\\\\", "a\\\\\nb")] {
+            let mut source = Source::new("x\nb");
+            source.bump();
+            source.push_alias("x", value.into(), 0, 1);
+            assert_eq!(source.ahead().collect::<String>(), read, "{value:?}");
+            assert_eq!(read_all(&mut source), read, "{value:?}");
+        }
+        let mut source = Source::new("x\n");
+        source.bump();
+        source.push_alias("x", "\\".into(), 0, 1);
+        assert_eq!(source.peek(), None);
+        assert!(source.continued_at_end());
     }
 
     #[test]

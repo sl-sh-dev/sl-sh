@@ -319,6 +319,16 @@ echo $( ( echo $(echo 1; :) ) | cat )
 A A A 1
 A A A 1
 
+#### an alias whose text ends with a backslash continues the line
+printf 'alias cont="echo \\\\"\ncont\nfoo\nalias q="echo \\"a\\\\"\nq\nb"\n' > a.sh
+$SH a.sh
+cat a.sh | $SH
+## stdout:
+foo
+ab
+foo
+ab
+
 #### set lists variables so they read back
 x='a b'
 set | grep '^x='

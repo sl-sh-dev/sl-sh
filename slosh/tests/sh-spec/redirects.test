@@ -367,6 +367,17 @@ a 99999999999
 st=2
 no files
 
+#### an fd number right after >& or <& is the target, then another redirection
+{ echo out; echo err >&2; } 2>&1>/dev/null
+echo hi >&2>/dev/null
+echo data > f
+cat <&0<f
+# dash: a syntax error.
+## skip: dash
+## stdout:
+err
+data
+
 #### an fd number too large to open names itself in the error
 { echo b 2147483647>f; } 2>&1 | sed 's/.*: 2147/2147/'
 # dash: one-digit fds only, so 2147483647 is a word.

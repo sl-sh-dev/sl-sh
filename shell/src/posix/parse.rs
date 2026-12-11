@@ -1500,8 +1500,10 @@ impl<'a> Parser<'a> {
         };
         self.bump_n(text.len());
         self.skip_blanks();
-        // (`2>2>f`: the second 2 is a file descriptor too, not the target.)
-        if self.peek().is_none_or(is_word_end) || self.io_number().is_some() {
+        // (`2>2>f`: the second 2 is a file descriptor too, not the target.  After `>&` and
+        // `<&` it is the target, as bash: `2>&1>f`.)
+        let dup = matches!(op, RedirOp::DupOut | RedirOp::DupIn);
+        if self.peek().is_none_or(is_word_end) || (!dup && self.io_number().is_some()) {
             return Err(syntax_near(&self.token()));
         }
         let target = self.word(false)?;
@@ -2865,6 +2867,7 @@ mod tests {
         assert_eq!(error("(a) b\\\n=\n"), syntax_near("b="));
         // An fd number where a redirection's target goes is an error; one too large is a word.
         assert_eq!(error("echo 2>2>f"), syntax_near("2"));
+        check("echo 2>&1>f <&0<g", "echo 2>&1 >f <&0 <g");
         check("echo 99999999999>f", "echo 99999999999 >f");
     }
 
@@ -3202,10 +3205,15 @@ mod tests {
             "begin" => Some("if true; then".to_string()),
             "nothing" => Some(String::new()),
             "two" => Some("echo a\necho b".to_string()),
+            "cont" => Some("echo \\".to_string()),
             _ => None,
         };
         let script = "if true; then\n  echo a\n  nothing\n  two\n  begin\n    echo b\n  end\n  echo c\nend\necho after\nbegin\necho x; end\n";
         assert!(line_by_line_with(script, &aliases) > 3);
+        // An alias's text that ends with a backslash continues the line (no boundary there).
+        for script in ["f() (\ncont\n((a) | b)\n", "(\ncont\n#)\necho after\n"] {
+            line_by_line_with(script, &aliases);
+        }
         // Aliases with the names of the words in Boundary::After's text: a reserved word is never
         // an alias where it is one.
         let reserved = |name: &str| match name {
