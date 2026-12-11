@@ -220,8 +220,9 @@ pub(crate) enum WordPart {
     Quoted(String),
     /// "...": the parts inside are not split or globbed.
     DQuoted(Vec<WordPart>),
-    /// $name, ${name}, ${name<op>word}, $1, $?, ...
-    Param(Param),
+    /// $name, ${name}, ${name<op>word}, $1, $?, ...  (Boxed: it is the largest part, and most
+    /// parts are text.)
+    Param(Box<Param>),
     /// $(...) or `...`
     CmdSubst(Program),
     /// $((...)): the expression, with its parameter expansions and command substitutions (as in

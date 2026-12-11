@@ -95,12 +95,23 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
             scanned = lines_end;
             if may_end {
                 waiting = None;
+            } else {
+                known = lines_end.saturating_sub(at);
             }
         }
-        let rest = &text[at..];
+        // Whole lines only, until the end: a command line ends at a newline, so a partial line
+        // can't complete one, and LineByLine needs whole lines (a read of a file ends anywhere).
+        // Whole lines only, until the end: a command line ends at a newline, so a partial line
+        // can't complete one, and LineByLine needs whole lines (a read of a file ends anywhere).
+        let rest = if eof {
+            &text[at..]
+        } else {
+            &text[at..text.rfind('\n').map_or(at, |end| (end + 1).max(at))]
+        };
         if !rest.is_empty() && (waiting.is_none() || eof) {
             waiting = None;
             let result = if !eof && lines.still_incomplete(rest, &|name| jobs.get_alias(name)) {
+                known = rest.len();
                 Ok(None)
             } else {
                 let result = parse_window_to(rest, line, eof, jobs, &mut known);
@@ -168,7 +179,7 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
         at = 0;
         // A command that goes on past all the text read: read at least as much again, so that
         // parsing it again after each read is linear overall, not quadratic.  (Input that
-        // gives a line a read, StdinInput, still is.)
+        // gives a line a read, StdinInput, relies on LineByLine and the waits for that.)
         if text.len() > chunk.len() {
             chunk.resize(text.len().next_power_of_two(), 0);
         }

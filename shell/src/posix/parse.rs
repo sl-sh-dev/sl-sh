@@ -840,6 +840,7 @@ impl<'a> Parser<'a> {
             };
             items.push(ListItem { and_or, background });
         }
+        items.shrink_to_fit();
         Ok(Program(items))
     }
 
@@ -1413,6 +1414,10 @@ impl<'a> Parser<'a> {
             }
             words.push(word);
         }
+        // (A big script's tree is mostly simple commands: no room left over in them.)
+        words.shrink_to_fit();
+        assigns.shrink_to_fit();
+        redirects.shrink_to_fit();
         Ok(Command {
             kind: CommandKind::Simple { assigns, words },
             redirects,
@@ -1555,8 +1560,10 @@ impl<'a> Parser<'a> {
             parts.push(part);
         }
         if !lit.is_empty() {
+            lit.shrink_to_fit();
             parts.push(WordPart::Lit(lit));
         }
+        parts.shrink_to_fit();
         Ok(Word(parts))
     }
 
@@ -1663,12 +1670,12 @@ impl<'a> Parser<'a> {
         }
         self.bump();
         let param = |name: String| {
-            WordPart::Param(Param {
+            WordPart::Param(Box::new(Param {
                 name,
                 op: None,
                 length: false,
                 braces: false,
-            })
+            }))
         };
         Ok(match self.peek() {
             // $((cmd) ...) is a command substitution of a subshell, as in bash.
@@ -1906,12 +1913,12 @@ impl<'a> Parser<'a> {
             return Err(ParseError::Incomplete);
         }
         self.bump();
-        Ok(WordPart::Param(Param {
+        Ok(WordPart::Param(Box::new(Param {
             name,
             op,
             length,
             braces: true,
-        }))
+        })))
     }
 
     /// The rest of a ${...} that is not one the shell knows (${x//a/b}, ${a[0]}, ${!x}), from
@@ -1984,8 +1991,10 @@ impl<'a> Parser<'a> {
             parts.push(part);
         }
         if !lit.is_empty() {
+            lit.shrink_to_fit();
             parts.push(WordPart::Lit(lit));
         }
+        parts.shrink_to_fit();
         Ok(Word(parts))
     }
 
@@ -2335,10 +2344,10 @@ impl<'a> Parser<'a> {
                 }
                 Ok(())
             }
-            WordPart::Param(Param {
-                op: Some((_, word)),
-                ..
-            }) => self.fill_heredocs_word(word),
+            WordPart::Param(param) => match &mut param.op {
+                Some((_, word)) => self.fill_heredocs_word(word),
+                None => Ok(()),
+            },
             WordPart::Arith(word) => self.fill_heredocs_word(word),
             _ => Ok(()),
         }
