@@ -122,7 +122,7 @@ pub(crate) const VERSION_STRING: &str = env!("VERSION_STRING");
 pub const SLOSH_HELP: &str = r#"slosh - Simple Lisp Shell
 
 USAGE:
-    slosh [-ils] [-abCefhmnuvx] [-o option] [--posix|--lisp] [-c command [name [arg...]]]
+    slosh [-ils] [-abCefhmnpuvx] [-o option] [--posix|--lisp] [-c command [name [arg...]]]
           [script [arg...]]
 
 OPTIONS:
@@ -137,9 +137,10 @@ OPTIONS:
                    (init.slosh, or $ENV POSIX first) even with -c.
     -l, --login    Login shell (POSIX first, it reads /etc/profile and ~/.profile).
     -s             Read commands from stdin.
-    -abCefhmnuvx   Shell options, as set takes them (-e: exit when a command fails, -x:
+    -abCefhmnpuvx  Shell options, as set takes them (-e: exit when a command fails, -x:
     -o option      show commands as they run, -o pipefail ...); +e, +o option turn one off.
-                   -o or +o alone lists them.
+                   -o or +o alone lists them.  Started setuid or setgid, the shell takes
+                   the real user and group ids, unless -p, and reads no startup files.
     --version      Print the version, platform and revision then exit.
     --help         Print help (this) and exit.
 
@@ -153,7 +154,7 @@ its #! line names slosh or its name ends in .slosh)."#;
 pub const SHELL_HELP: &str = r#"shell - a POSIX shell (slosh's, with no Lisp)
 
 USAGE:
-    shell [-ils] [-abCefhmnuvx] [-o option] [-c command [name [arg...]]] [script [arg...]]
+    shell [-ils] [-abCefhmnpuvx] [-o option] [-c command [name [arg...]]] [script [arg...]]
 
 OPTIONS:
     -c command     Run command.  The arguments after it are $0, $1 ... (as in sh).
@@ -161,9 +162,10 @@ OPTIONS:
                    -c, write $PS1 and $PS2 without a terminal.
     -l, --login    Login shell: read /etc/profile and ~/.profile first.
     -s             Read commands from stdin.
-    -abCefhmnuvx   Shell options, as set takes them (-e: exit when a command fails, -x:
+    -abCefhmnpuvx  Shell options, as set takes them (-e: exit when a command fails, -x:
     -o option      show commands as they run, -o pipefail ...); +e, +o option turn one off.
-                   -o or +o alone lists them.
+                   -o or +o alone lists them.  Started setuid or setgid, the shell takes
+                   the real user and group ids, unless -p, and reads no startup files.
     --posix        Accepted (this shell is always POSIX).
     --version      Print the version, platform and revision then exit.
     --help         Print help (this) and exit.
@@ -194,7 +196,7 @@ pub fn get_config(help: &str) -> Option<Config> {
                 .file_name()
                 .map_or("slosh".into(), |name| name.to_string_lossy());
             errln!(
-                "Usage: {name} [-ils] [-abCefhmnuvx] [-o option] [-c command [arg...]] [script [arg...]]"
+                "Usage: {name} [-ils] [-abCefhmnpuvx] [-o option] [-c command [arg...]] [script [arg...]]"
             );
             std::process::exit(2);
         }

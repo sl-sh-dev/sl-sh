@@ -105,6 +105,10 @@ pub trait Platform {
     fn current_uid() -> u32;
     /// Get effective UID of the process.
     fn effective_uid() -> u32;
+    /// Do the real and effective user ids, or group ids, differ (a setuid or setgid program)?
+    fn ids_differ() -> bool;
+    /// Set the effective and saved user and group ids to the real ones, for good.
+    fn drop_privileges() -> Result<(), io::Error>;
     fn is_tty(terminal: FileDesc) -> bool;
 
     fn set_rlimit(rlimit: RLimit, values: RLimitVals) -> Result<(), io::Error>;

@@ -20,6 +20,9 @@ pub enum Opt {
     Monitor,
     /// -n: read commands without running them (a non-interactive shell).
     Noexec,
+    /// -p: privileged.  A shell started setuid or setgid sets its effective user and group ids
+    /// to the real ones unless it has -p; `set +p` does that later (see startup::init).
+    Privileged,
     /// -u: expanding an unset parameter is an error.
     Nounset,
     /// -v: write input to standard error as it is read.
@@ -54,6 +57,7 @@ const OPTIONS: &[(Opt, Option<char>, &str)] = &[
     (Opt::Notify, Some('b'), "notify"),
     (Opt::Nounset, Some('u'), "nounset"),
     (Opt::Pipefail, None, "pipefail"),
+    (Opt::Privileged, Some('p'), "privileged"),
     (Opt::Verbose, Some('v'), "verbose"),
     (Opt::Vi, None, "vi"),
     (Opt::Xtrace, Some('x'), "xtrace"),

@@ -423,6 +423,10 @@ impl Jobs {
             (Opt::Emacs, true) => self.options.set(Opt::Vi, false),
             _ => {}
         }
+        // set +p in a shell started setuid or setgid gives up its privileges (as bash).
+        if opt == Opt::Privileged && !on && Sys::ids_differ() {
+            crate::startup::drop_privileges();
+        }
         // set -m turns job control on or off, in a shell on a terminal (cap_term).  A script
         // (or -c text) takes the terminal it is in the foreground of, as bash; without one
         // job control stays off, as dash.  An interactive shell sets up its own (see

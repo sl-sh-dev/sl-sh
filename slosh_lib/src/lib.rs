@@ -235,7 +235,11 @@ fn load_core_slosh() {
 
 /// Expected that the user's init.slosh will be in the user's home directory
 /// at `$HOME/.config/slosh/` otherwise the directory structure will be created.
+/// Not in a shell started setuid or setgid (see shell::startup::started_privileged).
 fn load_sloshrc_inner() {
+    if shell::startup::started_privileged() {
+        return;
+    }
     ENV.with(|renv| {
         let mut env = renv.borrow_mut();
         load_sloshrc(env.deref_mut(), None)

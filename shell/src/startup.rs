@@ -12,6 +12,7 @@ use nix::libc;
 use nix::sys::signal::{self, SigHandler, Signal};
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `$PATH` for a shell started without one (as dash: the usual places).
 pub(crate) const DEFAULT_PATH: &str =
@@ -20,11 +21,34 @@ pub(crate) const DEFAULT_PATH: &str =
 /// $IFS when the shell starts: space, tab and newline.
 pub(crate) const DEFAULT_IFS: &str = " \t\n";
 
-/// Set up a shell, after crate::config::get_config read its command line: its variables (see
-/// init_vars), then the options given on the command line (`-o` alone lists them, as bash and
-/// dash do, then goes on).
+/// Was the shell started setuid or setgid (real and effective ids that differ)?  See init.
+static STARTED_PRIVILEGED: AtomicBool = AtomicBool::new(false);
+
+/// Was the shell started setuid or setgid?  Then it reads no startup files (see
+/// read_startup_files; slosh: no init.slosh), as bash, even after giving up its privileges.
+pub fn started_privileged() -> bool {
+    STARTED_PRIVILEGED.load(Ordering::Relaxed)
+}
+
+/// Set up a shell, after crate::config::get_config read its command line.  First, a shell
+/// started setuid or setgid sets its effective user and group ids to the real ones, unless it
+/// has -p (as bash and dash): what it runs, and the startup files and environment it trusts,
+/// are its caller's.  Then its variables (see init_vars), then the options given on the command
+/// line (`-o` alone lists them, as bash and dash do, then goes on).
 pub fn init(config: &Config, jobs: &mut Jobs) {
-    init_vars();
+    let privileged = Sys::ids_differ();
+    STARTED_PRIVILEGED.store(privileged, Ordering::Relaxed);
+    let keep = config
+        .options
+        .iter()
+        .rev()
+        .find(|(opt, _)| *opt == Opt::Privileged)
+        .is_some_and(|(_, on)| *on);
+    if privileged && !keep && !drop_privileges() {
+        // Not with privileges that weren't asked for.
+        std::process::exit(2);
+    }
+    init_vars(privileged);
     for (opt, on) in &config.options {
         // (See Jobs::defer_monitor.)
         if *opt == Opt::Monitor && config.interactive_on_tty() {
@@ -47,10 +71,19 @@ pub fn init(config: &Config, jobs: &mut Jobs) {
 ///   script shouldn't split words as its caller chose).
 /// - `$OPTIND`: 1 (POSIX 2.5.3), even if the environment had another value.
 /// - `$PPID`: the shell's parent (a subshell's is the same, as sh).
-fn init_vars() {
+/// - `$PS4` from the environment is not used by a shell running as root or started setuid or
+///   setgid (as bash 4.4+): `set -x` expands it, running any `$(...)` in it.  Nor is `$CDPATH`
+///   in one started setuid or setgid (as bash).
+fn init_vars(privileged: bool) {
     let set = |name: &str, value: std::ffi::OsString, export: bool| {
         let _ = vars::set(OsStr::new(name), value, export);
     };
+    if privileged || Sys::effective_uid() == 0 {
+        let _ = vars::unset(OsStr::new("PS4"));
+    }
+    if privileged {
+        let _ = vars::unset(OsStr::new("CDPATH"));
+    }
     if !vars::is_set(OsStr::new("PATH")) {
         set("PATH", DEFAULT_PATH.into(), true);
     }
@@ -80,25 +113,44 @@ pub fn finish(status: i32, jobs: &mut Jobs) -> i32 {
 }
 
 /// Read the startup files of a POSIX shell, as sh does: a login shell runs `/etc/profile` then
-/// `~/.profile`; then an interactive one runs the file `$ENV` names (after parameter
+/// `$HOME/.profile`; then an interactive one runs the file `$ENV` names (after parameter
 /// expansion; only if the real and effective user and group are the same, as POSIX says).  A
-/// file that doesn't exist is skipped.
+/// file that doesn't exist is skipped.  A shell started setuid or setgid reads none (as bash).
 pub fn read_startup_files(login: bool, interactive: bool, jobs: &mut Jobs) {
+    if started_privileged() {
+        return;
+    }
     if login {
         source_if_exists("/etc/profile", jobs);
         if let Some(home) = vars::get(OsStr::new("HOME")) {
-            let profile = Path::new(&home).join(".profile");
+            // Joined as text, as sh: HOME="" is /.profile, not .profile here.
+            let mut profile = home;
+            profile.push("/.profile");
             source_if_exists(&profile.to_string_lossy(), jobs);
         }
     }
     if interactive
-        && Sys::current_uid() == Sys::effective_uid()
-        && unsafe { nix::libc::getgid() == nix::libc::getegid() }
+        && !Sys::ids_differ()
         && let Some(file) = crate::posix::expand::param_value(jobs, "ENV")
     {
         let file = expand_quietly(&file, jobs);
         if !file.is_empty() {
             source_if_exists(&file, jobs);
+        }
+    }
+}
+
+/// Set the effective user and group ids to the real ones (see init, and `set +p`), or say why
+/// that failed (false).
+pub(crate) fn drop_privileges() -> bool {
+    match Sys::drop_privileges() {
+        Ok(()) => true,
+        Err(err) => {
+            errln!(
+                "{}: can't set the user and group ids to the real ones: {err}",
+                crate::msg_prefix()
+            );
+            false
         }
     }
 }

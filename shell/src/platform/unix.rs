@@ -18,7 +18,7 @@ use nix::libc;
 use nix::sys::signal::{self, SigHandler, Signal, kill};
 use nix::sys::termios;
 use nix::sys::wait::{self, WaitPidFlag, WaitStatus};
-use nix::unistd::{self, Uid};
+use nix::unistd::{self, Gid, Uid};
 
 mod stack;
 mod umask;
@@ -468,6 +468,42 @@ impl Platform for Sys {
     /// Get effective UID of the process.
     fn effective_uid() -> u32 {
         Uid::effective().into()
+    }
+
+    fn ids_differ() -> bool {
+        Uid::current() != Uid::effective() || Gid::current() != Gid::effective()
+    }
+
+    fn drop_privileges() -> Result<(), io::Error> {
+        let (uid, gid) = (Uid::current(), Gid::current());
+        // The group first: once the user id is the real one, changing the group may not be
+        // allowed.  setres*id sets the saved id too, so the privileges can't come back.
+        cfg_if::cfg_if! {
+            if #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "openbsd",
+            ))] {
+                unistd::setresgid(gid, gid, gid)?;
+                unistd::setresuid(uid, uid, uid)?;
+            } else {
+                // Setting the real id (even to itself) sets the saved id to the effective one.
+                // SAFETY: setregid and setreuid only take ids, and change nothing in memory.
+                if unsafe { libc::setregid(gid.as_raw(), gid.as_raw()) } != 0
+                    || unsafe { libc::setreuid(uid.as_raw(), uid.as_raw()) } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        if Self::ids_differ() {
+            return Err(io::Error::other(
+                "the effective ids are still not the real ones",
+            ));
+        }
+        Ok(())
     }
 
     fn is_tty(terminal: UnixFileDesc) -> bool {

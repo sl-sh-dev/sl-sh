@@ -261,3 +261,35 @@ $SH v.sh 2>&1
 . ./vf
 echo in-file
 in-file
+
+#### a shell started setgid gives up the group unless -p, and reads no startup files
+# A copy of the shell, setgid to another group of this user: no root needed.  With no other
+# group, or where setgid is ignored (a nosuid mount), there is nothing to test.
+g=$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -n 1)
+cp "$SH" ./sh2 && chgrp "$g" ./sh2 2>/dev/null && chmod g+s ./sh2 2>/dev/null
+if [ -n "$g" ] && [ "$(./sh2 -p -c 'id -g')" = "$g" ]; then
+    [ "$(./sh2 -c 'id -g')" = "$(id -g)" ] && echo dropped
+    [ "$(./sh2 -p -c 'set +p; id -g')" = "$(id -g)" ] && echo "set +p drops it"
+    ./sh2 -p -c 'echo "$-"' | grep -q p && echo "-p is in \$-"
+    mkdir h && echo 'echo profile read' > h/.profile && echo 'echo ENV read' > env.sh
+    HOME=$PWD/h ENV=$PWD/env.sh ./sh2 -l -i -c 'echo ran' </dev/null 2>/dev/null
+    HOME=$PWD/h ENV=$PWD/env.sh ./sh2 -p -l -i -c 'echo ran' </dev/null 2>/dev/null
+    PS4='X ' CDPATH=/ ./sh2 -p -x -c 'echo "x${CDPATH}x"' 2>&1
+else
+    printf '%s\n' dropped 'set +p drops it' '-p is in $-' ran ran '+ echo xx' xx
+fi
+## skip: bash dash
+## stdout:
+dropped
+set +p drops it
+-p is in $-
+ran
+ran
++ echo xx
+xx
+
+#### a login shell with HOME="" reads /.profile, not ./.profile
+echo 'echo dot profile read' > .profile
+HOME= $SH -l -c 'echo ran' 2>/dev/null
+## stdout: ran
+
