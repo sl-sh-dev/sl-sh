@@ -270,7 +270,7 @@ fn ulimit(args: Vec<OsString>) -> i32 {
 /// the symbolic links the user went through), otherwise the physical directory.  Use it to set
 /// $PWD when the shell starts, as sh does.
 pub(crate) fn logical_pwd() -> Option<PathBuf> {
-    if let Some(pwd) = env::var_os("PWD").map(PathBuf::from)
+    if let Some(pwd) = crate::vars::get(OsStr::new("PWD")).map(PathBuf::from)
         && pwd.is_absolute()
         && let (Ok(pwd_meta), Ok(dot_meta)) = (std::fs::metadata(&pwd), std::fs::metadata("."))
         && pwd_meta.dev() == dot_meta.dev()
@@ -329,18 +329,14 @@ pub fn cd(dir: Option<OsString>) -> i32 {
     }
 }
 
-/// A variable for cd: the shell's (exported or not), or without a shell the environment's.
-fn cd_var(jobs: Option<&Jobs>, name: &str) -> Option<OsString> {
-    match jobs {
-        Some(jobs) => jobs.get_env_or_local_var(OsStr::new(name)),
-        None => env::var_os(name),
-    }
-    .filter(|value| !value.is_empty())
+/// A variable for cd, if it is set and not empty.
+fn cd_var(name: &str) -> Option<OsString> {
+    crate::vars::get(OsStr::new(name)).filter(|value| !value.is_empty())
 }
 
 /// cd, checking (in the shell) that PWD and OLDPWD are not readonly.  lisp: args is just the
 /// directory, and $CDPATH is not used (see cd).
-fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>, lisp: bool) -> i32 {
+fn cd_in(args: Vec<OsString>, mut jobs: Option<&mut Jobs>, lisp: bool) -> i32 {
     let mut physical = false;
     let mut check_pwd = false;
     let mut operands = Vec::new();
@@ -385,14 +381,14 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>, lisp: bool) -> i32 {
     };
     let mut print_dir = false;
     let target: PathBuf = match dir {
-        None => match cd_var(jobs, "HOME") {
+        None => match cd_var("HOME") {
             Some(home) => home.into(),
             None => {
                 builtin_error("cd", "HOME not set");
                 return error;
             }
         },
-        Some(dir) if dir == "-" => match cd_var(jobs, "OLDPWD") {
+        Some(dir) if dir == "-" => match cd_var("OLDPWD") {
             Some(old) => {
                 print_dir = true;
                 old.into()
@@ -410,12 +406,12 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>, lisp: bool) -> i32 {
             // sl-sh's `cd ...` (up two levels, and so on): for Lisp's cd, and at the prompt
             // when there is no such directory; sh's cd in a script goes to the directory.
             let dir: PathBuf = dir.into();
-            let dir = if lisp || (jobs.is_some_and(|jobs| jobs.interactive()) && !dir.exists()) {
+            let dir = if lisp || (jobs.as_deref().is_some_and(Jobs::interactive) && !dir.exists()) {
                 cd_expand_all_dots(dir)
             } else {
                 dir
             };
-            match cdpath_dir(&dir, jobs).filter(|_| !lisp) {
+            match cdpath_dir(&dir).filter(|_| !lisp) {
                 Some((found, through_cdpath)) => {
                     print_dir |= through_cdpath;
                     found
@@ -428,7 +424,7 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>, lisp: bool) -> i32 {
     // if the current directory was removed (getcwd fails): it is still the directory cd
     // leaves (OLDPWD).
     let current = env::current_dir();
-    let old_pwd = cd_var(jobs, "PWD")
+    let old_pwd = cd_var("PWD")
         .map(PathBuf::from)
         .filter(|pwd| pwd.is_absolute())
         .filter(|pwd| {
@@ -466,9 +462,12 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>, lisp: bool) -> i32 {
     }
     for (name, value) in [("OLDPWD", old_pwd), ("PWD", new_pwd.clone())] {
         if let Some(value) = value {
-            if jobs.is_none_or(|jobs| writable(jobs, OsStr::new(name))) {
-                unsafe { env::set_var(name, value) };
-            } else {
+            // (Readonly is checked in the shell; Lisp's cd sets them anyway.)
+            let set = match jobs.as_deref_mut() {
+                Some(jobs) => set_var(jobs, name.into(), value.into()) == 0,
+                None => crate::vars::set(OsStr::new(name), value.into(), false).is_ok(),
+            };
+            if !set {
                 status = 1;
             }
         }
@@ -482,7 +481,7 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>, lisp: bool) -> i32 {
 /// The directory a relative dir names through $CDPATH (POSIX cd, step 5): the first
 /// `entry/dir` that is a directory, and whether entry was not empty (an empty entry is the
 /// current directory).  None for a dir that starts with /, `.` or `..`, or that no entry has.
-fn cdpath_dir(dir: &Path, jobs: Option<&Jobs>) -> Option<(PathBuf, bool)> {
+fn cdpath_dir(dir: &Path) -> Option<(PathBuf, bool)> {
     if dir.is_absolute()
         || matches!(
             dir.components().next(),
@@ -491,7 +490,7 @@ fn cdpath_dir(dir: &Path, jobs: Option<&Jobs>) -> Option<(PathBuf, bool)> {
     {
         return None;
     }
-    let cdpath = cd_var(jobs, "CDPATH")?;
+    let cdpath = cd_var("CDPATH")?;
     for entry in cdpath.as_bytes().split(|&b| b == b':') {
         let entry = OsStr::from_bytes(entry);
         let candidate = if entry.is_empty() {
@@ -541,7 +540,7 @@ fn hash(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         if name.contains('/') || BUILTIN_NAMES.contains(&&*name) || jobs.function(&name).is_some() {
             continue;
         }
-        match find_files(&name, false, jobs).into_iter().next() {
+        match find_files(&name, false).into_iter().next() {
             Some(path) => {
                 jobs.hashed_mut().insert(name, path);
             }
@@ -581,7 +580,7 @@ fn times() -> i32 {
 
 /// pwd [-L|-P]: write the current directory: $PWD if it is right (-L, the default: an absolute
 /// path to this directory with no `.` or `..` in it), otherwise (or with -P) the physical path.
-pub(crate) fn pwd(args: Vec<OsString>, jobs: &Jobs) -> i32 {
+pub(crate) fn pwd(args: Vec<OsString>) -> i32 {
     let mut physical = false;
     for arg in &args {
         match arg.to_str() {
@@ -606,9 +605,7 @@ pub(crate) fn pwd(args: Vec<OsString>, jobs: &Jobs) -> i32 {
         }
     }
     if !physical
-        && let Some(pwd) = jobs
-            .get_env_or_local_var(OsStr::new("PWD"))
-            .map(PathBuf::from)
+        && let Some(pwd) = crate::vars::get(OsStr::new("PWD")).map(PathBuf::from)
         && pwd.is_absolute()
         && !pwd
             .as_os_str()
@@ -637,8 +634,8 @@ pub(crate) fn pwd(args: Vec<OsString>, jobs: &Jobs) -> i32 {
 /// If path is HOME or starts with HOME/, replace that with ~ (None otherwise, or with HOME unset,
 /// empty or /).
 pub fn compress_tilde(path: &str) -> Option<String> {
-    let home = env::var("HOME").ok()?;
-    let home = home.trim_end_matches('/');
+    let home = crate::vars::get(OsStr::new("HOME"))?;
+    let home = home.to_str()?.trim_end_matches('/');
     if home.is_empty() {
         return None;
     }
@@ -673,29 +670,16 @@ fn cd_expand_all_dots(cd: PathBuf) -> PathBuf {
 }
 
 /// Print the exported variables so sh can read them back: export NAME='value'.
-fn print_exports(jobs: &Jobs) {
-    let mut vars: Vec<(String, String)> = env::vars_os()
-        .map(|(name, val)| {
-            (
-                name.to_string_lossy().to_string(),
-                val.to_string_lossy().to_string(),
-            )
-        })
-        .filter(|(name, _)| is_var_name(name))
-        .collect();
-    vars.sort();
-    for (name, val) in vars {
-        outln!("export {name}={}", sh_quote(&val));
-    }
-    // Exported with no value yet.
-    let mut names: Vec<_> = jobs
-        .export_when_set_names()
-        .filter(|name| env::var_os(name).is_none())
-        .map(|name| name.to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    for name in names {
-        outln!("export {name}");
+fn print_exports() {
+    for (name, var) in crate::vars::sorted(|var| var.exported) {
+        let Some(name) = name.to_str().filter(|name| is_var_name(name)) else {
+            continue;
+        };
+        match var.value {
+            Some(value) => outln!("export {name}={}", sh_quote(&value.to_string_lossy())),
+            // Exported with no value yet.
+            None => outln!("export {name}"),
+        }
     }
 }
 
@@ -737,27 +721,22 @@ fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             status = 1;
             continue;
         }
-        if value.is_some() && !writable(jobs, name) {
+        if value.is_some() && !writable(name) {
             status = 1;
             continue;
         }
-        // Once exported it lives in the environment, not with the shell variables.
-        let local = jobs.remove_local_var(name);
-        if let Some(value) = value.or(local) {
-            if value.as_bytes().contains(&0) {
-                builtin_error("export", "a value can not contain a NUL byte");
-                status = 1;
-                continue;
+        match value {
+            Some(value) => {
+                if set_var_exported(jobs, name.to_os_string(), value, true) != 0 {
+                    status = 1;
+                }
             }
-            var_changed(jobs, name);
-            unsafe { env::set_var(name, value) }
-        } else if env::var_os(name).is_none() {
-            // Not set: exported when it is.
-            jobs.set_export_when_set(name.to_os_string(), true);
+            // (Not set: exported when it is.)
+            None => crate::vars::export(name),
         }
     }
     if names == 0 {
-        print_exports(jobs);
+        print_exports();
     }
     status
 }
@@ -804,21 +783,16 @@ fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 format!("`{}': not a valid identifier", arg.to_string_lossy()),
             );
             status = 1;
-        } else if jobs.is_readonly(&arg) {
+        } else if crate::vars::is_readonly(&arg) {
             builtin_error(
                 "unset",
                 format!("{}: cannot unset: readonly variable", arg.to_string_lossy()),
             );
             status = 1;
-        } else if jobs.get_env_or_local_var(&arg).is_some() {
-            jobs.remove_local_var(&arg);
-            unsafe {
-                env::remove_var(&arg);
-            }
-            var_changed(jobs, &arg);
         } else {
             // As bash: with no variable of that name (not even an unset local), a function goes.
-            let declared = jobs.is_local(&arg) || jobs.export_when_set(&arg);
+            let declared = crate::vars::var(&arg).is_some() || jobs.is_local(&arg);
+            let _ = crate::vars::unset(&arg);
             var_changed(jobs, &arg);
             if functions.is_none() && !declared {
                 jobs.remove_function(&name);
@@ -887,8 +861,8 @@ fn umask(args: Vec<OsString>) -> i32 {
 }
 
 /// False (after saying so) if the variable is readonly.
-pub(crate) fn writable(jobs: &Jobs, name: &OsStr) -> bool {
-    if jobs.is_readonly(name) {
+pub(crate) fn writable(name: &OsStr) -> bool {
+    if crate::vars::is_readonly(name) {
         note_error();
         errln!(
             "{}: {}: readonly variable",
@@ -922,8 +896,8 @@ fn readonly(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         args = &args[1..];
     }
     if print && args.is_empty() {
-        for name in jobs.readonly_names() {
-            match jobs.get_env_or_local_var(name) {
+        for (name, var) in crate::vars::sorted(|var| var.readonly) {
+            match var.value {
                 Some(value) => outln!(
                     "readonly {}={}",
                     name.to_string_lossy(),
@@ -954,7 +928,7 @@ fn readonly(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             status = 1;
             continue;
         }
-        jobs.set_readonly(name.to_os_string(), true);
+        crate::vars::set_readonly(name);
     }
     status
 }
@@ -1096,8 +1070,7 @@ fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
         line.push((byte, false));
     }
-    let ifs = jobs
-        .get_env_or_local_var(OsStr::new("IFS"))
+    let ifs = crate::vars::get(OsStr::new("IFS"))
         .map_or_else(|| b" \t\n".to_vec(), |ifs| ifs.as_bytes().to_vec());
     let values = if names.is_empty() {
         vec![line.iter().map(|(byte, _)| *byte).collect()]
@@ -1194,8 +1167,7 @@ fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<
     } else {
         rest.to_vec()
     };
-    let optind = jobs
-        .get_env_or_local_var(OsStr::new("OPTIND"))
+    let optind = crate::vars::get(OsStr::new("OPTIND"))
         .and_then(|value| value.to_string_lossy().trim().parse::<usize>().ok())
         .filter(|n| *n >= 1)
         .unwrap_or(1);
@@ -1212,11 +1184,10 @@ fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<
     };
     let unset = |jobs: &mut Jobs, var: &str| {
         // A readonly OPTARG stays (bash says so, and getopts still succeeds).
-        if !writable(jobs, OsStr::new(var)) {
-            return;
+        if writable(OsStr::new(var)) {
+            let _ = crate::vars::unset(OsStr::new(var));
+            var_changed(jobs, OsStr::new(var));
         }
-        jobs.remove_local_var(OsStr::new(var));
-        unsafe { env::remove_var(var) };
     };
     let finish = |jobs: &mut Jobs, optind: usize, char_at: usize| {
         // OPTIND first: setting it starts getopts over (see var_changed).
@@ -1303,16 +1274,11 @@ fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<
     0
 }
 
-/// A variable's value now (shell and environment), to restore later (see restore_var).
+/// A variable as it is now, to restore later (see restore_var).
 pub(crate) fn save_var(jobs: &Jobs, name: &str) -> SavedVar {
     SavedVar {
         name: name.into(),
-        local: jobs
-            .get_local_var(OsStr::new(name))
-            .map(OsStr::to_os_string),
-        env: env::var_os(name),
-        readonly: jobs.is_readonly(OsStr::new(name)),
-        export_when_set: jobs.export_when_set(OsStr::new(name)),
+        var: crate::vars::var(OsStr::new(name)),
         getopts: (name == "OPTIND").then(|| jobs.getopts_place()),
     }
 }
@@ -1327,22 +1293,11 @@ pub(crate) fn keep_new_local(jobs: &mut Jobs, before: SavedVar) {
 /// Set a variable and export it (an assignment before a function call, so the commands the
 /// function runs see it, as in sh).
 pub(crate) fn set_exported(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
-    if !writable(jobs, &key) {
-        return 1;
-    }
-    if val.as_bytes().contains(&0) {
-        builtin_error(&key.to_string_lossy(), "a value can not contain a NUL byte");
-        return 1;
-    }
-    var_changed(jobs, &key);
-    jobs.remove_local_var(&key);
-    unsafe { env::set_var(key, val) };
-    0
+    set_var_exported(jobs, key, val, true)
 }
 
 /// A variable was set or unset: forget what depended on its old value.
 fn var_changed(jobs: &mut Jobs, name: &OsStr) {
-    jobs.set_export_when_set(name.to_os_string(), false);
     if name == "PATH" {
         jobs.hashed_mut().clear();
     }
@@ -1354,18 +1309,10 @@ fn var_changed(jobs: &mut Jobs, name: &OsStr) {
 
 /// Put a variable back as save_var found it.
 pub(crate) fn restore_var(jobs: &mut Jobs, saved: SavedVar) {
-    match saved.local {
-        Some(value) => jobs.set_local_var(saved.name.clone(), value),
-        None => {
-            jobs.remove_local_var(&saved.name);
-        }
+    crate::vars::put(&saved.name, saved.var);
+    if saved.name == "PATH" {
+        jobs.hashed_mut().clear();
     }
-    match saved.env {
-        Some(value) => unsafe { env::set_var(&saved.name, value) },
-        None => unsafe { env::remove_var(&saved.name) },
-    }
-    jobs.set_readonly(saved.name.clone(), saved.readonly);
-    jobs.set_export_when_set(saved.name.clone(), saved.export_when_set);
     if let Some(place) = saved.getopts {
         jobs.set_getopts_place(place);
     }
@@ -1376,17 +1323,12 @@ pub(crate) fn restore_var(jobs: &mut Jobs, saved: SavedVar) {
 /// `set -o pipefail` ... turn options on and off (see crate::options).
 fn set(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     if args.is_empty() {
-        let mut vars: Vec<(String, String)> = env::vars_os()
-            .chain(jobs.local_vars().map(|(k, v)| (k.clone(), v.clone())))
-            .map(|(name, val)| {
-                let name = name.to_string_lossy().into_owned();
-                (name, val.to_string_lossy().into_owned())
-            })
-            .filter(|(name, _)| is_var_name(name))
-            .collect();
-        vars.sort();
-        for (name, val) in vars {
-            outln!("{name}={}", sh_quote(&val));
+        for (name, var) in crate::vars::sorted(|var| var.value.is_some()) {
+            if let (Some(name), Some(value)) = (name.to_str(), var.value)
+                && is_var_name(name)
+            {
+                outln!("{name}={}", sh_quote(&value.to_string_lossy()));
+            }
         }
         return 0;
     }
@@ -1550,7 +1492,7 @@ fn find_command(name: &str, jobs: &Jobs, all: bool) -> Vec<Found> {
         });
     }
     if all || found.is_empty() {
-        found.extend(find_files(name, all, jobs).into_iter().map(Found::File));
+        found.extend(find_files(name, all).into_iter().map(Found::File));
     }
     if !all {
         found.truncate(1);
@@ -1579,8 +1521,8 @@ pub(crate) fn find_standard(name: &str) -> Option<PathBuf> {
 
 /// The executable files name runs (with a `/`, itself; else the first, or all, on the shell's
 /// $PATH, exported or not).
-fn find_files(name: &str, all: bool, jobs: &Jobs) -> Vec<PathBuf> {
-    find_files_in(name, all, crate::posix::exec::shell_path(jobs))
+fn find_files(name: &str, all: bool) -> Vec<PathBuf> {
+    find_files_in(name, all, crate::posix::exec::shell_path())
 }
 
 /// find_files on path (a $PATH value).
@@ -1741,7 +1683,7 @@ fn type_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     for name in names {
         let found = if force_path {
-            find_files(&name, all, jobs)
+            find_files(&name, all)
                 .into_iter()
                 .map(Found::File)
                 .collect()
@@ -1838,7 +1780,7 @@ fn local(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             status = 1;
             continue;
         }
-        if jobs.is_readonly(OsStr::new(name)) {
+        if crate::vars::is_readonly(OsStr::new(name)) {
             builtin_error("local", format!("{name}: readonly variable"));
             status = 1;
             continue;
@@ -1851,12 +1793,13 @@ fn local(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
             None => {
                 // An exported variable stays exported: unset now, exported when set.
-                let exported =
-                    env::var_os(name).is_some() || jobs.export_when_set(OsStr::new(name));
-                jobs.remove_local_var(OsStr::new(name));
-                unsafe { env::remove_var(name) };
+                let exported = crate::vars::is_exported(OsStr::new(name));
+                let var = crate::vars::Var {
+                    exported,
+                    ..Default::default()
+                };
+                crate::vars::put(OsStr::new(name), Some(var));
                 var_changed(jobs, OsStr::new(name));
-                jobs.set_export_when_set(name.into(), exported);
             }
         }
     }
@@ -1865,28 +1808,18 @@ fn local(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// Set a shell variable (NAME=value).  If NAME is already exported, the exported value changes.
 pub(crate) fn set_var(jobs: &mut Jobs, key: OsString, val: OsString) -> i32 {
-    if !writable(jobs, &key) {
+    let export = jobs.option(crate::options::Opt::Allexport);
+    set_var_exported(jobs, key, val, export)
+}
+
+/// Set a variable (and export it if export), or say why it can't be and return 1.
+fn set_var_exported(jobs: &mut Jobs, key: OsString, val: OsString, export: bool) -> i32 {
+    if let Err(err) = crate::vars::set(&key, val, export) {
+        note_error();
+        errln!("{}: {}: {err}", crate::msg_prefix(), key.to_string_lossy());
         return 1;
     }
-    if val.as_bytes().contains(&0) {
-        errln!(
-            "{}: {}: a value can not contain a NUL byte",
-            crate::msg_prefix(),
-            key.to_string_lossy()
-        );
-        return 1;
-    }
-    let export = jobs.export_when_set(&key) || jobs.option(crate::options::Opt::Allexport);
     var_changed(jobs, &key);
-    if export || env::var_os(&key).is_some() {
-        // Not also a shell variable (Lisp's set-env can leave one behind).
-        jobs.remove_local_var(&key);
-        unsafe {
-            env::set_var(key, val);
-        }
-    } else {
-        jobs.set_local_var(key, val);
-    }
     0
 }
 
@@ -2382,7 +2315,7 @@ fn run_builtin_inner(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         "kill" => kill(args.collect(), jobs),
         "export" => export(args.collect(), jobs),
         "umask" => umask(args.collect()),
-        "pwd" => pwd(args.collect(), jobs),
+        "pwd" => pwd(args.collect()),
         "times" => times(),
         "echo" => crate::printf::echo(&args.collect::<Vec<_>>()),
         "printf" => crate::printf::printf(&args.collect::<Vec<_>>()),
@@ -2416,7 +2349,7 @@ fn run_builtin_inner(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
         },
         "test" | "[" => {
             let args: Vec<OsString> = args.collect();
-            crate::test_builtin::test(&name.to_string_lossy(), &args, jobs)
+            crate::test_builtin::test(&name.to_string_lossy(), &args)
         }
         "shift" => shift(operands(args), jobs),
         "eval" => {
@@ -2436,7 +2369,11 @@ fn run_builtin_inner(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
             if args.is_empty() {
                 0
             } else {
-                Sys::exec_shell(&args, crate::posix::exec::shell_path(jobs).as_deref())
+                Sys::exec_shell(
+                    &args,
+                    crate::posix::exec::shell_path().as_deref(),
+                    &crate::vars::environment(),
+                )
             }
         }
         "alias" => alias(args.collect(), jobs),
@@ -2543,13 +2480,10 @@ pub(crate) const POSIX_SPECIAL_BUILTINS: &[&str] = &[
 ];
 
 /// True if name would run something as a command: a built-in, a path to an executable file,
-/// or an executable file in a directory of the shell's PATH (exported or not; jobs gives it,
-/// else the environment's).  (Aliases are not checked.)
-pub fn is_command(name: &str, jobs: Option<&Jobs>) -> bool {
-    let path = match jobs {
-        Some(jobs) => crate::posix::exec::shell_path(jobs),
-        None => env::var_os("PATH"),
-    };
+/// or an executable file in a directory of the shell's PATH (exported or not).  (Aliases and
+/// functions are not checked.)
+pub fn is_command(name: &str) -> bool {
+    let path = crate::posix::exec::shell_path();
     BUILTIN_NAMES.contains(&name) || !find_files_in(name, false, path).is_empty()
 }
 
@@ -2558,7 +2492,7 @@ pub fn is_command(name: &str, jobs: Option<&Jobs>) -> bool {
 pub fn expand_tilde(path: PathBuf) -> PathBuf {
     if let Some(path_str) = path.to_str() {
         if path_str.contains('~') {
-            let home: PathBuf = match env::var_os("HOME") {
+            let home: PathBuf = match crate::vars::get(OsStr::new("HOME")) {
                 Some(val) => val.into(),
                 None => "/".into(),
             };

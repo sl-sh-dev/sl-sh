@@ -298,7 +298,7 @@ impl<'a> Fields<'a> {
                     return Err(format!("${name}: cannot assign in this way"));
                 }
                 let value = expand_text(word, self.jobs)?;
-                if self.jobs.is_readonly(name.as_ref()) {
+                if crate::vars::is_readonly(name.as_ref()) {
                     return Err(format!("{name}: readonly variable"));
                 }
                 crate::builtins::set_var(self.jobs, name.into(), value.clone().into());
@@ -388,12 +388,8 @@ pub fn param_value(jobs: &Jobs, name: &str) -> Option<String> {
             Err(_) => None,
         },
         // The line of the command running, unless set to something else.
-        "LINENO" if jobs.get_env_or_local_var(name.as_ref()).is_none() => {
-            Some(crate::lineno().to_string())
-        }
-        _ => jobs
-            .get_env_or_local_var(name.as_ref())
-            .map(|value| value.to_string_lossy().into_owned()),
+        "LINENO" if !crate::vars::is_set(name.as_ref()) => Some(crate::lineno().to_string()),
+        _ => crate::vars::get(name.as_ref()).map(|value| value.to_string_lossy().into_owned()),
     }
 }
 
@@ -697,7 +693,7 @@ impl super::arith::Vars for ShellVars<'_> {
     }
 
     fn set(&mut self, name: &str, value: i64) -> Result<(), String> {
-        if self.0.is_readonly(name.as_ref()) {
+        if crate::vars::is_readonly(name.as_ref()) {
             return Err(format!("{name}: readonly variable"));
         }
         match crate::builtins::set_var(self.0, name.into(), value.to_string().into()) {
@@ -755,8 +751,8 @@ mod tests {
     #[test]
     fn splitting() {
         let mut jobs = Jobs::new(false);
-        jobs.set_local_var("x".into(), " a  b ".into());
-        jobs.set_local_var("e".into(), "".into());
+        crate::vars::set("x".as_ref(), " a  b ".into(), false).unwrap();
+        crate::vars::set("e".as_ref(), "".into(), false).unwrap();
         jobs.set_args("sh".into(), vec!["1 2".into(), "3".into()]);
         assert_eq!(expand("echo $x", &mut jobs), ["echo", "a", "b"]);
         assert_eq!(expand("echo \"$x\"", &mut jobs), ["echo", " a  b "]);
@@ -775,7 +771,7 @@ mod tests {
             expand("echo ${u:-a b} \"${u-a b}\" ${x:+y}", &mut jobs),
             ["echo", "a", "b", "a b", "y"]
         );
-        jobs.set_local_var("p".into(), "a/b/c.tar.gz".into());
+        crate::vars::set("p".as_ref(), "a/b/c.tar.gz".into(), false).unwrap();
         assert_eq!(
             expand(
                 "echo ${p#*/} ${p##*/} ${p%.*} ${p%%.*} ${#p} ${p#'a'}",
@@ -801,12 +797,12 @@ mod tests {
             expand("x ${@:-d} ${#@} \"${*-d}\"", &mut jobs),
             ["x", "a", "b", "c", "3", "a b  c"]
         );
-        jobs.set_local_var("IFS".into(), "".into());
+        crate::vars::set("IFS".as_ref(), "".into(), false).unwrap();
         assert_eq!(expand("x $@ $*", &mut jobs), ["x", "a b", "c", "a b", "c"]);
         jobs.set_args("sh".into(), vec![]);
         assert_eq!(expand("x \"$@\" ''\"$@\"", &mut jobs), ["x", ""]);
-        jobs.set_local_var("y".into(), "a*".into());
-        jobs.set_local_var("z".into(), "abc".into());
+        crate::vars::set("y".as_ref(), "a*".into(), false).unwrap();
+        crate::vars::set("z".as_ref(), "abc".into(), false).unwrap();
         assert_eq!(
             expand("x ${z#$y}. \"${z#\"$y\"}\" ${z#[!a]} ${z#?}", &mut jobs),
             ["x", "bc.", "abc", "abc", "bc"]
@@ -816,7 +812,7 @@ mod tests {
     #[test]
     fn braces() {
         let mut jobs = Jobs::new(false);
-        jobs.set_local_var("v".into(), "V".into());
+        crate::vars::set("v".as_ref(), "V".into(), false).unwrap();
         assert_eq!(
             expand("echo a{b,c}d {x,y{1,2}}", &mut jobs),
             ["echo", "abd", "acd", "x", "y1", "y2"]
@@ -835,7 +831,7 @@ mod tests {
     #[test]
     fn ifs() {
         let mut jobs = Jobs::new(false);
-        jobs.set_local_var("IFS".into(), ": ".into());
+        crate::vars::set("IFS".as_ref(), ": ".into(), false).unwrap();
         let mut fields = Fields::new(&mut jobs, Mode::Fields);
         // As in sh: IFS=': ' splits a::b: c into a, "", b, c.
         fields.expanded("a::b: c");

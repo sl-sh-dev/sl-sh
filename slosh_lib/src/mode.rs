@@ -63,8 +63,8 @@ fn shell_variable(name: &str) -> bool {
 /// True if name runs something in the shell: a shell function, a built-in or a program.
 fn shell_command(name: &str) -> bool {
     crate::SHELL_ENV.with(|jobs| match jobs.try_borrow() {
-        Ok(jobs) => shell::builtins::is_command(name, Some(&jobs)) || jobs.function(name).is_some(),
-        Err(_) => shell::builtins::is_command(name, None),
+        Ok(jobs) => shell::builtins::is_command(name) || jobs.function(name).is_some(),
+        Err(_) => shell::builtins::is_command(name),
     })
 }
 

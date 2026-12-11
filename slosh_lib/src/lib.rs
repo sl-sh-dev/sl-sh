@@ -2,14 +2,15 @@ extern crate sl_liner;
 
 use bridge_macros::sl_sh_fn;
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt::Debug;
+use std::fs;
 use std::fs::{File, create_dir_all};
 use std::io::{BufRead, ErrorKind, Write};
 use std::ops::DerefMut;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{env, fs};
 
 pub use sl_compiler::{Reader, compile};
 
@@ -175,8 +176,13 @@ fn make_path_dir_if_possible(path: impl AsRef<Path> + Debug) -> Option<PathBuf> 
     }
 }
 
+/// The shell's $HOME, if it is set and UTF-8.
+fn home_var() -> Option<String> {
+    shell::vars::get(OsStr::new("HOME")).and_then(|home| home.into_string().ok())
+}
+
 fn get_home_dir() -> Option<PathBuf> {
-    if let Ok(home_dir) = env::var("HOME") {
+    if let Some(home_dir) = home_var() {
         make_path_dir_if_possible(home_dir)
     } else {
         None
@@ -294,7 +300,7 @@ fn history_file() -> String {
 /// A file in slosh's share directory (`~/.local/share/slosh`, made if it isn't there): the
 /// history files.
 pub(crate) fn share_file(name: &str) -> String {
-    let mut share_dir = if let Ok(mut home) = env::var("HOME") {
+    let mut share_dir = if let Some(mut home) = home_var() {
         if home.ends_with('/') {
             home.push_str(".local/share/slosh");
         } else {
@@ -548,10 +554,8 @@ pub fn set_shell_builtins(env: &mut SloshVm) {
 
     let uid = Sys::current_uid();
     let euid = Sys::effective_uid();
-    unsafe {
-        env::set_var("UID", format!("{uid}"));
-        env::set_var("EUID", format!("{euid}"));
-    }
+    let _ = shell::vars::set_exported("UID", &uid.to_string());
+    let _ = shell::vars::set_exported("EUID", &euid.to_string());
     bridge_adapters::add_named_global_doc(
         env,
         "*uid*",
@@ -634,9 +638,7 @@ Example:
 
     // Initialize the HOST variable
     let host: OsString = Sys::gethostname().unwrap_or_else(|| "Operating system hostname is not a string capable of being parsed by native platform???".into());
-    unsafe {
-        env::set_var("HOST", host);
-    }
+    let _ = shell::vars::set_exported("HOST", &host.to_string_lossy());
     // ($PWD is set up by shell::startup::init_env.)
     export_args(env);
 }
@@ -650,7 +652,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
     let mut status = 0;
     if let Some(config) = get_config(shell::config::SLOSH_HELP) {
         shell::startup::init_env();
-        SHELL_ENV.with(|jobs| shell::startup::init_vars(&mut jobs.borrow_mut()));
+        shell::startup::init_vars();
         ENV.with(|renv| {
             let mut env = renv.borrow_mut();
             env.pause_gc();

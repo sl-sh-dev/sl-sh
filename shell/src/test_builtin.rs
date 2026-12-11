@@ -2,7 +2,6 @@
 //! bash's extras (`==`, `<`, `>`, `-nt`, `-ot`, `-ef`, `-v`, `-a`/`-o` with `(` `)` for longer
 //! expressions).
 
-use crate::jobs::Jobs;
 use nix::libc;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, Metadata};
@@ -11,7 +10,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 /// Run test (name "test") or `[` (name "[", whose last argument must be `]`): status 0 if the
 /// expression is true, 1 if false, 2 (after an error message) if it is malformed.
-pub(crate) fn test(name: &str, args: &[OsString], jobs: &Jobs) -> i32 {
+pub(crate) fn test(name: &str, args: &[OsString]) -> i32 {
     let mut args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     if name == "[" {
         if args.last().map(|arg| arg.as_bytes()) != Some(b"]") {
@@ -20,7 +19,7 @@ pub(crate) fn test(name: &str, args: &[OsString], jobs: &Jobs) -> i32 {
         }
         args.pop();
     }
-    match eval(&args, jobs) {
+    match eval(&args) {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(err) => {
@@ -54,12 +53,12 @@ fn binary_op(arg: &OsStr) -> bool {
 }
 
 /// POSIX's rules by argument count, then (five or more) the general grammar.
-fn eval(args: &[&OsStr], jobs: &Jobs) -> Result<bool> {
+fn eval(args: &[&OsStr]) -> Result<bool> {
     match args {
         [] => Ok(false),
         [arg] => Ok(!arg.is_empty()),
         [bang, arg] if is(bang, "!") => Ok(arg.is_empty()),
-        [op, arg] if unary_op(op) => unary(op, arg, jobs),
+        [op, arg] if unary_op(op) => unary(op, arg),
         // bash: -o option is set (there are none yet).
         [op, _] if is(op, "-o") => Ok(false),
         [op, _] => Err(format!("{}: unary operator expected", op.to_string_lossy())),
@@ -68,16 +67,16 @@ fn eval(args: &[&OsStr], jobs: &Jobs) -> Result<bool> {
         [a, op, b] if is(op, "-o") => Ok(!a.is_empty() || !b.is_empty()),
         // Three and four arguments: a leading ! negates the rest (POSIX); five or more go to
         // the parser, where ! binds only to the next term.
-        [bang, a, b] if is(bang, "!") => eval(&[a, b], jobs).map(|value| !value),
+        [bang, a, b] if is(bang, "!") => eval(&[a, b]).map(|value| !value),
         [open, arg, close] if is(open, "(") && is(close, ")") => Ok(!arg.is_empty()),
         [_, op, _] => Err(format!(
             "{}: binary operator expected",
             op.to_string_lossy()
         )),
-        [bang, a, b, c] if is(bang, "!") => eval(&[a, b, c], jobs).map(|value| !value),
-        [open, a, b, close] if is(open, "(") && is(close, ")") => eval(&[a, b], jobs),
+        [bang, a, b, c] if is(bang, "!") => eval(&[a, b, c]).map(|value| !value),
+        [open, a, b, close] if is(open, "(") && is(close, ")") => eval(&[a, b]),
         _ => {
-            let mut parser = Parser { args, pos: 0, jobs };
+            let mut parser = Parser { args, pos: 0 };
             let value = parser.or()?;
             if parser.pos < args.len() {
                 return Err("too many arguments".into());
@@ -92,7 +91,6 @@ fn eval(args: &[&OsStr], jobs: &Jobs) -> Result<bool> {
 struct Parser<'a> {
     args: &'a [&'a OsStr],
     pos: usize,
-    jobs: &'a Jobs,
 }
 
 impl Parser<'_> {
@@ -159,7 +157,7 @@ impl Parser<'_> {
         }
         if unary_op(arg) && self.pos + 1 < args.len() {
             self.pos += 2;
-            return unary(arg, args[self.pos - 1], self.jobs);
+            return unary(arg, args[self.pos - 1]);
         }
         self.pos += 1;
         Ok(!arg.is_empty())
@@ -168,7 +166,7 @@ impl Parser<'_> {
 
 // The mode bits are u16 on macOS, u32 elsewhere.
 #[allow(clippy::unnecessary_cast)]
-fn unary(op: &OsStr, arg: &OsStr, jobs: &Jobs) -> Result<bool> {
+fn unary(op: &OsStr, arg: &OsStr) -> Result<bool> {
     let meta = || fs::metadata(arg).ok();
     let mode = |mask: u32| meta().is_some_and(|meta| meta.mode() & mask != 0);
     let file_type = |test: fn(&Metadata) -> bool| meta().is_some_and(|meta| test(&meta));
@@ -197,7 +195,7 @@ fn unary(op: &OsStr, arg: &OsStr, jobs: &Jobs) -> Result<bool> {
             let fd = integer(arg)?;
             i32::try_from(fd).is_ok_and(|fd| unsafe { libc::isatty(fd) } == 1)
         }
-        b"-v" => jobs.get_env_or_local_var(arg).is_some(),
+        b"-v" => crate::vars::is_set(arg),
         _ => unreachable!("not a unary operator"),
     })
 }
@@ -264,9 +262,8 @@ mod tests {
     use super::*;
 
     fn run(args: &[&str]) -> i32 {
-        let jobs = Jobs::new(false);
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        test("test", &args, &jobs)
+        test("test", &args)
     }
 
     #[test]
@@ -330,10 +327,9 @@ mod tests {
 
     #[test]
     fn brackets() {
-        let jobs = Jobs::new(false);
         let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
-        assert_eq!(test("[", &args(&["a", "=", "a", "]"]), &jobs), 0);
-        assert_eq!(test("[", &args(&["a", "=", "a"]), &jobs), 2);
-        assert_eq!(test("[", &args(&["]"]), &jobs), 1);
+        assert_eq!(test("[", &args(&["a", "=", "a", "]"])), 0);
+        assert_eq!(test("[", &args(&["a", "=", "a"])), 2);
+        assert_eq!(test("[", &args(&["]"])), 1);
     }
 }

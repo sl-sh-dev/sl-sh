@@ -6,7 +6,7 @@ use compile_state::state::SloshVm;
 use shell::platform::{FileDesc, FromFileDesc, Platform, Sys};
 use slvm::io::HeapIo;
 use slvm::{VMError, VMResult, Value};
-use std::env;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::process;
 
@@ -186,10 +186,7 @@ fn sh_str(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
 #[sl_sh_fn(fn_name = "unset-env")]
 fn unset_env(key: LooseString) -> VMResult<()> {
     sanitize(key.as_ref(), None)?;
-    unsafe {
-        env::remove_var(key.as_ref());
-    }
-    Ok(())
+    shell::vars::unset_exported(key.as_ref()).map_err(|err| VMError::new("env", err))
 }
 
 /// Usage: (set-env "NAME_OF_ENVIRONMENT_VARIABLE" "Value variable should be assigned")
@@ -204,10 +201,7 @@ fn unset_env(key: LooseString) -> VMResult<()> {
 #[sl_sh_fn(fn_name = "set-env")]
 fn set_env(key: LooseString, val: LooseString) -> VMResult<()> {
     sanitize(key.as_ref(), Some(val.as_ref()))?;
-    unsafe {
-        env::set_var(key.as_ref(), val.as_ref());
-    }
-    Ok(())
+    shell::vars::set_exported(key.as_ref(), val.as_ref()).map_err(|err| VMError::new("env", err))
 }
 
 fn sanitize(key: &str, val: Option<&str>) -> VMResult<()> {
@@ -239,7 +233,7 @@ fn sanitize(key: &str, val: Option<&str>) -> VMResult<()> {
 /// #t
 #[sl_sh_fn(fn_name = "env")]
 fn get_env(var: LooseString) -> Option<String> {
-    env::var(var.as_ref()).ok()
+    shell::vars::get_exported(OsStr::new(var.as_ref())).and_then(|value| value.into_string().ok())
 }
 
 pub fn add_shell_builtins(env: &mut SloshVm) {

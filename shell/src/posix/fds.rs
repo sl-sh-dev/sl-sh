@@ -458,8 +458,8 @@ fn here_doc(body: &str) -> Result<OwnedFd, String> {
 /// writer).  Tried in $TMPDIR (if it is an absolute path), then /tmp and /var/tmp.
 fn temp_file() -> io::Result<(OwnedFd, File)> {
     let mut dirs: Vec<OsString> = Vec::new();
-    if let Some(dir) =
-        std::env::var_os("TMPDIR").filter(|dir| dir.as_encoded_bytes().first() == Some(&b'/'))
+    if let Some(dir) = crate::vars::get(std::ffi::OsStr::new("TMPDIR"))
+        .filter(|dir| dir.as_encoded_bytes().first() == Some(&b'/'))
     {
         dirs.push(dir);
     }

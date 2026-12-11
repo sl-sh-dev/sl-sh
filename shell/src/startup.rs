@@ -5,32 +5,33 @@ use crate::jobs::Jobs;
 use crate::platform::{Platform, Sys};
 use crate::posix::exec::expand_quietly;
 use crate::signals;
+use crate::vars;
 use nix::libc;
 use nix::sys::signal::{self, SigHandler, Signal};
-use std::env;
+use std::ffi::OsStr;
 use std::path::Path;
 
 /// `$PATH` for a shell started without one (as dash: the usual places).
 pub(crate) const DEFAULT_PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Set up the environment a shell needs: `$PATH` if it is unset, and `$PWD` (an inherited one
-/// is kept if it names the current directory: it keeps symbolic links, as sh does).
-/// Exported, so the commands the shell runs get them too.  Call at startup, before any threads.
+/// Set up the variables a shell needs from its environment: `$PATH` if it is unset, and `$PWD`
+/// (an inherited one is kept if it names the current directory: it keeps symbolic links, as sh
+/// does).  Exported, so the commands the shell runs get them too.  Call at startup.
 pub fn init_env() {
-    if env::var_os("PATH").is_none() {
-        // Safety: at startup, before the shell starts threads.
-        unsafe { env::set_var("PATH", DEFAULT_PATH) };
+    let set_exported = |name: &str, value: std::ffi::OsString| {
+        let _ = vars::set(OsStr::new(name), value, true);
+    };
+    if !vars::is_set(OsStr::new("PATH")) {
+        set_exported("PATH", DEFAULT_PATH.into());
     }
     if let Some(dir) = crate::builtins::logical_pwd() {
-        // Safety: as above.
-        unsafe { env::set_var("PWD", dir) };
+        set_exported("PWD", dir.into());
     }
     // $IFS from the environment is not used (as dash and bash; a script shouldn't split words
     // as its caller chose).
-    if env::var_os("IFS").is_some() {
-        // Safety: as above.
-        unsafe { env::set_var("IFS", DEFAULT_IFS) };
+    if vars::is_set(OsStr::new("IFS")) {
+        set_exported("IFS", DEFAULT_IFS.into());
     }
 }
 
@@ -38,17 +39,12 @@ pub fn init_env() {
 pub(crate) const DEFAULT_IFS: &str = " \t\n";
 
 /// Set the shell variables a shell starts with (after init_env): $IFS and $OPTIND (POSIX 2.5.3).
-pub fn init_vars(jobs: &mut Jobs) {
-    if env::var_os("IFS").is_none() {
-        jobs.set_local_var("IFS".into(), DEFAULT_IFS.into());
+pub fn init_vars() {
+    if !vars::is_set(OsStr::new("IFS")) {
+        let _ = vars::set(OsStr::new("IFS"), DEFAULT_IFS.into(), false);
     }
-    // OPTIND starts at 1 (POSIX), even if the environment had another value.
-    if env::var_os("OPTIND").is_some() {
-        // Safety: startup, before the shell runs anything (one thread).
-        unsafe { env::set_var("OPTIND", "1") };
-    } else {
-        jobs.set_local_var("OPTIND".into(), "1".into());
-    }
+    // OPTIND starts at 1 (POSIX), even if the environment had another value (it stays exported).
+    let _ = vars::set(OsStr::new("OPTIND"), "1".into(), false);
 }
 
 /// Read the startup files of a POSIX shell, as sh does: a login shell runs `/etc/profile` then
@@ -58,7 +54,7 @@ pub fn init_vars(jobs: &mut Jobs) {
 pub fn read_startup_files(login: bool, interactive: bool, jobs: &mut Jobs) {
     if login {
         source_if_exists("/etc/profile", jobs);
-        if let Some(home) = env::var_os("HOME") {
+        if let Some(home) = vars::get(OsStr::new("HOME")) {
             let profile = Path::new(&home).join(".profile");
             source_if_exists(&profile.to_string_lossy(), jobs);
         }

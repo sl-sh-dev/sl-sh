@@ -39,7 +39,7 @@ fn main() {
     }
     shell::startup::init_env();
     let mut jobs = Jobs::new(false);
-    shell::startup::init_vars(&mut jobs);
+    shell::startup::init_vars();
     // Shell options from the command line; -o alone lists them (as bash and dash, then goes
     // on).
     for (opt, on) in &config.options {

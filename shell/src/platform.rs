@@ -2,7 +2,7 @@ mod unix;
 
 use crate::jobs::{Job, Jobs};
 pub use crate::platform::unix::*;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::io;
 
 /// Abstraction for a "platform" (for instance Unix or Windows).
@@ -56,14 +56,14 @@ pub trait Platform {
         child: &mut dyn FnMut(&mut Jobs) -> i32,
     ) -> Result<(), io::Error>;
     /// Replace this (forked) process with the program argv\[0\] (found on path, the shell's
-    /// $PATH, which needn't be exported).  Only returns if that fails, after printing the error
-    /// as sh does, with the status to exit with: 127 if it was not found, 126 if it could not
-    /// be run.
-    fn exec_argv(argv: &[OsString], path: Option<&OsStr>) -> i32;
+    /// $PATH, which needn't be exported), with env (`NAME=value` entries) as its environment.
+    /// Only returns if that fails, after printing the error as sh does, with the status to
+    /// exit with: 127 if it was not found, 126 if it could not be run.
+    fn exec_argv(argv: &[OsString], path: Option<&OsStr>, env: &[CString]) -> i32;
     /// The exec built-in: replace the shell itself with argv\[0\], with the signals its
     /// children get.  Only returns if that fails (as exec_argv), with the shell's signals as
     /// they were.
-    fn exec_shell(argv: &[OsString], path: Option<&OsStr>) -> i32;
+    fn exec_shell(argv: &[OsString], path: Option<&OsStr>, env: &[CString]) -> i32;
     /// The lowest address of the calling thread's stack (it grows down to there), or 0 if
     /// unknown (see crate::stack).
     fn stack_lowest_address() -> usize;

@@ -1,5 +1,5 @@
-//! The shell's state: the job table, variables, functions, aliases, options and what is
-//! running.
+//! The shell's state: the job table, functions, aliases, options and what is running.  (The
+//! variables are in crate::vars.)
 
 use crate::builtins::sh_quote;
 pub use crate::job_table::Job;
@@ -7,8 +7,7 @@ pub(crate) use crate::job_table::{JobStatus, JobTable};
 use crate::options::{Opt, Options};
 use crate::platform::{Pid, Platform, STDIN_FILENO, Sys, TermSettings};
 use crate::posix::ast::Command;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::rc::Rc;
 
@@ -24,7 +23,6 @@ pub struct Jobs {
     term_settings: Option<TermSettings>,
     /// Alias name to its text (substituted as text when a command is parsed).
     alias: HashMap<String, String>,
-    local_vars: HashMap<OsString, OsString>,
     last_background_pid: Option<Pid>,
     /// `$?`
     last_status: i32,
@@ -56,11 +54,6 @@ pub struct Jobs {
     stopped_warned_before: bool,
     /// How many `.` (source) files are running (`return` leaves one).
     sourcing: usize,
-    /// Variables made readonly.
-    readonly: HashSet<OsString>,
-    /// Exported but unset variables (`export x` of an unset x, or a `local` without a value of
-    /// an exported one): setting one exports it.
-    export_when_set: HashSet<OsString>,
     /// Function calls, `.` and `eval` running (see MAX_NESTING).
     nesting: usize,
     /// getopts' place: the OPTIND it last set and the char in that argument it is at (0 to
@@ -80,16 +73,13 @@ pub struct Jobs {
     traps: crate::traps::Traps,
 }
 
-/// A variable's value before a function's `local` (or an assignment in front of a function
-/// call) changed it: its shell value and its environment value.
+/// A variable as it was before a function's `local` (or an assignment in front of a function
+/// call or a special built-in) changed it.
 #[derive(Clone, Debug)]
 pub(crate) struct SavedVar {
     pub(crate) name: OsString,
-    pub(crate) local: Option<OsString>,
-    pub(crate) env: Option<OsString>,
-    pub(crate) readonly: bool,
-    /// Waiting to be exported when set (see Jobs::export_when_set).
-    pub(crate) export_when_set: bool,
+    /// None: the shell had never heard of it.
+    pub(crate) var: Option<crate::vars::Var>,
     /// For OPTIND: getopts' place, which goes with it.
     pub(crate) getopts: Option<(usize, usize)>,
 }
@@ -115,16 +105,11 @@ pub(crate) enum Jump {
     Abort,
 }
 
-/// $PPID: the shell's parent (a subshell's is the same, as sh).  A shell variable, unless the
-/// environment has one: that is set to it (the environment's value would win).
-fn parent_pid_var() -> HashMap<OsString, OsString> {
+/// Set $PPID: the shell's parent (a subshell's is the same, as sh).  A shell variable, unless
+/// the environment had one (that stays exported).
+fn set_parent_pid_var() {
     let ppid = std::os::unix::process::parent_id().to_string();
-    if std::env::var_os("PPID").is_some() {
-        // Safety: at startup, before the shell starts threads.
-        unsafe { std::env::set_var("PPID", &ppid) };
-        return HashMap::new();
-    }
-    HashMap::from([(OsString::from("PPID"), OsString::from(ppid))])
+    let _ = crate::vars::set(OsStr::new("PPID"), ppid.into(), false);
 }
 
 impl Jobs {
@@ -133,6 +118,7 @@ impl Jobs {
     /// terminal, as in sh.
     pub fn new(interactive: bool) -> Self {
         let shell_pid = Sys::getpid();
+        set_parent_pid_var();
         let term_settings = if interactive {
             Sys::get_term_settings(STDIN_FILENO).ok()
         } else {
@@ -145,7 +131,6 @@ impl Jobs {
             job_control: interactive,
             term_settings,
             alias: HashMap::new(),
-            local_vars: parent_pid_var(),
             last_background_pid: None,
             last_status: 0,
             arg0: crate::shell_arg0(),
@@ -162,8 +147,6 @@ impl Jobs {
             stopped_warned: false,
             stopped_warned_before: false,
             sourcing: 0,
-            readonly: HashSet::new(),
-            export_when_set: HashSet::new(),
             nesting: 0,
             getopts: (1, 0),
             aborted: false,
@@ -258,34 +241,6 @@ impl Jobs {
         true
     }
 
-    /// Is the variable readonly?
-    pub(crate) fn is_readonly(&self, name: &OsStr) -> bool {
-        self.readonly.contains(name)
-    }
-
-    /// Make a variable readonly (or not, when a function's local one goes).
-    pub(crate) fn set_readonly(&mut self, name: OsString, readonly: bool) {
-        if readonly {
-            self.readonly.insert(name);
-        } else {
-            self.readonly.remove(&name);
-        }
-    }
-
-    /// Mark (or unmark) a variable to be exported the next time it is set.
-    pub(crate) fn set_export_when_set(&mut self, name: OsString, export: bool) {
-        if export {
-            self.export_when_set.insert(name);
-        } else {
-            self.export_when_set.remove(&name);
-        }
-    }
-
-    /// Is the variable waiting to be exported when set?
-    pub(crate) fn export_when_set(&self, name: &OsStr) -> bool {
-        self.export_when_set.contains(name)
-    }
-
     /// Go one level deeper (see MAX_NESTING): false (after an error message) if that is too
     /// deep.  Each true must be matched by leave().
     pub(crate) fn enter(&mut self, what: &str) -> bool {
@@ -322,13 +277,6 @@ impl Jobs {
         self.nesting = self.nesting.saturating_sub(1);
     }
 
-    /// The readonly variables, sorted.
-    pub(crate) fn readonly_names(&self) -> Vec<&OsString> {
-        let mut names: Vec<_> = self.readonly.iter().collect();
-        names.sort();
-        names
-    }
-
     /// getopts' place (see the field).
     pub(crate) fn getopts_place(&self) -> (usize, usize) {
         self.getopts
@@ -359,11 +307,6 @@ impl Jobs {
         {
             *var = saved;
         }
-    }
-
-    /// The variables waiting to be exported when set.
-    pub(crate) fn export_when_set_names(&self) -> impl Iterator<Item = &OsString> {
-        self.export_when_set.iter()
     }
 
     /// How many `.` files are running.
@@ -710,11 +653,13 @@ impl Jobs {
     }
 
     /// The shell is about to fork a subshell: bring the jobs' statuses up to date first, so
-    /// `$(jobs)` in it shows what is running now.
+    /// `$(jobs)` in it shows what is running now.  And build the environment for exec here
+    /// (if a variable changed it), so it is kept for the next child.
     pub(crate) fn before_fork(&mut self) {
         if self.table.any_unfinished() {
             self.update_jobs();
         }
+        crate::vars::environment();
     }
 
     /// After a foreground job under job control: the terminal back to the shell.  As bash,
@@ -823,38 +768,6 @@ impl Jobs {
         names.sort();
         for name in names {
             self.print_alias(name);
-        }
-    }
-
-    /// The shell (unexported) variables.
-    pub(crate) fn local_vars(&self) -> impl Iterator<Item = (&OsString, &OsString)> {
-        self.local_vars.iter()
-    }
-
-    /// Set a local var into key.
-    /// Will overwrite an existing value.
-    pub(crate) fn set_local_var(&mut self, key: OsString, val: OsString) {
-        self.local_vars.insert(key, val);
-    }
-
-    /// Get the local var key or None if does not exist.
-    pub(crate) fn get_local_var(&self, key: &OsStr) -> Option<&OsStr> {
-        self.local_vars.get(key).map(|s| s as &OsStr)
-    }
-
-    /// Remove the local var key.
-    /// If key exists returns the removed value.
-    pub(crate) fn remove_local_var(&mut self, key: &OsStr) -> Option<OsString> {
-        self.local_vars.remove(key)
-    }
-
-    /// First tries to fin key in the environment then checks local variable and returns None if
-    /// not found.
-    pub(crate) fn get_env_or_local_var(&self, key: &OsStr) -> Option<OsString> {
-        if let Some(val) = env::var_os(key) {
-            Some(val)
-        } else {
-            self.get_local_var(key).map(|val| val.to_os_string())
         }
     }
 }

@@ -1,6 +1,5 @@
 extern crate sl_liner;
 
-use std::env;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
@@ -128,7 +127,7 @@ pub fn debug(env: &mut SloshVm) {
 }
 
 pub fn get_temp_file_path(filename: &str) -> PathBuf {
-    let temp_dir = env::temp_dir();
+    let temp_dir = shell::vars::temp_dir();
     //let temp_dir = PathBuf::from("/tmp/");
     temp_dir.join(filename)
 }

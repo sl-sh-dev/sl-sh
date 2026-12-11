@@ -1,4 +1,4 @@
-use std::ffi::{CString, OsStr, OsString, c_char};
+use std::ffi::{CStr, CString, OsStr, OsString, c_char};
 use std::fmt::{Display, Formatter};
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
@@ -234,7 +234,7 @@ impl Platform for Sys {
         Ok(())
     }
 
-    fn exec_argv(argv: &[OsString], path: Option<&OsStr>) -> i32 {
+    fn exec_argv(argv: &[OsString], path: Option<&OsStr>, env: &[CString]) -> i32 {
         let Some(program) = argv.first() else {
             return 0;
         };
@@ -248,12 +248,18 @@ impl Platform for Sys {
             );
             return 126;
         }
-        let mut ptrs: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
-        ptrs.push(ptr::null());
+        // (The arrays point into args, env and file, which outlive them.)
+        fn pointers<'a>(strings: impl Iterator<Item = &'a CStr>) -> Vec<*const c_char> {
+            let mut pointers: Vec<*const c_char> = strings.map(CStr::as_ptr).collect();
+            pointers.push(ptr::null());
+            pointers
+        }
+        let argp = pointers(args.iter().map(CString::as_c_str));
+        let envp = pointers(env.iter().map(CString::as_c_str));
         // The program is looked for on the shell's PATH (path), which can differ from the
         // environment's that execvp would search (not exported, or unset: then only a name
         // with a `/` runs, as sh).  As execvp: the first executable file, else the first file
-        // (which then fails, Permission denied).  execvp still runs a file without #! with sh.
+        // (which then fails, Permission denied).
         let name = program.to_string_lossy();
         let not_found = || {
             let err = io::Error::from_raw_os_error(libc::ENOENT);
@@ -292,8 +298,17 @@ impl Platform for Sys {
         if ignore_chld {
             let _ = unsafe { signal::signal(Signal::SIGCHLD, SigHandler::SigIgn) };
         }
-        unsafe { libc::execvp(file.as_ptr(), ptrs.as_ptr()) };
-        let err = io::Error::last_os_error();
+        unsafe { libc::execve(file.as_ptr(), argp.as_ptr(), envp.as_ptr()) };
+        let mut err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOEXEC) {
+            // Not a binary or a #! script: sh runs it (as execvp does, and POSIX says).
+            let shell_args = [c"sh", file.as_c_str()]
+                .into_iter()
+                .chain(args.iter().skip(1).map(CString::as_c_str));
+            let shell_argp = pointers(shell_args);
+            unsafe { libc::execve(c"/bin/sh".as_ptr(), shell_argp.as_ptr(), envp.as_ptr()) };
+            err = io::Error::last_os_error();
+        }
         if ignore_chld {
             let _ = unsafe { signal::signal(Signal::SIGCHLD, SigHandler::SigDfl) };
         }
@@ -311,7 +326,7 @@ impl Platform for Sys {
         stack::lowest_address()
     }
 
-    fn exec_shell(argv: &[OsString], path: Option<&OsStr>) -> i32 {
+    fn exec_shell(argv: &[OsString], path: Option<&OsStr>, env: &[CString]) -> i32 {
         let mut old = Vec::new();
         let sigs = crate::signals::CHILD_SIGNALS
             .iter()
@@ -323,7 +338,7 @@ impl Platform for Sys {
             }
         }
         reset_child_signals();
-        let status = Self::exec_argv(argv, path);
+        let status = Self::exec_argv(argv, path, env);
         for (sig, action) in old {
             unsafe { libc::sigaction(sig, &action, ptr::null_mut()) };
         }

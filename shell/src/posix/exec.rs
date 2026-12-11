@@ -456,8 +456,8 @@ fn abort_if_deep(jobs: &mut Jobs) {
 }
 
 /// The shell's $PATH (exported or not).
-pub(crate) fn shell_path(jobs: &Jobs) -> Option<OsString> {
-    jobs.get_env_or_local_var(OsStr::new("PATH"))
+pub(crate) fn shell_path() -> Option<OsString> {
+    crate::vars::get(OsStr::new("PATH"))
 }
 
 /// `. file [args]`: run a file's commands in this shell.  A name without a `/` is looked for
@@ -467,7 +467,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
     let path = if name.contains('/') {
         Some(std::path::PathBuf::from(name))
     } else {
-        shell_path(jobs)
+        shell_path()
             .iter()
             .flat_map(env::split_paths)
             .map(|dir| dir.join(name))
@@ -931,7 +931,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::BUILTIN_NAMES.contains(&&*name) {
         run_builtin_here(argv, assigns, &command.redirects, jobs, no_functions)
-    } else if !assigns_writable(assigns, jobs) {
+    } else if !assigns_writable(assigns) {
         // Checked here, not in the child, so the error can end the script.
         assign_error(jobs);
         1
@@ -946,11 +946,21 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         let mut values = Vec::new();
         let mut old_vars = Vec::new();
         let mut failed = None;
+        let mut set_failed = false;
         for assign in assigns {
             match expand_text(&assign.value, jobs) {
                 Ok(value) => {
                     old_vars.push(builtins::save_var(jobs, &assign.name));
-                    builtins::set_exported(jobs, assign.name.clone().into(), value.clone().into());
+                    // (Says why if it can't be set.)
+                    let status = builtins::set_exported(
+                        jobs,
+                        assign.name.clone().into(),
+                        value.clone().into(),
+                    );
+                    if status != 0 {
+                        set_failed = true;
+                        break;
+                    }
                     values.push(value);
                 }
                 Err(err) => {
@@ -963,13 +973,17 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         // `x=1 y=$((x=5)) cmd` gives cmd x=5, as in sh).
         if failed.is_none() {
             for (assign, value) in assigns.iter().zip(values.iter_mut()) {
-                if let Some(now) = jobs.get_env_or_local_var(OsStr::new(&assign.name)) {
+                if let Some(now) = crate::vars::get(OsStr::new(&assign.name)) {
                     *value = now.to_string_lossy().into_owned();
                 }
             }
         }
         for var in old_vars.into_iter().rev() {
             builtins::restore_var(jobs, var);
+        }
+        if set_failed {
+            assign_error(jobs);
+            return 1;
         }
         if let Some(err) = failed {
             return expansion_failed(err.to_string(), jobs);
@@ -1129,7 +1143,7 @@ fn exec_builtin(
         return redirect_failed(err, jobs);
     }
     let _ = io::stdout().flush();
-    let status = Sys::exec_shell(args, shell_path(jobs).as_deref());
+    let status = Sys::exec_shell(args, shell_path().as_deref(), &crate::vars::environment());
     if !jobs.interactive() {
         std::process::exit(status);
     }
@@ -1539,13 +1553,11 @@ fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, Strin
     Ok(status)
 }
 
-/// In a forked child: set the assignments in the environment, redirect, then run a built-in or
-/// exec the program.
 /// Can the variables of a command's assignments be set (none is readonly)?  Says which can't.
-fn assigns_writable(assigns: &[Assign], jobs: &Jobs) -> bool {
+fn assigns_writable(assigns: &[Assign]) -> bool {
     assigns
         .iter()
-        .all(|assign| builtins::writable(jobs, OsStr::new(&assign.name)))
+        .all(|assign| builtins::writable(OsStr::new(&assign.name)))
 }
 
 /// An assignment before a command failed (a readonly variable): a non-interactive shell exits
@@ -1573,10 +1585,12 @@ fn exec_simple(
             None => expand_text(&assign.value, jobs),
         };
         match value {
-            Ok(_) if !builtins::writable(jobs, assign.name.as_ref()) => return 1,
             Ok(value) => {
                 trace_assign(&assign.name, &value, jobs);
-                unsafe { env::set_var(&assign.name, value) }
+                // (Says why if it can't be: readonly.)
+                if builtins::set_exported(jobs, assign.name.clone().into(), value.into()) != 0 {
+                    return 1;
+                }
             }
             Err(err) => return report(err),
         }
@@ -1612,7 +1626,7 @@ fn exec_simple(
         if argv.first().is_some_and(|word| word == "--") {
             argv = &argv[1..];
         }
-        return Sys::exec_argv(argv, shell_path(jobs).as_deref());
+        return Sys::exec_argv(argv, shell_path().as_deref(), &crate::vars::environment());
     }
     if argv.is_empty() {
         return jobs.take_subst_status().unwrap_or(0);
@@ -1628,9 +1642,9 @@ fn exec_simple(
     }
     if in_shell {
         // The shell's own signal actions (traps, an ignored SIGINT) aren't the program's.
-        Sys::exec_shell(argv, shell_path(jobs).as_deref())
+        Sys::exec_shell(argv, shell_path().as_deref(), &crate::vars::environment())
     } else {
-        Sys::exec_argv(argv, shell_path(jobs).as_deref())
+        Sys::exec_argv(argv, shell_path().as_deref(), &crate::vars::environment())
     }
 }
 
@@ -1820,6 +1834,8 @@ pub(crate) fn capture(program: &Program, jobs: &mut Jobs) -> String {
         }
     };
     jobs.set_subst_status(status);
+    // A NUL byte can't be in a variable or an argument: dropped, as dash and bash do.
+    output.retain(|&byte| byte != 0);
     String::from_utf8_lossy(&output).into_owned()
 }
 

@@ -39,6 +39,7 @@ mod stack;
 pub mod startup;
 mod test_builtin;
 pub mod traps;
+pub mod vars;
 
 /// The shell's argv\[0\] as it was started (`$0` of `sh -c` without a name, or of a script
 /// read from stdin): `/bin/sh`, `-sh` ...

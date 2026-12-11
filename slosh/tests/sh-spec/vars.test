@@ -105,3 +105,45 @@ a=$PPID
 child
 same
 not-env
+
+#### a NUL byte from a command substitution is dropped
+x=$(printf 'a\0b') env | grep '^x='
+echo "status $?"
+y=$(printf 'c\0d')
+echo "$y"
+## stdout:
+x=ab
+status 0
+cd
+
+#### a program gets the exported variables only, and an assignment just for it
+a=1
+export b=2
+c=3 env | grep -E '^(a|b|c)=' | sort
+env | grep -c '^c='
+unset b
+b=4
+env | grep -c '^b=' || :
+## stdout:
+b=2
+c=3
+0
+0
+
+#### export -p lists set and unset exported names together, sorted
+export spec_b spec_a=1 spec_c=2
+export -p | grep ' spec_'
+## stdout:
+export spec_a='1'
+export spec_b
+export spec_c='2'
+## skip: bash
+
+#### a program without #! is run by sh
+printf 'echo "no #! $0 $1"\n' > noshebang
+chmod +x noshebang
+./noshebang one
+echo "status $?"
+## stdout:
+no #! ./noshebang one
+status 0
