@@ -1,0 +1,388 @@
+//! The job-control built-ins: fg, bg, jobs, wait and kill.
+
+use super::{builtin_error, builtin_warning};
+use crate::jobs::{JobStatus, Jobs};
+use crate::platform::{Platform, Sys};
+use nix::libc;
+use std::ffi::OsString;
+
+/// Turn the arguments into strings (job specs and options are always text).
+fn lossy_args(args: Vec<OsString>) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect()
+}
+
+/// fg [job], as in bash: continue the job (the current one by default) in the foreground and
+/// wait for it.  Returns its exit status.
+pub(super) fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    if !jobs.job_control() {
+        builtin_error("fg", "no job control");
+        return 1;
+    }
+    let args = lossy_args(args);
+    let spec = match args.as_slice() {
+        [] => "%+",
+        [spec] => spec.as_str(),
+        _ => {
+            builtin_error("fg", "too many arguments");
+            return 2;
+        }
+    };
+    jobs.update_jobs();
+    let id = match jobs.job_table().find_own(spec) {
+        Ok(id) => id,
+        Err(err) => {
+            builtin_error("fg", err);
+            return 1;
+        }
+    };
+    let Some(mut job) = jobs.take_job(id) else {
+        builtin_error("fg", format!("{spec}: no such job"));
+        return 1;
+    };
+    if job.all_finished() {
+        // It ended before it could be brought back.
+        return job.exit_status();
+    }
+    outln!("{}", job.command());
+    let status = match Sys::foreground_job(&mut job) {
+        Ok(status) => {
+            jobs.terminal_back(&job);
+            job.report_killed();
+            if job.killed_by(libc::SIGINT) {
+                crate::signals::note_interrupt();
+                crate::run::interrupt_script(jobs);
+            }
+            status
+        }
+        Err(err) => {
+            builtin_error("fg", crate::error_reason(&err));
+            jobs.restore_terminal();
+            jobs.push_job(job);
+            return 1;
+        }
+    };
+    if job.status() == JobStatus::Stopped {
+        let id = jobs.push_job(job);
+        errln!();
+        jobs.report_job(id);
+    }
+    status
+}
+
+/// bg [job...], as in bash: continue stopped jobs (the current one by default) in the
+/// background.
+pub(super) fn bg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    if !jobs.job_control() {
+        builtin_error("bg", "no job control");
+        return 1;
+    }
+    let mut specs = lossy_args(args);
+    if specs.is_empty() {
+        specs.push("%+".to_string());
+    }
+    jobs.update_jobs();
+    let mut status = 0;
+    for spec in specs {
+        let id = match jobs.job_table().find_own(&spec) {
+            Ok(id) => id,
+            Err(err) => {
+                builtin_error("bg", err);
+                status = 1;
+                continue;
+            }
+        };
+        let Some(job) = jobs.get_job_mut(id) else {
+            continue;
+        };
+        if job.status() == JobStatus::Running {
+            builtin_error("bg", format!("job {id} already in background"));
+            continue;
+        }
+        if let Err(err) = Sys::background_job(job) {
+            builtin_error("bg", crate::error_reason(&err));
+            status = 1;
+            continue;
+        }
+        let command = job.command();
+        outln!("[{id}]+ {command} &");
+    }
+    status
+}
+
+/// jobs [-lp] [job...], as in bash: list the jobs.
+pub(super) fn jobs_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    let mut long = false;
+    let mut pids_only = false;
+    let mut specs = Vec::new();
+    for arg in lossy_args(args) {
+        match arg.strip_prefix('-') {
+            Some(opts) if !opts.is_empty() && specs.is_empty() => {
+                for opt in opts.chars() {
+                    match opt {
+                        'l' => long = true,
+                        'p' => pids_only = true,
+                        _ => {
+                            builtin_error("jobs", format!("-{opt}: invalid option"));
+                            errln!("jobs: usage: jobs [-lp] [jobspec ...]");
+                            return 2;
+                        }
+                    }
+                }
+            }
+            _ => specs.push(arg),
+        }
+    }
+    jobs.update_jobs();
+    let mut status = 0;
+    let ids = if specs.is_empty() {
+        jobs.job_ids()
+    } else {
+        let mut ids = Vec::new();
+        for spec in specs {
+            match jobs.job_table().find(&spec) {
+                Ok(id) => ids.push(id),
+                Err(err) => {
+                    builtin_error("jobs", err);
+                    status = 1;
+                }
+            }
+        }
+        ids
+    };
+    jobs.print_jobs(&ids, long, pids_only);
+    status
+}
+
+/// wait [pid|job...], as in sh: wait for the given jobs (every job by default).  Returns the
+/// status of the last one waited for (0 with no arguments), 127 for an unknown pid or job, or
+/// 130 if interrupted.
+pub(super) fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    jobs.update_jobs();
+    let args = lossy_args(args);
+    let mut status = 0;
+    // (A job number, or the status of a pid whose job already left the list.)
+    let mut targets: Vec<Result<u32, i32>> = Vec::new();
+    if args.is_empty() {
+        targets = jobs.job_table().own_ids().into_iter().map(Ok).collect();
+    }
+    for arg in &args {
+        let target = if arg.starts_with('%') {
+            jobs.job_table().find_own(arg).map(Ok)
+        } else {
+            match arg.parse::<i32>() {
+                Ok(pid) => {
+                    let pid = Sys::pid_from_raw(pid);
+                    let table = jobs.job_table_mut();
+                    match table.job_for_pid(pid) {
+                        Some(id) => Ok(Ok(id)),
+                        None => table
+                            .take_finished_status(pid)
+                            .map(Err)
+                            .ok_or_else(|| format!("pid {pid} is not a child of this shell")),
+                    }
+                }
+                Err(_) => Err(format!("`{arg}': not a pid or valid job spec")),
+            }
+        };
+        match target {
+            Ok(target) => targets.push(target),
+            Err(err) => {
+                builtin_error("wait", err);
+                status = 127;
+            }
+        }
+    }
+    for target in targets {
+        let id = match target {
+            Ok(id) => id,
+            Err(finished) => {
+                status = finished;
+                continue;
+            }
+        };
+        let Some(mut job) = jobs.take_job(id) else {
+            continue;
+        };
+        if job.all_finished() {
+            status = job.exit_status();
+            continue;
+        }
+        if job.status() == JobStatus::Stopped {
+            // It would never end (until continued): don't wait, as bash.  (Its stop was
+            // already reported, so waitpid wouldn't see it again.)
+            builtin_warning("wait", format!("job {id} stopped"));
+            status = 128 + job.stop_signal();
+            jobs.push_job(job);
+            continue;
+        }
+        match Sys::wait_job_interruptible(&mut job) {
+            Some(job_status) => {
+                status = job_status;
+                if job.status() == JobStatus::Stopped {
+                    jobs.push_job(job);
+                }
+            }
+            None => {
+                jobs.push_job(job);
+                // A trapped signal: wait returns 128 plus it, and its trap runs (after wait).
+                if let Some(sig) = crate::signals::pending_trap()
+                    && sig != libc::SIGINT
+                {
+                    return 128 + sig;
+                }
+                // Interrupted (SIGINT); the job keeps running, and the shell stops what it
+                // is running (a loop, the rest of the line).
+                crate::signals::note_interrupt();
+                return 130;
+            }
+        }
+    }
+    if args.is_empty() { 0 } else { status }
+}
+
+/// Print the signal names for `kill -l`, as bash does (` 1) SIGHUP` in columns).
+pub(crate) fn print_signal_names() {
+    let names = Sys::signal_names();
+    for row in names.chunks(5) {
+        let line: Vec<String> = row
+            .iter()
+            .map(|(num, name)| format!("{num:>2}) SIG{name:<10}"))
+            .collect();
+        outln!("{}", line.join("\t").trim_end());
+    }
+}
+
+/// kill [-s SIG | -n NUM | -SIG] pid|job...  or  kill -l [status], as in bash.  A job is
+/// signalled as a whole (its process group); a stopped job is also continued so it gets the
+/// signal.
+pub(super) fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    const USAGE: &str = "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]";
+    let args = lossy_args(args);
+    let mut signal = Sys::signal_number("TERM").unwrap_or(15);
+    let mut rest = args.as_slice();
+    match rest {
+        [] => {
+            errln!("{USAGE}");
+            return 2;
+        }
+        [opt, more @ ..] if opt == "-l" || opt == "-L" => {
+            if more.is_empty() {
+                print_signal_names();
+                return 0;
+            }
+            let mut status = 0;
+            for spec in more {
+                // A number is a signal number or an exit status (128 + signal).
+                let num = spec
+                    .parse::<i32>()
+                    .map(|n| if n > 128 { n - 128 } else { n });
+                match num {
+                    // 0 is the EXIT condition (as bash and yash).
+                    Ok(0) => outln!("EXIT"),
+                    Ok(num) => match Sys::signal_names().iter().find(|(n, _)| *n == num) {
+                        Some((_, name)) => outln!("{name}"),
+                        None => {
+                            builtin_error("kill", format!("{spec}: invalid signal specification"));
+                            status = 1;
+                        }
+                    },
+                    Err(_) => match Sys::signal_number(spec) {
+                        Some(num) => outln!("{num}"),
+                        None => {
+                            builtin_error("kill", format!("{spec}: invalid signal specification"));
+                            status = 1;
+                        }
+                    },
+                }
+            }
+            return status;
+        }
+        [opt, sig, more @ ..] if opt == "-s" || opt == "-n" => {
+            match Sys::signal_number(sig) {
+                Some(num) => signal = num,
+                None => {
+                    builtin_error("kill", format!("{sig}: invalid signal specification"));
+                    return 1;
+                }
+            }
+            rest = more;
+        }
+        [opt, more @ ..] if opt == "--" => rest = more,
+        // -9 and -KILL are signals (a negative pid, a process group, needs -- first).
+        [opt, more @ ..] if opt.len() > 1 && opt.starts_with('-') => {
+            match Sys::signal_number(&opt[1..]) {
+                Some(num) => signal = num,
+                None => {
+                    builtin_error(
+                        "kill",
+                        format!("{}: invalid signal specification", &opt[1..]),
+                    );
+                    return 1;
+                }
+            }
+            rest = more;
+        }
+        _ => {}
+    }
+    if let [opt, more @ ..] = rest
+        && opt == "--"
+    {
+        rest = more;
+    }
+    if rest.is_empty() {
+        errln!("{USAGE}");
+        return 2;
+    }
+    let cont = Sys::signal_number("CONT").unwrap_or(0);
+    // A stopped job is continued after TERM or HUP (as bash), so it can act on them; not after
+    // others (kill -STOP %1 on a stopped job leaves it stopped).
+    let wakes = [
+        Sys::signal_number("TERM").unwrap_or(0),
+        Sys::signal_number("HUP").unwrap_or(0),
+    ];
+    let mut status = 0;
+    for target in rest {
+        let result = if target.starts_with('%') {
+            jobs.update_jobs();
+            match jobs.job_table().find_own(target) {
+                Ok(id) => match jobs.get_job_mut(id) {
+                    Some(job) => {
+                        let stopped = job.status() == JobStatus::Stopped && wakes.contains(&signal);
+                        let pids: Vec<i32> = if job.interactive() {
+                            vec![-i32::from(job.pgid())]
+                        } else {
+                            job.pids()
+                                .iter()
+                                .filter(|proc| !proc.finished())
+                                .map(|proc| i32::from(proc.pid()))
+                                .collect()
+                        };
+                        let mut result = Ok(());
+                        for pid in pids {
+                            result = result.and(Sys::send_signal(pid, signal));
+                            if stopped {
+                                let _ = Sys::send_signal(pid, cont);
+                            }
+                        }
+                        result.map_err(|err| format!("{target}: {}", crate::error_reason(&err)))
+                    }
+                    None => Err(format!("{target}: no such job")),
+                },
+                Err(err) => Err(err),
+            }
+        } else {
+            match target.parse::<i32>() {
+                Ok(pid) => Sys::send_signal(pid, signal)
+                    .map_err(|err| format!("({pid}) - {}", crate::error_reason(&err))),
+                Err(_) => Err(format!("`{target}': not a pid or valid job spec")),
+            }
+        };
+        if let Err(err) = result {
+            builtin_error("kill", err);
+            status = 1;
+        }
+    }
+    status
+}

@@ -929,7 +929,7 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         exec_builtin(&argv[1..], words, assigns, redirects, jobs, no_functions)
     } else if let Some(function) = jobs.function(&name).filter(|_| !no_functions) {
         call_function(&function, argv, assigns, &command.redirects, jobs)
-    } else if builtins::BUILTIN_NAMES.contains(&&*name) {
+    } else if builtins::is_builtin(&name) {
         run_builtin_here(argv, assigns, &command.redirects, jobs, no_functions)
     } else if !assigns_writable(assigns) {
         // Checked here, not in the child, so the error can end the script.
@@ -1060,9 +1060,7 @@ fn command_prefix(argv: &[OsString]) -> (usize, bool, bool) {
             Some(word) if word == "builtin" => {
                 let at = skip + 1 + usize::from(argv.get(skip + 1).is_some_and(|w| w == "--"));
                 match argv.get(at) {
-                    Some(name) if builtins::BUILTIN_NAMES.contains(&&*name.to_string_lossy()) => {
-                        skip = at
-                    }
+                    Some(name) if builtins::is_builtin(&name.to_string_lossy()) => skip = at,
                     _ => break,
                 }
             }
@@ -1362,7 +1360,7 @@ fn run_for(
 /// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
 /// redefined, and trying ends a script.
 fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i32, String> {
-    if builtins::POSIX_SPECIAL_BUILTINS.contains(&name) {
+    if builtins::is_special(name) {
         if !jobs.interactive() {
             jobs.set_jump(Some(Jump::Abort));
         }
@@ -1613,7 +1611,7 @@ fn exec_simple(
     if standard
         && let Some(name) = argv.first().map(|name| name.to_string_lossy())
         && !name.contains('/')
-        && !builtins::BUILTIN_NAMES.contains(&&*name)
+        && !builtins::is_builtin(&name)
         && let Some(path) = builtins::find_standard(&name)
     {
         resolved = std::iter::once(path.into_os_string())
@@ -1659,7 +1657,7 @@ fn run_builtin_here(
 ) -> i32 {
     // `command` takes a special built-in's special properties away (POSIX 2.14).
     let name = argv[0].to_string_lossy();
-    let special = !after_command && builtins::POSIX_SPECIAL_BUILTINS.contains(&&*name);
+    let special = !after_command && builtins::is_special(&name);
     let mut old_vars = Vec::new();
     let saved = Saved::new();
     let mut assign_failed = false;
