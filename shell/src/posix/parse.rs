@@ -51,17 +51,18 @@ thread_local! {
 /// nothing pending): see LineByLine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Boundary {
-    /// In a compound command: the text that starts one where the parse is the same (its list,
-    /// or before a case pattern).  Empty in (...) and $(...), which are not told apart.
-    In(&'static str),
-    /// After a `&&`, `||` or `|` at the end of a line, in the text's own list (not in a
-    /// compound command).
-    Operator,
+    /// In (...) or $(...): the text after it is parsed by itself.
+    Parens,
+    /// The text after it parses as it does after start: text that opens the compound command
+    /// the parse was in (nested), or not (the text's own list), and ends where the parse ran
+    /// out (`if \:; then`, `case _ in _)`, `while \: &&`, `\: |`).  Its words are quoted, so
+    /// that no alias can stand for them.
+    After { start: &'static str, nested: bool },
 }
 
-/// Where a parse ran out at a boundary: of what kind, how many lists the compound command it
-/// is in is in (1: in no compound command), and whether that is the first command line's own
-/// list (not one inside a compound command or `$(...)`), where a newline ends the line.
+/// Where a parse ran out at a boundary: of what kind, how many lists the list it ran out in is
+/// in (0: the text's own list), and whether that is in the first command line's own list,
+/// where a newline after it ends the line (see LineByLine).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark {
     boundary: Boundary,
@@ -70,11 +71,13 @@ pub(crate) struct Mark {
 }
 
 impl Boundary {
-    /// The boundary in the list that ends with one of ends (see Parser::program), with
-    /// commands in it or not (a list that must have one is an error without).  The words in
-    /// the text are quoted, so that no alias can stand for them.
-    fn of_list(ends: &[&str], empty: bool) -> Boundary {
-        Boundary::In(match (ends, empty) {
+    /// The boundary where a command could start in the list that ends with close or one of
+    /// ends (see Parser::program), with commands in it or not (a list that must have one is an
+    /// error without).  None for the text's own list.
+    fn in_list(close: Option<char>, ends: &[&str], empty: bool) -> Option<Boundary> {
+        let start = match (ends, empty) {
+            _ if close.is_some() => return Some(Boundary::Parens),
+            ([], _) => return None,
             (["}"], true) => "{\n",
             (["}"], false) => "{ \\:\n",
             (["then"], true) => "if\n",
@@ -88,7 +91,41 @@ impl Boundary {
             (["done"], true) => "while \\:; do\n",
             (["done"], false) => "while \\:; do \\:\n",
             (["esac", ";;"], _) => "case _ in _)\n",
-            _ => "",
+            _ => return Some(Boundary::Parens),
+        };
+        Some(Boundary::After {
+            start,
+            nested: true,
+        })
+    }
+
+    /// The boundary after an `&&` or `||` (or a `|`, if pipe) at the end of a line, in the list
+    /// that ends with close or one of ends.  None in (...) and $(...): what follows the `)`
+    /// is not commands.
+    fn after_operator(close: Option<char>, ends: &[&str], pipe: bool) -> Option<Boundary> {
+        let start = match (ends, pipe) {
+            _ if close.is_some() => return None,
+            ([], false) => "\\: &&\n",
+            ([], true) => "\\: |\n",
+            (["}"], false) => "{ \\: &&\n",
+            (["}"], true) => "{ \\: |\n",
+            (["then"], false) => "if \\: &&\n",
+            (["then"], true) => "if \\: |\n",
+            (["elif", "else", "fi"], false) => "if \\:; then \\: &&\n",
+            (["elif", "else", "fi"], true) => "if \\:; then \\: |\n",
+            (["fi"], false) => "if \\:; then \\:; else \\: &&\n",
+            (["fi"], true) => "if \\:; then \\:; else \\: |\n",
+            (["do"], false) => "while \\: &&\n",
+            (["do"], true) => "while \\: |\n",
+            (["done"], false) => "while \\:; do \\: &&\n",
+            (["done"], true) => "while \\:; do \\: |\n",
+            (["esac", ";;"], false) => "case _ in _) \\: &&\n",
+            (["esac", ";;"], true) => "case _ in _) \\: |\n",
+            _ => return None,
+        };
+        Some(Boundary::After {
+            start,
+            nested: !ends.is_empty(),
         })
     }
 }
@@ -118,18 +155,14 @@ pub(crate) fn incomplete_at_boundary() -> Option<Mark> {
 /// otherwise as commands, and later text can change which, so there is no boundary in or
 /// after one that ran out of text (see Parser::arith_fell_back).
 ///
-/// That needs a line that is complete commands by itself.  For one that goes on with the
-/// compound command (`elif`, `;;`, a case pattern), the text after the boundary is parsed
-/// after text that starts a compound command where the parse is the same (Boundary::In: `if
-/// \:; then`, `case _ in _)`...): if that needs more, so does the whole; if it is complete,
-/// the compound command was ended, and the boundary before it says more.
-///
-/// After an operator at the end of a line (Boundary::Operator), the text after it goes on with
-/// the text's own list: parsed by itself (as the whole is, as a first command line or not), if
-/// it needs more, so does the whole; if it is complete, so may the whole be (the boundary
-/// before it says more).  In a first command line, so is the text after a boundary in a
-/// compound command in its own list (Mark::top): a newline after the compound command ends
-/// the line.
+/// That holds in (...) and $(...) (Boundary::Parens).  Elsewhere the text after a boundary
+/// is parsed after a short text that opens what the parse was in, up to where it ran out
+/// (Boundary::After: `if \:; then`, `case _ in _)`, `while \: &&`), so a line that goes on
+/// with the compound command (`elif`, `;;`, a case pattern) or with the command after an
+/// operator (`&&`, `||` or `|` at the end of a line) parses as in the whole: if that needs
+/// more, so does the whole; if it is complete, the compound command or command line ended,
+/// and the boundary before it says more.  In the first command line's own list (Mark::top),
+/// it is parsed as a first command line: a newline after it ends the line.
 #[derive(Debug, Default)]
 pub struct LineByLine {
     /// Where in the text a parse ran out at a command boundary, innermost last.
@@ -150,7 +183,7 @@ impl LineByLine {
         }
         while let Some(&(at, mark)) = self.marks.last() {
             match parse_after_boundary(&text[at..], aliases, mark) {
-                Some(Ok(())) if mark.boundary == Boundary::In("") => {
+                Some(Ok(())) if mark.boundary == Boundary::Parens => {
                     // Complete commands: the boundary is now at the end.
                     self.marks.pop();
                     self.marks.push((text.len(), mark));
@@ -161,13 +194,11 @@ impl LineByLine {
                     self.marks.pop();
                 }
                 Some(Err(Some(new))) if self.marks.len() < MAX_MARKS => {
-                    // A boundary in the compound command the text was parsed in (or one after
-                    // it), or after an operator after an operator: the text from there says as
-                    // much.
+                    // A boundary in the list or compound command the text was parsed in: the
+                    // text from there says as much, and ends when it does.
                     let same = match mark.boundary {
-                        Boundary::In("") => false,
-                        Boundary::In(_) => new.level == 1,
-                        Boundary::Operator => new.boundary == Boundary::Operator,
+                        Boundary::Parens => false,
+                        Boundary::After { nested, .. } => new.level == usize::from(nested),
                     };
                     if same {
                         self.marks.pop();
@@ -217,8 +248,8 @@ fn parse_after_boundary(
 ) -> Option<std::result::Result<(), Option<Mark>>> {
     set_wait(None);
     let text = match after.boundary {
-        Boundary::In(start) if !start.is_empty() => &format!("{start}{text}"),
-        _ => text,
+        Boundary::After { start, .. } => &format!("{start}{text}"),
+        Boundary::Parens => text,
     };
     let mut parser = Parser::new(text, aliases, 1);
     parser.one_line = after.top;
@@ -254,8 +285,12 @@ fn note_end<T>(parser: &Parser, result: &Result<T>) {
         Some((boundary, level)) if incomplete => Some(Mark {
             boundary,
             level,
-            // (In (...) the text after the boundary is parsed by itself: no line ends.)
-            top: parser.one_line && level == 1 && boundary != Boundary::In(""),
+            top: parser.one_line
+                && match boundary {
+                    // (In (...) the text after the boundary is parsed by itself: no line ends.)
+                    Boundary::Parens => false,
+                    Boundary::After { nested, .. } => level == usize::from(nested),
+                },
         }),
         _ => None,
     });
@@ -501,12 +536,15 @@ struct Parser<'a> {
     /// Where try_arith found a `((` that is not arithmetic: it doesn't read it as that again
     /// (nested `$((echo $((echo ...`, each level read twice, would take 2^levels).
     not_arith: std::collections::HashSet<(u32, usize)>,
-    /// The text ran out where a command could start (see Boundary and LineByLine), in a
-    /// compound command in this many lists (see Mark).  Only for the Incomplete that is the
-    /// parse's result (try_arith, which reads text again after one, clears it).
+    /// The text ran out where a command could start (see Boundary and LineByLine), in a list
+    /// in this many lists (see Mark).  Only for the Incomplete that is the parse's result
+    /// (try_arith, which reads text again after one, clears it).
     at_boundary: Option<(Boundary, usize)>,
-    /// How many lists (program) the parser is in.
-    lists: usize,
+    /// The lists (program) the parser is in, innermost last: the boundaries after an `&&` or
+    /// `||`, and after a `|`, at the end of a line in each (see Boundary::after_operator).
+    lists: Vec<(Option<Boundary>, Option<Boundary>)>,
+    /// The command about to be read follows an operator: `|` (true), or `&&` or `||` (false).
+    after_op: Option<bool>,
     /// How many `((` try_arith is reading as arithmetic (no boundary in one: see LineByLine).
     in_arith: usize,
     /// try_arith read a `((` as commands because the text ran out in it: more text may make it
@@ -567,7 +605,8 @@ impl<'a> Parser<'a> {
             arith_squotes: 0,
             not_arith: std::collections::HashSet::new(),
             at_boundary: None,
-            lists: 0,
+            lists: Vec::new(),
+            after_op: None,
             in_arith: 0,
             arith_fell_back: false,
             depth: 0,
@@ -737,9 +776,12 @@ impl<'a> Parser<'a> {
     /// reserved words in ends where a command would start, or `;;` if ends has it.  The
     /// closing `)` or word is not consumed.
     fn program(&mut self, close: Option<char>, ends: &[&str]) -> Result<Program> {
-        self.lists += 1;
+        self.lists.push((
+            Boundary::after_operator(close, ends, false),
+            Boundary::after_operator(close, ends, true),
+        ));
         let program = self.list(close, ends);
-        self.lists -= 1;
+        self.lists.pop();
         program
     }
 
@@ -785,9 +827,9 @@ impl<'a> Parser<'a> {
             self.skip_linebreaks()?;
             match self.peek() {
                 None if close.is_some() || !ends.is_empty() => {
-                    self.at_boundary = self
-                        .at_fresh_line()
-                        .then_some((Boundary::of_list(ends, items.is_empty()), self.lists - 1));
+                    self.at_boundary = Boundary::in_list(close, ends, items.is_empty())
+                        .filter(|_| self.at_fresh_line())
+                        .map(|boundary| (boundary, self.lists.len() - 1));
                     return Err(ParseError::Incomplete);
                 }
                 // More text could go on with the line (a comment or word cut short).
@@ -858,6 +900,7 @@ impl<'a> Parser<'a> {
             };
             self.bump_n(2);
             self.linebreak_aliases()?;
+            self.after_op = Some(false);
             rest.push((op, self.pipeline()?));
         }
     }
@@ -868,6 +911,7 @@ impl<'a> Parser<'a> {
         let mut bang = false;
         while self.at_bang() {
             bang = !bang;
+            self.after_op = None;
             self.bump();
             // A command starts here: an alias too (`alias not='! '; not not cmd`, as bash).
             self.command_aliases();
@@ -887,6 +931,7 @@ impl<'a> Parser<'a> {
                 if self.at_bang() {
                     return Err(syntax_near("!"));
                 }
+                self.after_op = Some(true);
                 commands.push(self.command()?);
             } else {
                 return Ok(Pipeline { bang, commands });
@@ -908,18 +953,20 @@ impl<'a> Parser<'a> {
             self.too_deep = true;
             return Err(ParseError::Syntax(crate::stack::TOO_DEEP.into()));
         }
+        let after_op = self.after_op.take();
         // A blank-ended alias before this command says nothing about its words.
         self.src.take_after_blank_alias();
         // Substitute an alias for the command name first: its text can start a subshell.
         self.command_aliases();
         let line = self.line();
         let kind = match self.peek() {
-            // (A list ran out of text before a command started: after an operator.)
             None => {
-                if self.lists == 1 {
-                    self.at_boundary = self
-                        .at_fresh_line()
-                        .then_some((Boundary::Operator, self.lists));
+                if let Some(pipe) = after_op
+                    && let Some(&(and_or, piped)) = self.lists.last()
+                {
+                    self.at_boundary = if pipe { piped } else { and_or }
+                        .filter(|_| self.at_fresh_line())
+                        .map(|boundary| (boundary, self.lists.len() - 1));
                 }
                 return Err(ParseError::Incomplete);
             }
@@ -1297,9 +1344,12 @@ impl<'a> Parser<'a> {
                     None => {
                         // Before an arm's first pattern.
                         if patterns.is_empty() {
-                            self.at_boundary = self
-                                .at_fresh_line()
-                                .then_some((Boundary::In("case _ in\n"), self.lists));
+                            let boundary = Boundary::After {
+                                start: "case _ in\n",
+                                nested: true,
+                            };
+                            self.at_boundary =
+                                self.at_fresh_line().then_some((boundary, self.lists.len()));
                         }
                         return Err(ParseError::Incomplete);
                     }
@@ -3033,7 +3083,7 @@ mod tests {
             let mut out = String::new();
             let mut open: Vec<&str> = Vec::new();
             for _ in 0..40 {
-                let pick = rand(38);
+                let pick = rand(39);
                 let line = match pick {
                     0 => {
                         open.push("fi");
@@ -3100,6 +3150,7 @@ mod tests {
                     34 => "echo a ||".to_string(),
                     35 => "echo a |".to_string(),
                     36 => "then".to_string(),
+                    37 => "! echo not".to_string(),
                     _ => "echo plain line".to_string(),
                 };
                 out.push_str(&line);
@@ -3155,7 +3206,7 @@ mod tests {
         };
         let script = "if true; then\n  echo a\n  nothing\n  two\n  begin\n    echo b\n  end\n  echo c\nend\necho after\nbegin\necho x; end\n";
         assert!(line_by_line_with(script, &aliases) > 3);
-        // Aliases with the names of the words in Boundary::In's text: a reserved word is never
+        // Aliases with the names of the words in Boundary::After's text: a reserved word is never
         // an alias where it is one.
         let reserved = |name: &str| match name {
             "if" | "then" | "else" | "elif" | "fi" | "while" | "do" | "done" | "case" | "esac"
@@ -3217,6 +3268,15 @@ mod tests {
         line_by_line(&format!("echo 'a\n{}b'\n", lines("x \" $ \\\n")));
         line_by_line(&format!("echo \"a\n{}b\"\n", lines("x ' \\\n")));
         assert!(WAITED.get() - before >= 600, "{}", WAITED.get() - before);
+        // The text after an operator is parsed as the command after it: `!` can't start one
+        // after `|`, and a function's body after a newline is not after an operator.
+        line_by_line("f()\na &&\nb\n");
+        line_by_line("a |\n! b &&\nc\n");
+        line_by_line("{ a |\n! b &&\nc\n}\n");
+        // A chain of && lines in a compound command.
+        let nested = format!("if a; then\n{}b\nfi\n", lines("true &&\n"));
+        assert_eq!(line_by_line(&nested), 201);
+        assert_eq!(whole_text(&nested), 201);
         // A line that makes the text an error while it waits.
         line_by_line("echo \"$(\nfi\n)\"\n");
         line_by_line("echo a \\\n) \\\nb\n");

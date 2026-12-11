@@ -453,13 +453,15 @@ i=0; { printf '%s\n' "x='"; while [ $i -lt 3000 ]; do printf '%s\n' line; i=$((i
 i=0; { while [ $i -lt 3000 ]; do printf '%s\n' 'true &&'; i=$((i+1)); done; printf '%s\n' 'echo chain'; } > chain.sh
 i=0; { printf '%s\n' 'case a in'; while [ $i -lt 3000 ]; do printf '%s\n' "p$i) echo $i;;"; i=$((i+1)); done; printf '%s\n' 'a) echo case;;' esac; } > case.sh
 i=0; { printf '%s\n' 'if false; then :'; while [ $i -lt 1000 ]; do printf '%s\n' "elif [ $i = x ]; then echo $i"; i=$((i+1)); done; printf '%s\n' 'else echo elif' fi; } > elif.sh
-for f in cont quote chain case elif; do cat $f.sh | $SH; done
+i=0; { printf '%s\n' 'if true; then'; while [ $i -lt 3000 ]; do printf '%s\n' 'true &&'; i=$((i+1)); done; printf '%s\n' 'echo nested' fi; } > nested.sh
+for f in cont quote chain case elif nested; do cat $f.sh | $SH; done
 ## stdout:
 3001
 15001
 chain
 case
 elif
+nested
 
 #### a syntax error found while a command read from a pipe waits for a quote or a continuation
 printf 'echo one\necho "$(\nfi\n)"\necho two\n' | $SH 2>err

@@ -136,14 +136,15 @@ design, a limitation, or open.
   command runs, so a script using fds 10 and up inside a redirected group
   (`{ exec 10>f; ...; } 3>/dev/null`) can collide with them. POSIX only
   promises fds 0 to 9; bash is also odd here.
-- **Some long commands read from stdin are parsed again for each line**
-  (a pipe), from where they start, so a very long one is slow
-  (quadratic): a quote or `$(...)` that goes on for many lines, a `case`
-  with many arms, an `if` with many `elif`s, lines ending in `|` or `&&`
-  (1000 one-line `case` arms: 12 s in a debug build). Other long compound
-  commands (a function, an `if`, a loop) and here-documents are linear, as
-  are script files and `-c` text, though parsing is slower than bash's
-  (about half a second per MB in a release build).
+- **A few long commands read a line at a time are parsed again for each
+  line** (a script on a pipe), from where they start, so a very long one is
+  slow (quadratic): a chain of lines ending in `&&`, `||` or `|` inside
+  `(...)` or `$(...)`, and text after a `((` that was read as commands, not
+  arithmetic. Other long commands (quotes, continued lines, functions,
+  `case` arms, `elif`s, `&&` chains elsewhere) and here-documents are
+  linear, as are script files and `-c` text. Parsing is slower than bash's
+  (about 0.1 s per MB in a release build), and a long compound command in a
+  script is parsed about twice.
 - **A trap that runs a built-in while another built-in waits** (`fg`,
   `wait`) clears a write error the outer one had recorded, so it doesn't
   report it. **Open**, edge case.
