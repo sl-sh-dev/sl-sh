@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 /// Set up an interactive shell on its terminal: in the foreground, in its own process group,
 /// with the terminal, and its signals.  Returns whether it can have job control (false if the
 /// terminal can't be had; the shell is still interactive).
-pub fn setup_shell_tty(shell_terminal: FileDesc) -> bool {
+pub(crate) fn setup_shell_tty(shell_terminal: FileDesc) -> bool {
     // An interactive shell can trap what was ignored when it started.
     crate::signals::forget_entry_ignored();
     if !Sys::terminal_foreground(shell_terminal) {

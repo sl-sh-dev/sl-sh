@@ -37,7 +37,7 @@ fn wake() {
 /// checks wait_for follows: a signal that comes before the pipe is there doesn't write to it.
 /// None if it can't be made: wait_for then returns at once and the caller blocks as before
 /// (and can miss a signal, see WAKE_READ).
-pub fn wake_fd() -> Option<RawFd> {
+pub(crate) fn wake_fd() -> Option<RawFd> {
     let fd = WAKE_READ.load(Ordering::Relaxed);
     if fd >= 0 {
         return Some(fd);
@@ -105,20 +105,20 @@ fn drain_wake(fd: RawFd) {
 /// In a new child, before its handlers can run: the wake pipe is the parent's (its fds are
 /// closed with the other close-on-exec ones), so forget it.  The child makes its own if it
 /// needs one; sharing the parent's, it could take a wakeup meant for the parent.
-pub fn forget_wake() {
+pub(crate) fn forget_wake() {
     WAKE_WRITE.store(-1, Ordering::Relaxed);
     WAKE_READ.store(-1, Ordering::Relaxed);
 }
 
 /// In a new child, once block_trapped(false) has unblocked SIGINT (blocked for the fork): the
 /// child doesn't handle SIGINT (see reset_child_signals), until it sets that up itself.
-pub fn forget_int_handler() {
+pub(crate) fn forget_int_handler() {
     SIG_INT_HANDLED.store(false, Ordering::Relaxed);
 }
 
 /// What wait_for saw.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Ready {
+pub(crate) enum Ready {
     /// The fd can be read (or wait_for can't tell: read it, it blocks or fails as before).
     Fd,
     /// A signal came (or the wait was interrupted): check for it, then wait again.
@@ -130,7 +130,7 @@ pub enum Ready {
 /// matter before each call: one that comes after the check wakes the call.  Without a wake
 /// pipe, or with an fd select can't take, returns Ready::Fd at once (the caller blocks as
 /// before).
-pub fn wait_for(fd: Option<RawFd>) -> Ready {
+pub(crate) fn wait_for(fd: Option<RawFd>) -> Ready {
     let wake = WAKE_READ.load(Ordering::Relaxed);
     if wake < 0 {
         return Ready::Fd;
@@ -185,7 +185,7 @@ pub fn wait_for(fd: Option<RawFd>) -> Ready {
 
 /// Could a signal wake a read (see wait_for)?  A trapped signal (but SIGCHLD, which doesn't
 /// end a read), or SIGINT with the shell's handler.  Without one, a read just blocks.
-pub fn read_wakeable() -> bool {
+pub(crate) fn read_wakeable() -> bool {
     TRAPPED.load(Ordering::Relaxed) & !bit(libc::SIGCHLD) != 0
         || SIG_INT_HANDLED.load(Ordering::Relaxed)
 }
@@ -197,11 +197,11 @@ extern "C" fn child_wake(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::
 /// While one is alive, SIGCHLD wakes wait_for: a child that ends or stops.  Its handler is the
 /// shell's only while it waits (it does no more than wake, with SA_RESTART), then is put back.
 /// A trapped SIGCHLD keeps its trap's handler, which wakes too.
-pub struct ChildWake(Option<libc::sigaction>);
+pub(crate) struct ChildWake(Option<libc::sigaction>);
 
 impl ChildWake {
     /// Also makes the wake pipe (wake_fd).
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         wake_fd();
         if TRAPPED.load(Ordering::Relaxed) & bit(libc::SIGCHLD) != 0 {
             return ChildWake(None);
@@ -310,7 +310,7 @@ fn signals_in(mask: u64) -> impl Iterator<Item = i32> {
 }
 
 /// The signals reset (or kept ignored) in a new child process.
-pub const CHILD_SIGNALS: [Signal; 9] = [
+pub(crate) const CHILD_SIGNALS: [Signal; 9] = [
     Signal::SIGINT,
     Signal::SIGHUP,
     Signal::SIGTERM,
@@ -416,31 +416,31 @@ extern "C" fn forward_fault(
 }
 
 /// Was sig ignored when the shell started, as a non-interactive shell must leave it?
-pub fn ignored_on_entry(sig: i32) -> bool {
+pub(crate) fn ignored_on_entry(sig: i32) -> bool {
     ENTRY_IGNORED.load(Ordering::Relaxed) & bit(sig) != 0
 }
 
 /// Was sig ignored when the shell started (even if the shell is interactive)?
-pub fn ignored_at_startup(sig: i32) -> bool {
+pub(crate) fn ignored_at_startup(sig: i32) -> bool {
     STARTUP_IGNORED.load(Ordering::Relaxed) & bit(sig) != 0
 }
 
 /// The shell is interactive: it can trap signals that were ignored when it started, and so
 /// can its subshells (POSIX trap).  What it runs still gets them ignored until a trap
 /// changes them.
-pub fn forget_entry_ignored() {
+pub(crate) fn forget_entry_ignored() {
     ENTRY_IGNORED.store(0, Ordering::Relaxed);
 }
 
 /// The default action of a signal, as signal_action gives an action.
-pub fn default_action() -> libc::sigaction {
+pub(crate) fn default_action() -> libc::sigaction {
     let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
     action.sa_sigaction = libc::SIG_DFL;
     action
 }
 
 /// Keep sig ignored in children (on), or not.  Only the record: see keep_ignored.
-pub fn set_kept_ignored(sig: i32, on: bool) {
+pub(crate) fn set_kept_ignored(sig: i32, on: bool) {
     if on {
         KEEP_IGNORED.fetch_or(bit(sig), Ordering::Relaxed);
     } else {
@@ -456,7 +456,7 @@ extern "C" fn trap_handle(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut lib
 
 /// sig came (Ctrl-C typed at the prompt, which the line editor reads as a key): run its trap
 /// as if the signal had come, if it has one.
-pub fn note_trapped(sig: i32) {
+pub(crate) fn note_trapped(sig: i32) {
     if TRAPPED.load(Ordering::Relaxed) & bit(sig) != 0 {
         PENDING.fetch_or(bit(sig), Ordering::Relaxed);
     }
@@ -471,7 +471,7 @@ pub fn note_ctrl_c() {
 /// blocks them so that one that comes before the child has reset its handlers gets the default
 /// action in the child (not lost as a trap the child has forgotten, or a Ctrl-C the child's
 /// copy of the shell's handler swallows), and is still the parent's when it is for the parent.
-pub fn block_trapped(block: bool) {
+pub(crate) fn block_trapped(block: bool) {
     let mut mask = TRAPPED.load(Ordering::Relaxed);
     if SIG_INT_HANDLED.load(Ordering::Relaxed) {
         mask |= bit(libc::SIGINT);
@@ -496,21 +496,21 @@ pub fn block_trapped(block: bool) {
 }
 
 /// How sig is handled now.
-pub fn signal_action(sig: i32) -> libc::sigaction {
+pub(crate) fn signal_action(sig: i32) -> libc::sigaction {
     let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
     unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) };
     old
 }
 
 /// Handle sig as action says (one from signal_action).
-pub fn set_signal_action(sig: i32, action: &libc::sigaction) {
+pub(crate) fn set_signal_action(sig: i32, action: &libc::sigaction) {
     unsafe { libc::sigaction(sig, action, std::ptr::null_mut()) };
     TRAPPED.fetch_and(!bit(sig), Ordering::Relaxed);
 }
 
 /// Catch sig for a trap: it is recorded as pending (see run_pending).  Without SA_RESTART, so
 /// it interrupts a wait or a read.
-pub fn catch_signal(sig: i32) -> Result<(), nix::errno::Errno> {
+pub(crate) fn catch_signal(sig: i32) -> Result<(), nix::errno::Errno> {
     let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) = trap_handle;
     set_handler(sig, handler as usize, libc::SA_SIGINFO)?;
     TRAPPED.fetch_or(bit(sig), Ordering::Relaxed);
@@ -520,7 +520,7 @@ pub fn catch_signal(sig: i32) -> Result<(), nix::errno::Errno> {
 /// Ignore sig (trap '' SIG).  Not SIGCHLD in the shell itself: ignored, the system reaps the
 /// children and their statuses are lost.  It stays ignored in the commands the shell starts
 /// (see set_kept_ignored), as bash.
-pub fn ignore_signal(sig: i32) -> Result<(), nix::errno::Errno> {
+pub(crate) fn ignore_signal(sig: i32) -> Result<(), nix::errno::Errno> {
     let handler = if sig == libc::SIGCHLD {
         libc::SIG_DFL
     } else {
@@ -551,12 +551,12 @@ fn set_handler(sig: i32, handler: usize, flags: libc::c_int) -> Result<(), nix::
 }
 
 /// The signals that have a trap command (their handler is the shell's).
-pub fn trapped() -> impl Iterator<Item = i32> {
+pub(crate) fn trapped() -> impl Iterator<Item = i32> {
     signals_in(TRAPPED.load(Ordering::Relaxed))
 }
 
 /// In a new child: its handlers were reset, and the traps that came are the parent's.
-pub fn forget_traps() {
+pub(crate) fn forget_traps() {
     TRAPPED.store(0, Ordering::Relaxed);
     PENDING.store(0, Ordering::Relaxed);
     RUNNING.store(0, Ordering::Relaxed);
@@ -570,20 +570,20 @@ pub fn pending_trap() -> Option<i32> {
 }
 
 /// pending_trap, but not sig.
-pub fn pending_trap_but(sig: i32) -> Option<i32> {
+pub(crate) fn pending_trap_but(sig: i32) -> Option<i32> {
     let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed) & !bit(sig);
     (mask != 0).then(|| lowest(mask))
 }
 
 /// Take the trapped signals that came and whose traps can run now (see pending_trap).
-pub fn take_pending_traps() -> Vec<i32> {
+pub(crate) fn take_pending_traps() -> Vec<i32> {
     let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed);
     PENDING.fetch_and(!mask, Ordering::Relaxed);
     signals_in(mask).collect()
 }
 
 /// sig's trap is running (true) or done.
-pub fn set_trap_running(sig: i32, running: bool) {
+pub(crate) fn set_trap_running(sig: i32, running: bool) {
     if running {
         RUNNING.fetch_or(bit(sig), Ordering::Relaxed);
     } else {
@@ -592,13 +592,13 @@ pub fn set_trap_running(sig: i32, running: bool) {
 }
 
 /// Forget that sig came (since it was last taken).
-pub fn clear_pending(sig: i32) {
+pub(crate) fn clear_pending(sig: i32) {
     PENDING.fetch_and(!bit(sig), Ordering::Relaxed);
 }
 
 /// Ignore sig in this process and keep it ignored in the commands it starts.  SIGCHLD only in
 /// those (see ignore_signal): the shell gets the default action.
-pub fn keep_ignored(sig: Signal) {
+pub(crate) fn keep_ignored(sig: Signal) {
     let handler = if sig == Signal::SIGCHLD {
         SigHandler::SigDfl
     } else {
@@ -613,18 +613,18 @@ pub fn keep_ignored(sig: Signal) {
 static ASYNC_IGNORED: AtomicU64 = AtomicU64::new(0);
 
 /// Ignore sig, and keep it ignored in children, for an asynchronous list (see ASYNC_IGNORED).
-pub fn async_ignore(sig: Signal) {
+pub(crate) fn async_ignore(sig: Signal) {
     keep_ignored(sig);
     ASYNC_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
 }
 
 /// Is sig ignored because this is an asynchronous list (see async_ignore)?
-pub fn async_ignored(sig: i32) -> bool {
+pub(crate) fn async_ignored(sig: i32) -> bool {
     ASYNC_IGNORED.load(Ordering::Relaxed) & bit(sig) != 0
 }
 
 /// Should sig stay ignored in a child (see keep_ignored)?
-pub fn kept_ignored(sig: Signal) -> bool {
+pub(crate) fn kept_ignored(sig: Signal) -> bool {
     KEEP_IGNORED.load(Ordering::Relaxed) & bit(sig as i32) != 0
 }
 
@@ -633,7 +633,7 @@ extern "C" fn sig_int_handle(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut li
     wake();
 }
 
-pub fn install_sigint_handler() -> bool {
+pub(crate) fn install_sigint_handler() -> bool {
     let result = unsafe {
         let sig_action = signal::SigAction::new(
             signal::SigHandler::SigAction(sig_int_handle),
@@ -672,19 +672,19 @@ pub fn mask_signals() {
     }
 }
 
-pub fn test_clear_sigint() -> bool {
+pub(crate) fn test_clear_sigint() -> bool {
     SIG_INT.swap(false, Ordering::Relaxed)
 }
 
 /// Record a Ctrl-C the shell should act on: a foreground command killed by SIGINT, or a
 /// SIGINT that came while the shell was busy.  An interactive shell then stops the loop or
 /// list it is running (take_interrupt).
-pub fn note_interrupt() {
+pub(crate) fn note_interrupt() {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
 /// Was there a Ctrl-C since the last call (note_interrupt, or SIGINT to the shell)?  Clears it.
-pub fn take_interrupt() -> bool {
+pub(crate) fn take_interrupt() -> bool {
     let noted = INTERRUPTED.swap(false, Ordering::Relaxed);
     test_clear_sigint() || noted
 }

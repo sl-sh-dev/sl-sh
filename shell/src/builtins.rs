@@ -50,7 +50,7 @@ pub(crate) fn take_error() -> bool {
 
 /// True if name is a valid sh variable name: a letter or underscore followed by letters, digits
 /// and underscores.
-pub fn is_var_name(name: &str) -> bool {
+pub(crate) fn is_var_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
@@ -65,7 +65,7 @@ fn set_option(jobs: &mut Jobs, opt: crate::options::Opt, on: bool) {
 }
 
 /// Quote text so sh reads it back unchanged: it's -> 'it'\''s'.
-pub fn sh_quote(text: &str) -> String {
+pub(crate) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
@@ -269,7 +269,7 @@ fn ulimit(args: Vec<OsString>) -> i32 {
 /// The current directory as the user sees it: $PWD if it names the current directory (it keeps
 /// the symbolic links the user went through), otherwise the physical directory.  Use it to set
 /// $PWD when the shell starts, as sh does.
-pub fn logical_pwd() -> Option<PathBuf> {
+pub(crate) fn logical_pwd() -> Option<PathBuf> {
     if let Some(pwd) = env::var_os("PWD").map(PathBuf::from)
         && pwd.is_absolute()
         && let (Ok(pwd_meta), Ok(dot_meta)) = (std::fs::metadata(&pwd), std::fs::metadata("."))
@@ -581,7 +581,7 @@ fn times() -> i32 {
 
 /// pwd [-L|-P]: write the current directory: $PWD if it is right (-L, the default: an absolute
 /// path to this directory with no `.` or `..` in it), otherwise (or with -P) the physical path.
-pub fn pwd(args: Vec<OsString>, jobs: &Jobs) -> i32 {
+pub(crate) fn pwd(args: Vec<OsString>, jobs: &Jobs) -> i32 {
     let mut physical = false;
     for arg in &args {
         match arg.to_str() {
@@ -2328,7 +2328,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 }
 
 /// Run argv as a built-in if argv\[0\] is one (see BUILTIN_NAMES), returning its exit status.
-pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
+pub(crate) fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
     crate::take_write_error();
     let status = run_builtin_inner(argv, jobs)?;
     // Its output couldn't be written (`pwd >&-`, a full disk): an error, as in sh.  Quietly
@@ -2513,7 +2513,7 @@ fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 }
 
 /// The names of the shell's built-in commands (the ones run_builtin runs).
-pub const BUILTIN_NAMES: &[&str] = &[
+pub(crate) const BUILTIN_NAMES: &[&str] = &[
     ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command", "continue", "echo", "eval",
     "exec", "exit", "export", "false", "fg", "getopts", "hash", "jobs", "kill", "local", "printf",
     "pwd", "read", "readonly", "return", "set", "shift", "source", "test", "times", "trap", "true",
@@ -2521,7 +2521,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
 ];
 
 /// POSIX's special built-ins (2.14), which a function can't replace.
-pub const POSIX_SPECIAL_BUILTINS: &[&str] = &[
+pub(crate) const POSIX_SPECIAL_BUILTINS: &[&str] = &[
     "break", ":", "continue", ".", "eval", "exec", "exit", "export", "readonly", "return", "set",
     "shift", "times", "trap", "unset",
 ];

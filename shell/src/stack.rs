@@ -14,7 +14,7 @@ use std::cell::Cell;
 const RESERVE: usize = 512 * 1024;
 
 /// The error for nesting that goes too deep.
-pub const TOO_DEEP: &str = "nesting too deep";
+pub(crate) const TOO_DEEP: &str = "nesting too deep";
 
 thread_local! {
     /// The lowest address of this thread's stack we can use and the reserve to keep above it:
@@ -26,12 +26,12 @@ thread_local! {
 
 /// Has the stack been nearly used up (low() true) since the last call?  Whatever failed then
 /// failed for that, so the shell stops the command (see exec::run_list).
-pub fn take_hit() -> bool {
+pub(crate) fn take_hit() -> bool {
     HIT.with(|hit| hit.replace(false))
 }
 
 /// True if the stack is nearly used up (never true where its end can't be found).
-pub fn low() -> bool {
+pub(crate) fn low() -> bool {
     let low = near_end();
     if low {
         HIT.with(|hit| hit.set(true));
@@ -60,7 +60,7 @@ fn near_end() -> bool {
 }
 
 /// Look the stack's end up again (the stack size limit changed: `ulimit -s`).
-pub fn forget_end() {
+pub(crate) fn forget_end() {
     LOW.with(|cell| cell.set(None));
 }
 

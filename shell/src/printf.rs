@@ -9,7 +9,7 @@ use nix::libc;
 /// echo [-n] [arg ...], as dash: the arguments separated by spaces, then a newline (not with
 /// -n, which is the only option).  Backslash escapes are always done: \a \b \c (no more
 /// output) \f \n \r \t \v \\ and \0nnn (octal).
-pub fn echo(args: &[OsString]) -> i32 {
+pub(crate) fn echo(args: &[OsString]) -> i32 {
     let (newline, args) = match args.first() {
         Some(first) if first == "-n" => (false, &args[1..]),
         _ => (true, args),
@@ -116,7 +116,7 @@ fn escapes(text: &[u8], zero_octal: bool, out: &mut Vec<u8>) -> bool {
 /// (`-+ #0`), a width and a precision (either can be `*`).  A missing argument is an empty
 /// string or 0; a number argument may be 'c (the char's code).  Status 1 if an argument wasn't
 /// a whole number (it is used as far as it goes).
-pub fn printf(args: &[OsString]) -> i32 {
+pub(crate) fn printf(args: &[OsString]) -> i32 {
     let args = match args.first() {
         Some(first) if first == "--" => &args[1..],
         // No options (dash): a format starting with - needs a -- before it.

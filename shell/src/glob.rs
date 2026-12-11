@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Escape text so every character in it matches itself, in a bracket expression too (a quoted
 /// `!`, `^` or `-` there is the character, not negation or a range: `[a"-"c]`).
-pub fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         if matches!(ch, '*' | '?' | '[' | ']' | '\\' | '!' | '^' | '-') {
@@ -21,7 +21,7 @@ pub fn escape(text: &str) -> String {
 
 /// True if pattern has an unescaped `*`, `?` or `[` (so it may match more than itself: a `[`
 /// does only if a `]` closes it, see has_special).  Quick, for one piece of a word at a time.
-pub fn may_be_special(pattern: &str) -> bool {
+pub(crate) fn may_be_special(pattern: &str) -> bool {
     let mut chars = pattern.chars();
     while let Some(ch) = chars.next() {
         match ch {
@@ -38,7 +38,7 @@ pub fn may_be_special(pattern: &str) -> bool {
 /// True if pattern can match more than itself: it has an unescaped `*`, `?`, or a bracket
 /// expression.  A `[` with no `]` to close it is just a character, so the command `[` (and
 /// `echo a[`) is not a pattern and reads no directory.
-pub fn has_special(pattern: &str) -> bool {
+pub(crate) fn has_special(pattern: &str) -> bool {
     let mut chars = pattern.char_indices();
     while let Some((i, ch)) = chars.next() {
         match ch {
@@ -73,14 +73,14 @@ fn unescape(pattern: &str) -> String {
 }
 
 /// Does text match pattern?  `*` matches any characters, including `/`.
-pub fn matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn matches(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     matches_chars(&pattern, &text)
 }
 
 /// matches, on chars already collected (for matching one pattern many times).
-pub fn matches_chars(pattern: &[char], text: &[char]) -> bool {
+pub(crate) fn matches_chars(pattern: &[char], text: &[char]) -> bool {
     let (mut p, mut t) = (0, 0);
     // Where to go back to after the last `*`: the pattern after it and the text it took.
     let mut star: Option<(usize, usize)> = None;

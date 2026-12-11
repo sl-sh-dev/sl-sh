@@ -11,7 +11,8 @@ use std::env;
 use std::path::Path;
 
 /// `$PATH` for a shell started without one (as dash: the usual places).
-pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub(crate) const DEFAULT_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Set up the environment a shell needs: `$PATH` if it is unset, and `$PWD` (an inherited one
 /// is kept if it names the current directory: it keeps symbolic links, as sh does).
@@ -34,7 +35,7 @@ pub fn init_env() {
 }
 
 /// $IFS when the shell starts: space, tab and newline.
-pub const DEFAULT_IFS: &str = " \t\n";
+pub(crate) const DEFAULT_IFS: &str = " \t\n";
 
 /// Set the shell variables a shell starts with (after init_env): $IFS and $OPTIND (POSIX 2.5.3).
 pub fn init_vars(jobs: &mut Jobs) {

@@ -116,7 +116,7 @@ fn shebang_mode(line: &str) -> Option<ScriptMode> {
     None
 }
 
-pub const VERSION_STRING: &str = env!("VERSION_STRING");
+pub(crate) const VERSION_STRING: &str = env!("VERSION_STRING");
 
 /// slosh's --help.
 pub const SLOSH_HELP: &str = r#"slosh - Simple Lisp Shell
@@ -174,7 +174,7 @@ and job control on a terminal)."#;
 
 /// Why the command line didn't give a config to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConfigExit {
+pub(crate) enum ConfigExit {
     /// Help or the version was printed: exit 0.
     Done,
     /// A usage error (the message): exit 2.
@@ -203,7 +203,7 @@ pub fn get_config(help: &str) -> Option<Config> {
 
 /// Parse a command line (args\[0\] is the program name).  Help (help) and the version are
 /// printed here.
-pub fn parse_args(args: Vec<OsString>, help: &str) -> Result<Config, ConfigExit> {
+pub(crate) fn parse_args(args: Vec<OsString>, help: &str) -> Result<Config, ConfigExit> {
     let mut args = args.into_iter();
     let arg0 = args
         .next()

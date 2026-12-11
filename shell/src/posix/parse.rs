@@ -29,7 +29,7 @@ impl std::error::Error for ParseError {}
 type Result<T> = std::result::Result<T, ParseError>;
 
 /// Look up an alias's text by name.
-pub type Aliases<'a> = &'a dyn Fn(&str) -> Option<String>;
+pub(crate) type Aliases<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// Parse text as a complete shell program.  aliases gives the text of an alias (pass
 /// `&|_| None` for none).
@@ -48,7 +48,7 @@ thread_local! {
 
 /// Did the last parse (parse_first, parse, parse_lines) that was Incomplete run out of text at a
 /// command boundary inside a compound command (see LineByLine)?
-pub fn incomplete_at_boundary() -> bool {
+pub(crate) fn incomplete_at_boundary() -> bool {
     AT_BOUNDARY.get()
 }
 
@@ -155,9 +155,9 @@ fn parse_after_boundary(text: &str, aliases: Aliases) -> Option<std::result::Res
 /// A here-document body that needs more lines: its delimiter, and how a line is compared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HereDocWait {
-    pub delimiter: String,
-    pub strip_tabs: bool,
-    pub quoted: bool,
+    pub(crate) delimiter: String,
+    pub(crate) strip_tabs: bool,
+    pub(crate) quoted: bool,
     /// In a body that is expanded, the lines before the next one that end in a backslash,
     /// joined (the backslash-newlines taken out): the next line goes on from them.
     joined: String,
@@ -232,7 +232,7 @@ fn print_warnings(warnings: Vec<String>) {
 /// bodies of its here-documents after it), as sh reads a script: returns it and how many bytes
 /// of text it took.  Unless whole (the text is all there is), a line that may go on in more
 /// text is Incomplete.  Blank lines and comments alone are an empty program.
-pub fn parse_first(
+pub(crate) fn parse_first(
     text: &str,
     aliases: Aliases,
     first_line: usize,
@@ -267,7 +267,7 @@ pub fn parse_first(
 
 /// Text to be expanded as a here-document body is (parameters, `$(...)`, `$((...))` and
 /// backslashes before `$`, `` ` `` and `\\`), such as `$PS4`.
-pub fn parse_expandable(text: &str) -> Result<Word> {
+pub(crate) fn parse_expandable(text: &str) -> Result<Word> {
     let mut parser = Parser::new(text, &|_| None, crate::lineno());
     let parts = parser.dquoted(true)?;
     let mut word = Word(vec![WordPart::DQuoted(parts)]);

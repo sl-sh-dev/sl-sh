@@ -11,42 +11,42 @@ pub struct Program(pub Vec<ListItem>);
 /// An and-or list, run in the background if it ended with `&`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListItem {
-    pub and_or: AndOr,
+    pub(crate) and_or: AndOr,
     pub background: bool,
 }
 
 /// Pipelines joined by `&&` and `||` (which have equal precedence, left to right).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AndOr {
-    pub first: Pipeline,
-    pub rest: Vec<(AndOrOp, Pipeline)>,
+pub(crate) struct AndOr {
+    pub(crate) first: Pipeline,
+    pub(crate) rest: Vec<(AndOrOp, Pipeline)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AndOrOp {
+pub(crate) enum AndOrOp {
     And,
     Or,
 }
 
 /// Commands joined by `|`, optionally negated with `!`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pipeline {
-    pub bang: bool,
-    pub commands: Vec<Command>,
+pub(crate) struct Pipeline {
+    pub(crate) bang: bool,
+    pub(crate) commands: Vec<Command>,
 }
 
 /// One command with its redirections.  text is the command as typed (for job names).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
-    pub kind: CommandKind,
-    pub redirects: Vec<Redirect>,
-    pub text: String,
+    pub(crate) kind: CommandKind,
+    pub(crate) redirects: Vec<Redirect>,
+    pub(crate) text: String,
     /// The line it starts on, counted in its script (see parse::parse_at).
-    pub line: usize,
+    pub(crate) line: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CommandKind {
+pub(crate) enum CommandKind {
     /// Assignments, then the command name and arguments (either part may be empty).
     Simple {
         assigns: Vec<Assign>,
@@ -93,15 +93,15 @@ pub enum CommandKind {
 
 /// One `pattern|pattern) body;;` of a case command.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CaseArm {
-    pub patterns: Vec<Word>,
-    pub body: Program,
-    pub end: CaseEnd,
+pub(crate) struct CaseArm {
+    pub(crate) patterns: Vec<Word>,
+    pub(crate) body: Program,
+    pub(crate) end: CaseEnd,
 }
 
 /// What ends a case arm, and so what follows its body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaseEnd {
+pub(crate) enum CaseEnd {
     /// `;;` (or esac): the case is done.
     Break,
     /// `;&` (POSIX 2024): the next arm's body runs too.
@@ -112,7 +112,7 @@ pub enum CaseEnd {
 
 impl CommandKind {
     /// The programs a compound command contains, in order.
-    pub fn programs_mut(&mut self) -> Vec<&mut Program> {
+    pub(crate) fn programs_mut(&mut self) -> Vec<&mut Program> {
         match self {
             CommandKind::Simple { .. } => Vec::new(),
             CommandKind::Subshell(program) | CommandKind::Group(program) => vec![program],
@@ -135,21 +135,21 @@ impl CommandKind {
 
 /// NAME=value
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Assign {
-    pub name: String,
-    pub value: Word,
+pub(crate) struct Assign {
+    pub(crate) name: String,
+    pub(crate) value: Word,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Redirect {
+pub(crate) struct Redirect {
     /// The fd to redirect (the IO number), or None for the operator's default.
-    pub fd: Option<i32>,
-    pub op: RedirOp,
-    pub target: Word,
+    pub(crate) fd: Option<i32>,
+    pub(crate) op: RedirOp,
+    pub(crate) target: Word,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RedirOp {
+pub(crate) enum RedirOp {
     /// `<`
     In,
     /// `>`
@@ -178,7 +178,7 @@ pub enum RedirOp {
 
 impl RedirOp {
     /// The fd the operator redirects when no IO number is given.
-    pub fn default_fd(self) -> i32 {
+    pub(crate) fn default_fd(self) -> i32 {
         match self {
             RedirOp::In
             | RedirOp::InOut
@@ -210,10 +210,10 @@ impl RedirOp {
 
 /// A word: its parts, which keep how each was quoted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Word(pub Vec<WordPart>);
+pub(crate) struct Word(pub Vec<WordPart>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WordPart {
+pub(crate) enum WordPart {
     /// Unquoted text: subject to field splitting (no) and globbing (yes).
     Lit(String),
     /// Quoted text ('...', $'...', a backslash-escaped character, or text inside "..."): used
@@ -233,19 +233,19 @@ pub enum WordPart {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Param {
-    pub name: String,
+pub(crate) struct Param {
+    pub(crate) name: String,
     /// The operator and word of ${name<op>word}: one of - = ? + (each also with :), # ## % %%.
-    pub op: Option<(String, Word)>,
+    pub(crate) op: Option<(String, Word)>,
     /// ${#name}
-    pub length: bool,
+    pub(crate) length: bool,
     /// Written with braces (only matters for Display).
-    pub braces: bool,
+    pub(crate) braces: bool,
 }
 
 impl Word {
     /// The word's text if it is all unquoted literal text.
-    pub fn as_literal(&self) -> Option<&str> {
+    pub(crate) fn as_literal(&self) -> Option<&str> {
         match self.0.as_slice() {
             [WordPart::Lit(text)] => Some(text),
             _ => None,
@@ -586,7 +586,7 @@ fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) -> fmt::Res
 
 /// A function's definition as shell text that reads back (for `type`): the definition, then
 /// its here-document bodies on the lines after it.  None if the stack ran low writing it.
-pub fn function_text(name: &str, body: &Command) -> Option<String> {
+pub(crate) fn function_text(name: &str, body: &Command) -> Option<String> {
     let mut bodies = Vec::new();
     heredoc_bodies(body, &mut bodies).ok()?;
     let mut text = format!("{name}() ");
@@ -597,7 +597,7 @@ pub fn function_text(name: &str, body: &Command) -> Option<String> {
 
 /// Display text that can fail: None if the stack ran low writing it (a deeply nested
 /// command; to_string() would panic).
-pub fn try_text<T: Display + ?Sized>(value: &T) -> Option<String> {
+pub(crate) fn try_text<T: Display + ?Sized>(value: &T) -> Option<String> {
     text(value).ok()
 }
 

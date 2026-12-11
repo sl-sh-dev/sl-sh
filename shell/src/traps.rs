@@ -17,7 +17,7 @@ use crate::signals;
 
 /// The shell's traps, kept in Jobs.  0 is EXIT.
 #[derive(Default)]
-pub struct Traps {
+pub(crate) struct Traps {
     /// The command for each trapped condition; "" is ignored.
     actions: BTreeMap<i32, String>,
     /// How each signal was handled before its first trap, and whether its children kept it
@@ -38,13 +38,13 @@ impl Traps {
     }
 
     /// Is a trap (a command, or ignoring) set for sig?
-    pub fn has_trap(&self, sig: i32) -> bool {
+    pub(crate) fn has_trap(&self, sig: i32) -> bool {
         self.actions.contains_key(&sig)
     }
 
     /// In a new subshell (a forked child): the traps with a command are reset (their handlers
     /// were reset in the child), the ignored ones stay.
-    pub fn enter_subshell(&mut self) {
+    pub(crate) fn enter_subshell(&mut self) {
         signals::forget_traps();
         self.context = None;
         // What trap - puts back is what a child of the shell gets (see reset_child_signals),
@@ -72,7 +72,7 @@ impl Traps {
 
     /// The status exit (return, if return) without one uses: $?, except that one that ends a
     /// trap command uses $? from before the trap ran (POSIX exit, return).
-    pub fn exit_status(&self, last_status: i32, return_depth: Option<usize>) -> i32 {
+    pub(crate) fn exit_status(&self, last_status: i32, return_depth: Option<usize>) -> i32 {
         match (self.context, return_depth) {
             (Some((status, _)), None) => status,
             (Some((status, depth)), Some(now)) if depth == now => status,
@@ -112,7 +112,7 @@ fn condition_name(sig: i32) -> String {
 /// commands); an action of - (or none, with conditions only) resets each condition, '' ignores
 /// it, and a command runs when it happens.  -p lists (the conditions given), -l lists the
 /// signals.
-pub fn trap(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+pub(crate) fn trap(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let args: Vec<String> = args
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())

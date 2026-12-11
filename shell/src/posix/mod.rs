@@ -1,7 +1,7 @@
 //! The POSIX shell language: parser, expansions and executor.
 
-pub mod arith;
-pub mod ast;
+mod arith;
+pub(crate) mod ast;
 pub mod exec;
 pub mod expand;
 pub mod parse;

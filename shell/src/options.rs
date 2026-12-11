@@ -61,7 +61,7 @@ const OPTIONS: &[(Opt, Option<char>, &str)] = &[
 
 impl Opt {
     /// The option for a letter (`set -e`).
-    pub fn from_letter(letter: char) -> Option<Opt> {
+    pub(crate) fn from_letter(letter: char) -> Option<Opt> {
         OPTIONS
             .iter()
             .find(|(_, l, _)| *l == Some(letter))
@@ -69,7 +69,7 @@ impl Opt {
     }
 
     /// The option for a -o name (`set -o errexit`).
-    pub fn from_name(name: &str) -> Option<Opt> {
+    pub(crate) fn from_name(name: &str) -> Option<Opt> {
         OPTIONS
             .iter()
             .find(|(_, _, n)| *n == name)
@@ -83,14 +83,14 @@ impl Opt {
 
 /// The options that are on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Options(u32);
+pub(crate) struct Options(u32);
 
 impl Options {
-    pub fn get(&self, opt: Opt) -> bool {
+    pub(crate) fn get(&self, opt: Opt) -> bool {
         self.0 & opt.bit() != 0
     }
 
-    pub fn set(&mut self, opt: Opt, on: bool) {
+    pub(crate) fn set(&mut self, opt: Opt, on: bool) {
         if on {
             self.0 |= opt.bit();
         } else {
@@ -99,7 +99,7 @@ impl Options {
     }
 
     /// The letters of the options that are on (for `$-`).
-    pub fn letters(&self) -> String {
+    pub(crate) fn letters(&self) -> String {
         OPTIONS
             .iter()
             .filter(|(opt, _, _)| self.get(*opt))
@@ -108,7 +108,7 @@ impl Options {
     }
 
     /// Every option, with its -o name and whether it is on (`set -o`).
-    pub fn list(&self) -> impl Iterator<Item = (&'static str, bool)> + '_ {
+    pub(crate) fn list(&self) -> impl Iterator<Item = (&'static str, bool)> + '_ {
         OPTIONS.iter().map(|(opt, _, name)| (*name, self.get(*opt)))
     }
 }

@@ -7,7 +7,7 @@ use crate::jobs::Jobs;
 use std::ffi::OsString;
 
 /// A failed expansion (`${x?}`, a bad substitution): the message to print.
-pub type Error = String;
+pub(crate) type Error = String;
 
 /// A field being built: its text, and the same text as a glob pattern (quoted characters
 /// escaped).
@@ -608,7 +608,7 @@ fn stop_on_error<T>(result: Result<T, Error>, jobs: &mut Jobs) -> Result<T, Erro
 }
 
 /// Expand words into the command's arguments (fields).
-pub fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Error> {
+pub(crate) fn expand_words(words: &[Word], jobs: &mut Jobs) -> Result<Vec<OsString>, Error> {
     let result = expand_words_here(words, jobs);
     stop_on_error(result, jobs)
 }
@@ -643,7 +643,7 @@ fn expand_words_globbing(
 
 /// Expand a word to one string, without field splitting or globbing (an assignment's value, a
 /// here-document body).
-pub fn expand_text(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+pub(crate) fn expand_text(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     let result = expand_text_here(word, jobs);
     stop_on_error(result, jobs)
 }
@@ -655,13 +655,13 @@ fn expand_text_here(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
 }
 
 /// Expand and evaluate an arithmetic expression ($((...))).
-pub fn eval_arith(expr: &Word, jobs: &mut Jobs) -> Result<i64, Error> {
+pub(crate) fn eval_arith(expr: &Word, jobs: &mut Jobs) -> Result<i64, Error> {
     let text = expand_arith(expr, jobs)?;
     arith_value(&text, jobs)
 }
 
 /// Expand an arithmetic expression: its parameters, command substitutions and quotes.
-pub fn expand_arith(expr: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+pub(crate) fn expand_arith(expr: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     let result = expand_arith_here(expr, jobs);
     stop_on_error(result, jobs)
 }
@@ -673,14 +673,14 @@ fn expand_arith_here(expr: &Word, jobs: &mut Jobs) -> Result<String, Error> {
 }
 
 /// Evaluate an expanded arithmetic expression ($((...)): an error stops the command).
-pub fn arith_value(text: &str, jobs: &mut Jobs) -> Result<i64, Error> {
+pub(crate) fn arith_value(text: &str, jobs: &mut Jobs) -> Result<i64, Error> {
     let result = arith_status(text, jobs);
     stop_on_error(result, jobs)
 }
 
 /// Evaluate an expanded arithmetic expression for `(( ))` and `for (( ))`, where an error is
 /// only a failed command (as bash), not one that stops it.
-pub fn arith_status(text: &str, jobs: &mut Jobs) -> Result<i64, Error> {
+pub(crate) fn arith_status(text: &str, jobs: &mut Jobs) -> Result<i64, Error> {
     super::arith::eval(text, &mut ShellVars(jobs))
 }
 
@@ -708,7 +708,7 @@ impl super::arith::Vars for ShellVars<'_> {
 }
 
 /// Expand a word as a glob pattern (for ${x#pattern}): quoted characters match themselves.
-pub fn expand_pattern(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
+pub(crate) fn expand_pattern(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     let result = expand_pattern_here(word, jobs);
     stop_on_error(result, jobs)
 }
@@ -720,7 +720,7 @@ fn expand_pattern_here(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
 }
 
 /// Expand a redirection's target: it must be one field.
-pub fn expand_target(word: &Word, jobs: &mut Jobs) -> Result<OsString, Error> {
+pub(crate) fn expand_target(word: &Word, jobs: &mut Jobs) -> Result<OsString, Error> {
     // Only an interactive shell globs a redirection's word (POSIX 2.7, as dash and bash).
     let glob = jobs.interactive();
     let result = expand_words_globbing(std::slice::from_ref(word), glob, jobs);

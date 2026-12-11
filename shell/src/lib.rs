@@ -1,3 +1,10 @@
+//! A POSIX shell: parser, expansion, execution, built-ins and job control.  slosh embeds it for
+//! its shell commands, and the `shell` binary runs it on its own.
+//!
+//! Only what those two use is `pub`; everything else is `pub(crate)`, so the compiler reports
+//! code nothing calls.  Making an item `pub` adds it to what slosh may depend on: prefer adding
+//! a function here over opening up a module's internals.
+
 /// println! for built-ins: never panics (stdout closed, or a pipe with no reader), and a failed
 /// write makes the built-in fail with a write error, as in sh (see write_stdout).
 macro_rules! outln {
@@ -27,9 +34,9 @@ pub mod posix;
 mod printf;
 pub mod run;
 pub mod signals;
-pub mod stack;
+mod stack;
 pub mod startup;
-pub mod test_builtin;
+mod test_builtin;
 pub mod traps;
 
 /// The shell's argv\[0\] as it was started (`$0` of `sh -c` without a name, or of a script
@@ -69,7 +76,7 @@ pub fn set_script_name(name: Option<String>) -> Option<String> {
 }
 
 /// The name of the script running (see set_script_name).
-pub fn script_name() -> Option<String> {
+pub(crate) fn script_name() -> Option<String> {
     SCRIPT_NAME.with(|script| script.borrow().clone())
 }
 

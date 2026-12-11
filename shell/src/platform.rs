@@ -135,9 +135,9 @@ pub trait Platform {
     }
 }
 
-pub type Pid = <Sys as Platform>::Pid;
+pub(crate) type Pid = <Sys as Platform>::Pid;
 pub type FileDesc = <Sys as Platform>::FileDesc;
-pub type TermSettings = <Sys as Platform>::TermSettings;
+pub(crate) type TermSettings = <Sys as Platform>::TermSettings;
 
 /// Trait to turn a UnixFileDesc into another object (like File).
 pub trait FromFileDesc {
@@ -150,8 +150,8 @@ pub trait FromFileDesc {
 /// Holder for setting or getting rlimits (get/setrlimit).
 #[derive(Copy, Clone, Debug)]
 pub struct RLimitVals {
-    pub current: u64,
-    pub max: u64,
+    pub(crate) current: u64,
+    pub(crate) max: u64,
 }
 
 /// Abstraction over the various rlimits.

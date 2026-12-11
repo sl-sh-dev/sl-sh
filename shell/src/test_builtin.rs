@@ -11,7 +11,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 /// Run test (name "test") or `[` (name "[", whose last argument must be `]`): status 0 if the
 /// expression is true, 1 if false, 2 (after an error message) if it is malformed.
-pub fn test(name: &str, args: &[OsString], jobs: &Jobs) -> i32 {
+pub(crate) fn test(name: &str, args: &[OsString], jobs: &Jobs) -> i32 {
     let mut args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     if name == "[" {
         if args.last().map(|arg| arg.as_bytes()) != Some(b"]") {

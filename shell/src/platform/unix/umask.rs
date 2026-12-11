@@ -3,12 +3,12 @@
 
 use std::io;
 
-pub use nix::libc::mode_t;
+pub(crate) use nix::libc::mode_t;
 
 /// The new mask for `umask text` when the mask is `current`: an octal number (up to 7777), or
 /// a symbolic mode (`u=rwx,g+w,o-rwx`) applied to the permissions the mask allows, as chmod
 /// applies one to a file's mode.
-pub fn parse_umask(current: mode_t, text: &str) -> Result<mode_t, String> {
+pub(crate) fn parse_umask(current: mode_t, text: &str) -> Result<mode_t, String> {
     if text.starts_with(|ch: char| ch.is_ascii_digit()) {
         return mode_t::from_str_radix(text, 8)
             .ok()
@@ -91,7 +91,7 @@ fn class_bits(ch: char) -> Option<mode_t> {
 }
 
 /// The mask as `umask -S` writes it: the permissions it allows (`u=rwx,g=rx,o=rx`).
-pub fn symbolic(mask: mode_t) -> String {
+pub(crate) fn symbolic(mask: mode_t) -> String {
     let perms = !mask & 0o777;
     ["u", "g", "o"]
         .iter()
@@ -112,20 +112,23 @@ pub fn symbolic(mask: mode_t) -> String {
 
 /// If mask_string is a mode string then merge it with umask and set the current umask.
 /// If mask_string is an int then treat it as a umask and set the current umask (no merge)).
-pub fn merge_and_set_umask(current_umask: mode_t, mask_string: &str) -> Result<mode_t, io::Error> {
+pub(crate) fn merge_and_set_umask(
+    current_umask: mode_t,
+    mask_string: &str,
+) -> Result<mode_t, io::Error> {
     let mask = parse_umask(current_umask, mask_string).map_err(io::Error::other)?;
     set_umask(mask)?;
     Ok(mask)
 }
 
 /// Clears the current umask and returns the previous umask.
-pub fn get_and_clear_umask() -> mode_t {
+pub(crate) fn get_and_clear_umask() -> mode_t {
     // Safety: umask can't fail.
     unsafe { nix::libc::umask(0) }
 }
 
 /// Set current umask to umask.
-pub fn set_umask(umask: mode_t) -> Result<(), io::Error> {
+pub(crate) fn set_umask(umask: mode_t) -> Result<(), io::Error> {
     // Safety: umask can't fail.
     unsafe { nix::libc::umask(umask) };
     Ok(())

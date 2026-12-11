@@ -7,7 +7,7 @@
 //! (x='y + 1'), and an unset or empty variable is 0.  Errors are worded as bash's.
 
 /// Where variables are read and set.
-pub trait Vars {
+pub(crate) trait Vars {
     fn get(&self, name: &str) -> Option<String>;
     fn set(&mut self, name: &str, value: i64) -> Result<(), String>;
     /// set -u: reading an unset variable is an error.
@@ -17,12 +17,12 @@ pub trait Vars {
 }
 
 /// Evaluate an expression.  An empty expression is 0.
-pub fn eval(text: &str, vars: &mut dyn Vars) -> Result<i64, String> {
+pub(crate) fn eval(text: &str, vars: &mut dyn Vars) -> Result<i64, String> {
     eval_depth(text, vars, 0)
 }
 
 /// True if text is a valid expression (checked without evaluating it).
-pub fn check(text: &str) -> bool {
+pub(crate) fn check(text: &str) -> bool {
     struct NoVars;
     impl Vars for NoVars {
         fn get(&self, _: &str) -> Option<String> {

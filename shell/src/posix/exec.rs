@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 /// Parse text (substituting aliases) and run it.  Returns the exit status, or the syntax error
 /// (nothing is run then).
-pub fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
+pub(crate) fn run_text(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
     // Its lines are counted from the line it starts on (set by whatever reads the script).
     let program = {
         let jobs = &*jobs;
@@ -567,7 +567,7 @@ pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
 /// forked `$(...)`): the program its last command runs replaces the shell instead of being
 /// forked, as in dash and bash (`sh -c 'cmd'` is one process, not two).  Not with a trap set,
 /// which still has to run (see run_command).
-pub fn run_program_last(program: &Program, jobs: &mut Jobs) -> i32 {
+pub(crate) fn run_program_last(program: &Program, jobs: &mut Jobs) -> i32 {
     if jobs.interactive() {
         crate::signals::take_interrupt();
     }
@@ -677,7 +677,7 @@ fn errexit_check(status: i32, jobs: &mut Jobs) {
 }
 
 /// Exit the shell (exit, set -e) with status, after its EXIT trap.
-pub fn exit_shell(status: i32, jobs: &mut Jobs) -> ! {
+pub(crate) fn exit_shell(status: i32, jobs: &mut Jobs) -> ! {
     let status = crate::traps::run_exit_trap(status, jobs);
     let _ = io::stdout().flush();
     std::process::exit(status);
@@ -1818,7 +1818,7 @@ fn redirect_subshell(command: &Command, jobs: &mut Jobs) -> i32 {
 
 /// Run program in a child with its standard output read back (command substitution).  Its
 /// status is kept for a command with no words (see Jobs::take_subst_status).
-pub fn capture(program: &Program, jobs: &mut Jobs) -> String {
+pub(crate) fn capture(program: &Program, jobs: &mut Jobs) -> String {
     let mut output = Vec::new();
     let mut job = jobs.new_job();
     // As in sh, a command substitution has no job control: it stays in the shell's process
@@ -1918,7 +1918,7 @@ fn trace_line(text: &str, jobs: &mut Jobs) {
 
 /// Expand text as a prompt is (PS1, PS4, $ENV): parameters, `$(...)` and `$((...))`, without
 /// tracing what that runs (set -x) and leaving $? alone.  An error leaves the text as it is.
-pub fn expand_quietly(text: &str, jobs: &mut Jobs) -> String {
+pub(crate) fn expand_quietly(text: &str, jobs: &mut Jobs) -> String {
     let jump = jobs.jump();
     let xtrace = jobs.option(Opt::Xtrace);
     let status = jobs.last_status();

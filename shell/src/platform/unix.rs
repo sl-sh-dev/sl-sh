@@ -11,7 +11,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::jobs::{Job, JobStatus, Jobs};
-pub use crate::platform::unix::umask::mode_t;
+pub(crate) use crate::platform::unix::umask::mode_t;
 use crate::platform::{FromFileDesc, Platform, RLimit, RLimitVals};
 use crate::signals::{note_interrupt, test_clear_sigint};
 use nix::libc;
@@ -25,9 +25,9 @@ mod umask;
 
 // macos does not define __rlimit_resource_t...
 #[cfg(not(any(target_env = "gnu", target_env = "uclibc")))]
-pub type RlimitResource = nix::libc::c_int;
+pub(crate) type RlimitResource = nix::libc::c_int;
 #[cfg(any(target_env = "gnu", target_env = "uclibc"))]
-pub type RlimitResource = nix::libc::__rlimit_resource_t;
+pub(crate) type RlimitResource = nix::libc::__rlimit_resource_t;
 
 /// The shell's terminal fd (see Platform::keep_terminal).
 static TERMINAL: AtomicI32 = AtomicI32::new(libc::STDIN_FILENO);
@@ -572,11 +572,9 @@ pub struct UnixTermSettings(termios::Termios);
 
 /// The rlimit value that means "no limit" (it is not u64::MAX on every platform).
 #[allow(clippy::unnecessary_cast)]
-pub const RLIM_INFINITY: u64 = libc::RLIM_INFINITY as u64;
+pub(crate) const RLIM_INFINITY: u64 = libc::RLIM_INFINITY as u64;
 
 pub const STDIN_FILENO: UnixFileDesc = UnixFileDesc(0);
-pub const STDOUT_FILENO: UnixFileDesc = UnixFileDesc(1);
-pub const STDERR_FILENO: UnixFileDesc = UnixFileDesc(2);
 
 trait IsMinusOne {
     fn is_minus_one(&self) -> bool;
@@ -601,7 +599,7 @@ fn cvt<T: IsMinusOne>(t: T) -> Result<T, io::Error> {
 }
 
 /// An OS signal.
-pub type OsSignal = i32;
+pub(crate) type OsSignal = i32;
 
 fn os2c(s: &OsStr, saw_nul: &mut bool) -> CString {
     CString::new(s.as_bytes()).unwrap_or_else(|_e| {
