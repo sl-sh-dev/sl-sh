@@ -4,6 +4,7 @@
 use super::ast::{Param, Word, WordPart};
 use super::exec;
 use crate::jobs::Jobs;
+use std::collections::HashMap;
 use std::ffi::OsString;
 
 /// A failed expansion (`${x?}`, a bad substitution): the message to print.
@@ -460,7 +461,7 @@ fn remove_affix(value: &str, pattern: &str, op: &str) -> String {
 
 /// An unquoted character of a word, or another part (brace expansion looks only at unquoted
 /// text).
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Item<'a> {
     Char(char),
     Part(&'a WordPart),
@@ -469,18 +470,28 @@ enum Item<'a> {
 /// A piece of a brace expansion's result: literal text, or one of the word's other parts.  The
 /// parts are borrowed, not copied: one can hold a deeply nested `$(...)`, and copying it could
 /// take more stack than is left.
+#[derive(Clone)]
 enum Piece<'a> {
     Lit(String),
     Part(&'a WordPart),
 }
 
+/// The most words brace expansion makes of a word (or values a {start..end} range gives), and
+/// the most text in all of them (in chars, with each of the word's other parts as one): a word
+/// that would make more stays as it is (not expanded), rather than take all the memory there
+/// is.  Both are counted before any word is made.
+const MAX_BRACE_WORDS: u64 = 1 << 20;
+const MAX_BRACE_CHARS: u64 = 1 << 26;
+
 /// Brace expansion, as in bash: a{b,c}d is abd acd, {1..3} is 1 2 3 and {a..c} is a b c.
 /// Only unquoted braces and commas count, and a brace with no comma or range is left alone.
-/// Each result is a word's pieces.
-fn brace_expand(word: &Word) -> Vec<Vec<Piece<'_>>> {
+/// As in bash, the text before a brace that expands isn't looked at again: {1..{3,5}} is
+/// {1..3} {1..5}.  Each result is a word's pieces.  Braces nested too deeply are an error.
+fn brace_expand(word: &Word) -> Result<Vec<Vec<Piece<'_>>>, Error> {
     let has_brace = |part: &WordPart| matches!(part, WordPart::Lit(text) if text.contains('{'));
+    let unexpanded = || vec![word.0.iter().map(Piece::Part).collect()];
     if !word.0.iter().any(has_brace) {
-        return vec![word.0.iter().map(Piece::Part).collect()];
+        return Ok(unexpanded());
     }
     let items: Vec<Item> = word
         .0
@@ -490,81 +501,283 @@ fn brace_expand(word: &Word) -> Vec<Vec<Piece<'_>>> {
             part => vec![Item::Part(part)],
         })
         .collect();
-    let mut expanded = Vec::new();
-    brace_items(&items, &mut expanded);
-    if expanded.len() > MAX_BRACE_WORDS {
-        return vec![word.0.iter().map(Piece::Part).collect()];
+    let braces = Braces::new(&items);
+    let too_deep = || Error::from(crate::stack::TOO_DEEP);
+    let size = braces.size(0, items.len()).ok_or_else(too_deep)?;
+    if size.words > MAX_BRACE_WORDS || size.chars > MAX_BRACE_CHARS {
+        return Ok(unexpanded());
     }
-    expanded
-        .into_iter()
-        .map(|items| {
-            let mut pieces = Vec::new();
-            for item in items {
-                match (item, pieces.last_mut()) {
-                    (Item::Char(ch), Some(Piece::Lit(text))) => text.push(ch),
-                    (Item::Char(ch), _) => pieces.push(Piece::Lit(ch.to_string())),
-                    (Item::Part(part), _) => pieces.push(Piece::Part(part)),
+    braces.build(0, items.len()).ok_or_else(too_deep)
+}
+
+/// A word's items, with each `{`'s matching `}` and the commas between its alternatives, found
+/// in one pass: looking at the word again for each brace would take time that grows with the
+/// square of its length.
+struct Braces<'w, 'a> {
+    items: &'w [Item<'a>],
+    /// For each `{` with a matching `}`, where that is (None for anything else).
+    close: Vec<Option<usize>>,
+    /// For each `{` with commas at its level, where they are.
+    commas: HashMap<usize, Vec<usize>>,
+}
+
+/// A brace's alternatives: the items between its commas (as ranges of the word), or a range's
+/// values.
+enum Alternatives {
+    Commas(Vec<(usize, usize)>),
+    Range(BraceRange),
+}
+
+/// The size of a brace expansion: how many words, and how many chars in all of them.
+#[derive(Clone, Copy)]
+struct Size {
+    words: u64,
+    chars: u64,
+}
+
+impl Size {
+    /// The size of each of these words followed by each of the next's.
+    fn then(self, next: Size) -> Size {
+        Size {
+            words: self.words.saturating_mul(next.words),
+            chars: self
+                .chars
+                .saturating_mul(next.words)
+                .saturating_add(next.chars.saturating_mul(self.words)),
+        }
+    }
+}
+
+impl<'w, 'a> Braces<'w, 'a> {
+    fn new(items: &'w [Item<'a>]) -> Self {
+        let mut close = vec![None; items.len()];
+        let mut commas: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut open = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                Item::Char('{') => open.push(i),
+                Item::Char('}') => {
+                    if let Some(o) = open.pop() {
+                        close[o] = Some(i);
+                    }
+                }
+                Item::Char(',') => {
+                    if let Some(&o) = open.last() {
+                        commas.entry(o).or_default().push(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Braces {
+            items,
+            close,
+            commas,
+        }
+    }
+
+    /// The first brace in items[lo..hi] that expands: where it starts and ends, and its
+    /// alternatives.
+    fn first(&self, lo: usize, hi: usize) -> Option<(usize, usize, Alternatives)> {
+        (lo..hi).find_map(|open| {
+            let close = self.close[open].filter(|&close| close < hi)?;
+            let alternatives = match self.commas.get(&open) {
+                Some(commas) => {
+                    let bounds: Vec<usize> = std::iter::once(open)
+                        .chain(commas.iter().copied())
+                        .chain([close])
+                        .collect();
+                    Alternatives::Commas(bounds.windows(2).map(|w| (w[0] + 1, w[1])).collect())
+                }
+                None => Alternatives::Range(brace_range(&self.items[open + 1..close])?),
+            };
+            Some((open, close, alternatives))
+        })
+    }
+
+    /// The size of the expansion of items[lo..hi], without making it (None if the stack is
+    /// nearly used up).  A word is a run of text and braces: each brace is a call, the run is
+    /// a loop.
+    fn size(&self, mut lo: usize, hi: usize) -> Option<Size> {
+        if crate::stack::low() {
+            return None;
+        }
+        let text = |len: usize| Size {
+            words: 1,
+            chars: len as u64,
+        };
+        let mut size = text(0);
+        while let Some((open, close, alternatives)) = self.first(lo, hi) {
+            let alternatives = match alternatives {
+                Alternatives::Commas(bounds) => {
+                    let mut all = Size { words: 0, chars: 0 };
+                    for (start, end) in bounds {
+                        let one = self.size(start, end)?;
+                        all.words = all.words.saturating_add(one.words);
+                        all.chars = all.chars.saturating_add(one.chars);
+                    }
+                    all
+                }
+                Alternatives::Range(range) => range.size(),
+            };
+            size = size.then(text(open - lo)).then(alternatives);
+            lo = close + 1;
+        }
+        Some(size.then(text(hi - lo)))
+    }
+
+    /// The expansion of items[lo..hi] (None if the stack is nearly used up).
+    fn build(&self, mut lo: usize, hi: usize) -> Option<Vec<Vec<Piece<'a>>>> {
+        if crate::stack::low() {
+            return None;
+        }
+        let mut words = vec![Vec::new()];
+        while let Some((open, close, alternatives)) = self.first(lo, hi) {
+            let mut alternatives = match alternatives {
+                Alternatives::Commas(bounds) => {
+                    let mut all = Vec::new();
+                    for (start, end) in bounds {
+                        all.extend(self.build(start, end)?);
+                    }
+                    all
+                }
+                Alternatives::Range(range) => range
+                    .values()
+                    .into_iter()
+                    .map(|value| vec![Piece::Lit(value)])
+                    .collect(),
+            };
+            let text = self.pieces(lo, open);
+            let mut next = Vec::new();
+            let last = words.len().saturating_sub(1);
+            for (i, mut word) in words.into_iter().enumerate() {
+                join(&mut word, text.iter().cloned());
+                if i == last {
+                    // The alternatives aren't needed again: move them (with nested braces, a
+                    // copy each time would take time that grows with the square of the depth).
+                    for alternative in std::mem::take(&mut alternatives) {
+                        let mut word = word.clone();
+                        join(&mut word, alternative);
+                        next.push(word);
+                    }
+                } else {
+                    for alternative in &alternatives {
+                        let mut word = word.clone();
+                        join(&mut word, alternative.iter().cloned());
+                        next.push(word);
+                    }
                 }
             }
-            pieces
-        })
-        .collect()
-}
-
-fn brace_items<'a>(items: &[Item<'a>], out: &mut Vec<Vec<Item<'a>>>) {
-    // Too many already (see MAX_BRACE_WORDS): the caller gives up.
-    if out.len() > MAX_BRACE_WORDS {
-        return;
-    }
-    let is = |i: usize, c: char| matches!(items[i], Item::Char(ch) if ch == c);
-    for open in (0..items.len()).filter(|&i| is(i, '{')) {
-        let mut depth = 0;
-        let mut commas = Vec::new();
-        let Some(close) = (open..items.len()).find(|&i| {
-            if is(i, '{') {
-                depth += 1;
-            } else if is(i, '}') {
-                depth -= 1;
-            } else if is(i, ',') && depth == 1 {
-                commas.push(i);
-            }
-            depth == 0
-        }) else {
-            continue;
-        };
-        let alternatives: Vec<Vec<Item>> = if commas.is_empty() {
-            match brace_range(&items[open + 1..close]) {
-                Some(range) => range
-                    .iter()
-                    .map(|s| s.chars().map(Item::Char).collect())
-                    .collect(),
-                None => continue,
-            }
-        } else {
-            let bounds: Vec<usize> = std::iter::once(open).chain(commas).chain([close]).collect();
-            bounds
-                .windows(2)
-                .map(|w| items[w[0] + 1..w[1]].to_vec())
-                .collect()
-        };
-        for alternative in alternatives {
-            let mut new = items[..open].to_vec();
-            new.extend(alternative);
-            new.extend_from_slice(&items[close + 1..]);
-            brace_items(&new, out);
+            words = next;
+            lo = close + 1;
         }
-        return;
+        let text = self.pieces(lo, hi);
+        for word in &mut words {
+            join(word, text.iter().cloned());
+        }
+        Some(words)
     }
-    out.push(items.to_vec());
+
+    /// items[lo..hi] as pieces: each run of characters is one piece of text.
+    fn pieces(&self, lo: usize, hi: usize) -> Vec<Piece<'a>> {
+        let mut pieces = Vec::new();
+        for item in &self.items[lo..hi] {
+            match (item, pieces.last_mut()) {
+                (Item::Char(ch), Some(Piece::Lit(text))) => text.push(*ch),
+                (Item::Char(ch), _) => pieces.push(Piece::Lit(ch.to_string())),
+                (Item::Part(part), _) => pieces.push(Piece::Part(part)),
+            }
+        }
+        pieces
+    }
 }
 
-/// The most words brace expansion makes of a word (or values a {start..end} range gives): a
-/// word that would make more stays as it is (not expanded), rather than take all the memory
-/// there is.
-const MAX_BRACE_WORDS: usize = 1 << 20;
+/// Add pieces to the end of a word: text after text joins it.
+fn join<'a>(word: &mut Vec<Piece<'a>>, pieces: impl IntoIterator<Item = Piece<'a>>) {
+    for piece in pieces {
+        match (piece, word.last_mut()) {
+            (Piece::Lit(more), Some(Piece::Lit(text))) => text.push_str(&more),
+            (piece, _) => word.push(piece),
+        }
+    }
+}
 
-/// The values of a {start..end} range of numbers or letters.
-fn brace_range(items: &[Item]) -> Option<Vec<String>> {
+/// A {start..end} range of numbers or letters (the start and end as given).
+enum BraceRange {
+    Numbers(i64, i64),
+    Letters(u8, u8),
+}
+
+impl BraceRange {
+    fn values(&self) -> Vec<String> {
+        let range = |a: i64, b: i64| -> Vec<i64> {
+            if a <= b {
+                (a..=b).collect()
+            } else {
+                (b..=a).rev().collect()
+            }
+        };
+        match *self {
+            BraceRange::Numbers(a, b) => range(a, b).iter().map(i64::to_string).collect(),
+            BraceRange::Letters(a, b) => range(a.into(), b.into())
+                .into_iter()
+                .map(|b| (b as u8 as char).to_string())
+                .collect(),
+        }
+    }
+
+    fn size(&self) -> Size {
+        match *self {
+            BraceRange::Numbers(a, b) => Size {
+                words: a.abs_diff(b) + 1,
+                chars: decimal_chars(a.min(b), a.max(b)),
+            },
+            BraceRange::Letters(a, b) => {
+                let words = u64::from(a.abs_diff(b)) + 1;
+                Size {
+                    words,
+                    chars: words,
+                }
+            }
+        }
+    }
+}
+
+/// How many chars all the numbers from lo to hi take written out (with a - for each one below
+/// 0).
+fn decimal_chars(lo: i64, hi: i64) -> u64 {
+    // From lo to hi, both 0 or more: count the numbers with each number of digits.
+    let non_negative = |lo: i128, hi: i128| -> i128 {
+        let (mut total, mut start, mut end, mut digits) = (0, 0, 9, 1);
+        loop {
+            let (a, b) = (lo.max(start), hi.min(end));
+            if a <= b {
+                total += (b - a + 1) * digits;
+            }
+            if end >= hi {
+                return total;
+            }
+            (start, end, digits) = (end + 1, end * 10 + 9, digits + 1);
+        }
+    };
+    let (lo, hi) = (i128::from(lo), i128::from(hi));
+    let mut total = 0;
+    if hi >= 0 {
+        total += non_negative(lo.max(0), hi);
+    }
+    if lo < 0 {
+        let (a, b) = (-hi.min(-1), -lo);
+        total += non_negative(a, b) + (b - a + 1);
+    }
+    u64::try_from(total).unwrap_or(u64::MAX)
+}
+
+/// The range a brace's items give, if they are one: numbers or letters.
+fn brace_range(items: &[Item]) -> Option<BraceRange> {
+    // The longest is two of i64::MIN and the "..": don't make text of a longer brace.
+    if items.len() > 2 * 20 + 2 {
+        return None;
+    }
     let text: String = items
         .iter()
         .map(|item| match item {
@@ -573,30 +786,17 @@ fn brace_range(items: &[Item]) -> Option<Vec<String>> {
         })
         .collect::<Option<_>>()?;
     let (start, end) = text.split_once("..")?;
-    let range = |a: i64, b: i64| -> Vec<i64> {
-        if a <= b {
-            (a..=b).collect()
-        } else {
-            (b..=a).rev().collect()
-        }
-    };
     if let (Ok(a), Ok(b)) = (start.parse::<i64>(), end.parse::<i64>()) {
-        if (i128::from(a) - i128::from(b)).abs() >= MAX_BRACE_WORDS as i128 {
+        if a.abs_diff(b) >= MAX_BRACE_WORDS {
             return None;
         }
-        return Some(range(a, b).iter().map(i64::to_string).collect());
+        return Some(BraceRange::Numbers(a, b));
     }
     let letter = |s: &str| match s.as_bytes() {
-        [b] if b.is_ascii_alphabetic() => Some(*b as i64),
+        [b] if b.is_ascii_alphabetic() => Some(*b),
         _ => None,
     };
-    let values = range(letter(start)?, letter(end)?);
-    Some(
-        values
-            .into_iter()
-            .map(|b| (b as u8 as char).to_string())
-            .collect(),
-    )
+    Some(BraceRange::Letters(letter(start)?, letter(end)?))
 }
 
 /// An expansion error (`${x?}`, a bad arithmetic expression ...) stops the command, and ends a
@@ -624,19 +824,21 @@ fn expand_words_globbing(
     jobs: &mut Jobs,
 ) -> Result<Vec<OsString>, Error> {
     let mut fields = Fields::new(jobs, Mode::Fields);
-    for pieces in words.iter().flat_map(brace_expand) {
-        for piece in pieces {
-            match piece {
-                Piece::Lit(text) => fields.part(&WordPart::Lit(text), false)?,
-                Piece::Part(part) => fields.part(part, false)?,
+    for word in words {
+        for pieces in brace_expand(word)? {
+            for piece in pieces {
+                match piece {
+                    Piece::Lit(text) => fields.part(&WordPart::Lit(text), false)?,
+                    Piece::Part(part) => fields.part(part, false)?,
+                }
             }
-        }
-        // A ~ at the end of a word doesn't reach into the next one (~ /x).
-        fields.tilde_slash = false;
-        // Each word ends a field, unless it expanded to nothing ($empty, "$@" with no
-        // parameters).
-        if let Some(field) = fields.current.take() {
-            fields.done.push(field);
+            // A ~ at the end of a word doesn't reach into the next one (~ /x).
+            fields.tilde_slash = false;
+            // Each word ends a field, unless it expanded to nothing ($empty, "$@" with no
+            // parameters).
+            if let Some(field) = fields.current.take() {
+                fields.done.push(field);
+            }
         }
     }
     Ok(fields.finish_globbing(glob))
@@ -831,6 +1033,63 @@ mod tests {
             expand("echo {} {a} '{a,b}' {a\\,b} {a,b", &mut jobs),
             ["echo", "{}", "{a}", "{a,b}", "{a,b}", "{a,b"]
         );
+        // The text before a brace that expands isn't looked at again (as bash).
+        assert_eq!(
+            expand("echo {1..{3,5}} x{{a,b}}y {a,{b,c}d}e", &mut jobs),
+            [
+                "echo", "{1..3}", "{1..5}", "x{a}y", "x{b}y", "ae", "bde", "cde"
+            ]
+        );
+        assert_eq!(
+            expand("echo {a,b}{1..2}{,x}", &mut jobs),
+            ["echo", "a1", "a1x", "a2", "a2x", "b1", "b1x", "b2", "b2x"]
+        );
+    }
+
+    #[test]
+    fn brace_sizes() {
+        // The size counted before making the words is the size of the words made.
+        for text in [
+            "a{b,c}d",
+            "{1..3}{a..c}x",
+            "{-12..3}",
+            "{99..101}y",
+            "p{a,{b,c{1..20}}}q{,}r",
+            "{{a,b}}",
+            "x{a,b",
+        ] {
+            let items: Vec<Item> = text.chars().map(Item::Char).collect();
+            let braces = Braces::new(&items);
+            let size = braces.size(0, items.len()).unwrap();
+            let words = braces.build(0, items.len()).unwrap();
+            let chars: usize = words
+                .iter()
+                .flatten()
+                .map(|piece| match piece {
+                    Piece::Lit(text) => text.chars().count(),
+                    Piece::Part(_) => 1,
+                })
+                .sum();
+            assert_eq!(
+                (size.words, size.chars),
+                (words.len() as u64, chars as u64),
+                "{text}"
+            );
+        }
+        let written = |lo: i64, hi: i64| (lo..=hi).map(|n| n.to_string().len() as u64).sum::<u64>();
+        for (lo, hi) in [
+            (0, 0),
+            (-1, -1),
+            (-10, 10),
+            (-1000, -9),
+            (9, 1001),
+            (-5, 0),
+            (0, 99_999),
+        ] {
+            assert_eq!(decimal_chars(lo, hi), written(lo, hi), "{lo}..{hi}");
+        }
+        assert_eq!(decimal_chars(i64::MAX, i64::MAX), 19);
+        assert_eq!(decimal_chars(i64::MIN, i64::MIN), 20);
     }
 
     #[test]

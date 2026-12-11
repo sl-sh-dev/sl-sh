@@ -94,7 +94,9 @@ design, a limitation, or open.
   `unalias` with no operands is status 0 (dash; bash: 2). **Minor.**
 - Brace expansion (not in POSIX) has no `{01..03}` zero padding or
   `{a..e..2}` step, and a word that would expand to more than about a
-  million words stays as it is. **By design.**
+  million words, or 64 MiB of text, stays as it is (counted before any
+  word is made). Braces nested thousands deep are an error ("nesting too
+  deep"; bash runs out of stack). **By design.**
 - The order of expansion before a program and before a built-in differs:
   for a program, redirection targets are expanded before the assignments
   (as dash); for a built-in, after them (as bash). It only shows when both
