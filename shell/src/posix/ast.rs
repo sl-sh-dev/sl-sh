@@ -475,9 +475,10 @@ fn heredoc_text(body: &Word) -> Result<String, fmt::Error> {
         parts => parts,
     };
     let mut text = String::new();
-    for part in parts {
+    for (i, part) in parts.iter().enumerate() {
         match part {
-            WordPart::Lit(lit) => text.push_str(lit),
+            WordPart::Lit(lit) if quoted => text.push_str(lit),
+            WordPart::Lit(lit) => write!(text, "{}", Lit(lit, parts.get(i + 1)))?,
             WordPart::Quoted(lit) if quoted => text.push_str(lit),
             WordPart::Quoted(lit) => {
                 for ch in lit.chars() {
@@ -598,6 +599,30 @@ pub(crate) fn function_text(name: &str, body: &Command) -> Option<String> {
     Some(text)
 }
 
+/// A program as shell text that reads back: each item on its own line, followed by the bodies
+/// of its here-documents.  None if the stack ran low writing it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn program_text(program: &Program) -> Option<String> {
+    let mut text = String::new();
+    for item in &program.0 {
+        write!(text, "{}", item.and_or).ok()?;
+        if item.background {
+            text.push_str(" &");
+        }
+        let mut bodies = Vec::new();
+        for pipeline in
+            std::iter::once(&item.and_or.first).chain(item.and_or.rest.iter().map(|(_, p)| p))
+        {
+            for command in &pipeline.commands {
+                heredoc_bodies(command, &mut bodies).ok()?;
+            }
+        }
+        text.push_str(&heredoc_lines(&bodies).ok()?);
+        text.push('\n');
+    }
+    Some(text)
+}
+
 /// Display text that can fail: None if the stack ran low writing it (a deeply nested
 /// command; to_string() would panic).
 pub(crate) fn try_text<T: Display + ?Sized>(value: &T) -> Option<String> {
@@ -616,30 +641,53 @@ impl Display for Word {
         if crate::stack::low() {
             return Err(fmt::Error);
         }
-        // Quoted parts next to each other are written as one ('it'\''s', not 'it''\''''s').
-        let mut quoted = String::new();
-        for part in &self.0 {
+        // Quoted parts next to each other are written as one ('it'\''s', not 'it''\''''s').  An
+        // empty one is written too: `''` alone is an empty field, `$x''` one even if x is empty.
+        let mut quoted: Option<String> = None;
+        for (i, part) in self.0.iter().enumerate() {
             if let WordPart::Quoted(text) = part {
-                quoted.push_str(text);
+                quoted.get_or_insert_default().push_str(text);
                 continue;
             }
-            if !quoted.is_empty() {
-                single_quote(f, &std::mem::take(&mut quoted))?;
+            if let Some(text) = quoted.take() {
+                single_quote(f, &text)?;
             }
-            write!(f, "{part}")?;
+            match part {
+                WordPart::Lit(text) => write_lit(f, text, self.0.get(i + 1))?,
+                part => write!(f, "{part}")?,
+            }
         }
-        if !quoted.is_empty() {
-            single_quote(f, &quoted)?;
+        if let Some(text) = quoted {
+            single_quote(f, &text)?;
         }
         Ok(())
     }
 }
 
-/// Write text in single quotes ('it'\''s').
-/// The parts of a "..." word, or of an arithmetic expression, without the quotes.
+/// Unquoted text.  A `$` at its end that another part follows was a `$` alone (before a
+/// backquote, a quote or an escaped character): written as `\$`, or the two would read back as
+/// one expansion (`` $`cmd` `` as `$$(cmd)`, `$\z` as `$'z'`).
+fn write_lit(f: &mut Formatter<'_>, text: &str, next: Option<&WordPart>) -> fmt::Result {
+    match text.strip_suffix('$') {
+        Some(before) if next.is_some() => write!(f, "{before}\\$"),
+        _ => f.write_str(text),
+    }
+}
+
+/// Unquoted text and the part after it, written with write_lit.
+struct Lit<'a>(&'a str, Option<&'a WordPart>);
+
+impl Display for Lit<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write_lit(f, self.0, self.1)
+    }
+}
+
+/// The parts of a "..." word without the quotes.
 fn write_dquoted(f: &mut Formatter<'_>, parts: &[WordPart]) -> fmt::Result {
-    for part in parts {
+    for (i, part) in parts.iter().enumerate() {
         match part {
+            WordPart::Lit(text) => write_lit(f, text, parts.get(i + 1))?,
             WordPart::Quoted(text) => {
                 for ch in text.chars() {
                     if matches!(ch, '$' | '`' | '"' | '\\') {
@@ -708,6 +756,7 @@ fn write_arith(f: &mut Formatter<'_>, expr: &Word) -> fmt::Result {
     Ok(())
 }
 
+/// Write text in single quotes ('it'\''s').
 fn single_quote(f: &mut Formatter<'_>, text: &str) -> fmt::Result {
     write!(f, "'{}'", text.replace('\'', r"'\''"))
 }
@@ -744,5 +793,310 @@ impl Display for WordPart {
             WordPart::Tilde(user) => write!(f, "~{user}"),
             WordPart::BadSubst(text) => f.write_str(text),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::posix::parse::parse;
+
+    fn no_aliases(_: &str) -> Option<String> {
+        None
+    }
+
+    /// A tree with what printing may change made the same: no line numbers; each character of
+    /// text a part of its own; in "..." every character quoted (quoting changes nothing
+    /// there), and a `$` never quoted (see write_lit); `''` dropped next to other quoted text.
+    fn normal(program: &Program) -> Program {
+        let mut program = program.clone();
+        normal_program(&mut program);
+        program
+    }
+
+    fn normal_program(program: &mut Program) {
+        for item in &mut program.0 {
+            let and_or = &mut item.and_or;
+            for pipeline in std::iter::once(&mut and_or.first)
+                .chain(and_or.rest.iter_mut().map(|(_, pipeline)| pipeline))
+            {
+                for command in &mut pipeline.commands {
+                    normal_command(command);
+                }
+            }
+        }
+    }
+
+    fn normal_command(command: &mut Command) {
+        command.line = 0;
+        for redirect in &mut command.redirects {
+            normal_word(&mut redirect.target, false);
+        }
+        match &mut command.kind {
+            CommandKind::Simple { assigns, words } => {
+                for assign in assigns {
+                    normal_word(&mut assign.value, false);
+                }
+                words.iter_mut().for_each(|word| normal_word(word, false));
+            }
+            CommandKind::For { words, .. } => {
+                for word in words.iter_mut().flatten() {
+                    normal_word(word, false);
+                }
+            }
+            CommandKind::Case { word, arms } => {
+                normal_word(word, false);
+                for arm in arms {
+                    arm.patterns
+                        .iter_mut()
+                        .for_each(|word| normal_word(word, false));
+                }
+            }
+            CommandKind::Arith(word) => normal_word(word, false),
+            CommandKind::ArithFor {
+                init, cond, step, ..
+            } => {
+                for word in [init, cond, step] {
+                    normal_word(word, false);
+                }
+            }
+            CommandKind::FuncDef { body, .. } => normal_command(Rc::make_mut(body)),
+            _ => {}
+        }
+        for program in command.kind.programs_mut() {
+            normal_program(program);
+        }
+    }
+
+    fn normal_word(word: &mut Word, in_dquotes: bool) {
+        let mut parts = Vec::new();
+        let mut empty_quotes = false;
+        let mut any_text = false;
+        for part in std::mem::take(&mut word.0) {
+            let (text, quoted) = match part {
+                WordPart::Lit(text) => (text, in_dquotes),
+                WordPart::Quoted(text) => (text, true),
+                WordPart::DQuoted(mut inner) => {
+                    let mut inner_word = Word(std::mem::take(&mut inner));
+                    normal_word(&mut inner_word, true);
+                    parts.push(WordPart::DQuoted(inner_word.0));
+                    continue;
+                }
+                WordPart::Param(mut param) => {
+                    if let Some((op, word)) = &mut param.op {
+                        // In "...", the word of - = ? + is read as in "..." (see write_param).
+                        normal_word(word, in_dquotes && !op.starts_with(['#', '%']));
+                    }
+                    parts.push(WordPart::Param(param));
+                    continue;
+                }
+                WordPart::CmdSubst(mut program) => {
+                    normal_program(&mut program);
+                    parts.push(WordPart::CmdSubst(program));
+                    continue;
+                }
+                WordPart::Arith(mut expr) => {
+                    normal_word(&mut expr, true);
+                    parts.push(WordPart::Arith(expr));
+                    continue;
+                }
+                part => {
+                    parts.push(part);
+                    continue;
+                }
+            };
+            empty_quotes |= quoted && text.is_empty();
+            any_text |= !text.is_empty();
+            for ch in text.chars() {
+                let ch = ch.to_string();
+                parts.push(if quoted && ch != "$" {
+                    WordPart::Quoted(ch)
+                } else {
+                    WordPart::Lit(ch)
+                });
+            }
+        }
+        // `''` matters only in a word with no text and no "..." ('' or $x''): any of those
+        // makes it a field, even if empty.
+        let field = any_text
+            || parts
+                .iter()
+                .any(|part| matches!(part, WordPart::DQuoted(_)));
+        if empty_quotes && !field {
+            parts.push(WordPart::Quoted(String::new()));
+        }
+        word.0 = parts;
+    }
+
+    /// Parse, print and parse again: the same tree (see normal).  Returns false if the text
+    /// doesn't parse.
+    fn round_trip(script: &str) -> bool {
+        let Ok(program) = parse(script, &no_aliases) else {
+            return false;
+        };
+        let text = program_text(&program).expect("printed");
+        let again = parse(&text, &no_aliases)
+            .unwrap_or_else(|err| panic!("{script:?}\nprinted as {text:?}\ndoesn't parse: {err}"));
+        assert_eq!(
+            normal(&program),
+            normal(&again),
+            "{script:?}\nprinted as {text:?}"
+        );
+        // And printing is stable from the second time (the first can write a lone `$` as `\$`,
+        // which reads back as quoted text).
+        let second = program_text(&again).expect("printed");
+        let third = program_text(&parse(&second, &no_aliases).expect("parses")).expect("printed");
+        assert_eq!(third, second, "{script:?}");
+        true
+    }
+
+    #[test]
+    fn printer_examples() {
+        // L14: '' and a $ alone.
+        for script in [
+            "set -- '' a",
+            "case $1 in '') echo e;; esac",
+            "echo $x'' \"\" ''\"\"",
+            "echo $`echo a` \"$`echo b`\" $\\z a$\\$ \"$\\\"\" $",
+            "echo $\"\" $'' a$'b'",
+            "x=$ y=a$ z=$''",
+        ] {
+            assert!(round_trip(script), "{script:?} doesn't parse");
+        }
+        let program = parse("echo $`echo a` '' $\\z", &no_aliases).unwrap();
+        assert_eq!(program.to_string(), r"echo \$$(echo a) '' \$'z'");
+    }
+
+    /// Words built from pieces that are hard to print, in commands of every kind.
+    fn generated_scripts(count: usize) -> Vec<String> {
+        const PIECES: &[&str] = &[
+            "a",
+            "b1",
+            "''",
+            "\"\"",
+            "$",
+            "\\$",
+            "$x",
+            "${x}",
+            "$1",
+            "$@",
+            "\"$@\"",
+            "$#",
+            "${x:-a b}",
+            "${x:+'q'}",
+            "\"${x:-'q' \\}}\"",
+            "${x#*/}",
+            "\"${x%%'.'*}\"",
+            "${#x}",
+            "$(echo a)",
+            "`echo b`",
+            "$`echo c`",
+            "$\\z",
+            "\\z",
+            "\\\\",
+            "'it'\\''s'",
+            "$'\\x41\\n'",
+            "$((1 + $x))",
+            "\"$((3*4))\"",
+            "~",
+            "~/d",
+            "*",
+            "\\*",
+            "[ab]",
+            "\"a b\"",
+            "\"$x$y\"",
+            "\"\\$x\"",
+            "\"a\\\"b\"",
+            "\"$\"",
+            "\"`echo d`\"",
+            "\"$`echo e`\"",
+            "=",
+            "x\\ y",
+            "\"$(echo \"f\")\"",
+            "\\'",
+            "'\"'",
+            "\"'\"",
+            "}",
+            "{",
+            "#",
+            "a#",
+            "\\#",
+            "$\"x\"",
+            "\"\\\\\"",
+            "!",
+            "%",
+        ];
+        let mut seed = 2026u64;
+        let mut rand = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let word = |rand: &mut dyn FnMut(usize) -> usize| {
+            let mut word = String::new();
+            for _ in 0..=rand(3) {
+                word.push_str(PIECES[rand(PIECES.len())]);
+            }
+            word
+        };
+        let mut scripts = Vec::new();
+        for _ in 0..count {
+            let mut script = String::new();
+            for _ in 0..=rand(4) {
+                let words: Vec<String> = (0..=rand(3)).map(|_| word(&mut rand)).collect();
+                let w = words.join(" ");
+                let line = match rand(12) {
+                    0 => format!("v={} echo {w}", word(&mut rand)),
+                    1 => format!("echo {w} >{}", word(&mut rand)),
+                    2 => format!(
+                        "case {} in {}|{}) echo {w};; esac",
+                        word(&mut rand),
+                        word(&mut rand),
+                        word(&mut rand)
+                    ),
+                    3 => format!("for i in {w}; do echo $i; done"),
+                    4 => format!("if echo {w}; then echo {}; fi", word(&mut rand)),
+                    5 => format!("f() {{ echo {w}; }}"),
+                    6 => format!("(echo {w}) | cat"),
+                    7 => format!("x=$(echo {w}) && echo \"$(echo {})\"", word(&mut rand)),
+                    8 => format!("cat <<E\n{w}\nE"),
+                    9 => format!("cat <<'E' && echo {w}\n{}\nE", word(&mut rand)),
+                    10 => format!("echo {w} &"),
+                    _ => format!("echo {w}"),
+                };
+                script.push_str(&line);
+                script.push('\n');
+            }
+            scripts.push(script);
+        }
+        scripts
+    }
+
+    #[test]
+    fn printer_round_trip_generated() {
+        let scripts = generated_scripts(4000);
+        let parsed = scripts.iter().filter(|script| round_trip(script)).count();
+        // (Most of them parse: the test tests something.)
+        assert!(parsed > scripts.len() / 2, "only {parsed} parse");
+    }
+
+    #[test]
+    fn printer_round_trip_sh_spec() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../slosh/tests/sh-spec");
+        let mut parsed = 0;
+        for entry in std::fs::read_dir(&dir).expect("sh-spec cases") {
+            let path = entry.expect("sh-spec case").path();
+            if path.extension().is_none_or(|ext| ext != "test") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("sh-spec case");
+            for case in text.split("\n#### ").skip(1) {
+                let body = case.split_once('\n').map_or("", |(_, body)| body);
+                let script = format!("{}\n", body.split("\n## ").next().unwrap_or_default());
+                parsed += usize::from(round_trip(&script));
+            }
+        }
+        assert!(parsed > 600, "only {parsed} parse");
     }
 }
