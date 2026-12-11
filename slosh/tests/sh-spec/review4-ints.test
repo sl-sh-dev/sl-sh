@@ -1,0 +1,225 @@
+# Cases from the fourth review of the shell crate (PRs/reviews/review4-harness:
+# the integer edge cases tables), kept where the shell agrees with bash or dash.
+# Converted once (the tables are not in the repository); each case name gives its table
+# and its number there.  The cases are ordinary cases now: edit them as any other.
+
+#### ints 3: set -- -ab -c; getopts abc x; OPTIND=1; getopts abc x; ec...
+set -- -ab -c; getopts abc x; OPTIND=1; getopts abc x; echo $x $OPTIND
+## skip: dash
+## stdout:
+a 1
+
+#### ints 5: set -- -a; getopts a: x; echo "$? $x $OPTARG $OPTIND"
+set -- -a; getopts a: x; echo "$? $x $OPTARG $OPTIND"
+## stdout:
+0 ?  2
+
+#### ints 6: getopts "a:" x -a; echo "$? $x [$OPTARG] $OPTIND"
+getopts "a:" x -a; echo "$? $x [$OPTARG] $OPTIND"
+## stdout:
+0 ? [] 2
+
+#### ints 7: getopts ":a:" x -a; echo "$? $x [$OPTARG] $OPTIND"
+getopts ":a:" x -a; echo "$? $x [$OPTARG] $OPTIND"
+## stdout:
+0 : [a] 2
+
+#### ints 8: echo hi 99999999999>/dev/null; echo $?
+echo hi 99999999999>/dev/null; echo $?
+## stdout:
+0
+
+#### ints 9: echo hi 2147483647>/dev/null; echo $?
+echo hi 2147483647>/dev/null; echo $?
+## skip: dash
+## stdout:
+1
+
+#### ints 10: exec 2147483647>&1; echo $?
+exec 2147483647>&1; echo $?
+## skip: dash
+## status: 1
+
+#### ints 11: echo hi >&2147483648; echo $?
+echo hi >&2147483648; echo $?
+## skip: dash
+## stdout:
+1
+
+#### ints 12: echo hi >&99999999999999999999; echo $?
+echo hi >&99999999999999999999; echo $?
+## skip: dash
+## stdout:
+1
+
+#### ints 16: shift 9223372036854775807; echo $?
+shift 9223372036854775807; echo $?
+## skip: dash
+## stdout:
+1
+
+#### ints 17: shift -9223372036854775808; echo $?
+shift -9223372036854775808; echo $?
+## skip: dash
+## stdout:
+1
+
+#### ints 18: for i in 1; do break 9223372036854775807; done; echo $?
+for i in 1; do break 9223372036854775807; done; echo $?
+## skip: dash
+## stdout:
+0
+
+#### ints 19: for i in 1; do continue -9223372036854775808; done; echo $?
+for i in 1; do continue -9223372036854775808; done; echo $?
+## skip: dash
+## stdout:
+1
+
+#### ints 20: f() { return 9223372036854775807; }; f; echo $?
+f() { return 9223372036854775807; }; f; echo $?
+## skip: dash
+## stdout:
+255
+
+#### ints 21: f() { return -9223372036854775808; }; f; echo $?
+f() { return -9223372036854775808; }; f; echo $?
+## skip: dash
+## stdout:
+0
+
+#### ints 22: (exit -9223372036854775808); echo $?
+(exit -9223372036854775808); echo $?
+## skip: dash slosh
+## stdout:
+0
+
+#### ints 24: echo ${18446744073709551616}x
+echo ${18446744073709551616}x
+## stdout:
+x
+
+#### ints 25: test 1 -eq 99999999999999999999; echo $?
+test 1 -eq 99999999999999999999; echo $?
+## stdout:
+2
+
+#### ints 26: test -9223372036854775808 -lt 9223372036854775807; echo $?
+test -9223372036854775808 -lt 9223372036854775807; echo $?
+## stdout:
+0
+
+#### ints 27: [ -t 99999999999 ]; echo $?
+[ -t 99999999999 ]; echo $?
+## stdout:
+1
+
+#### ints 28: [ -t -1 ]; echo $?
+[ -t -1 ]; echo $?
+## stdout:
+1
+
+#### ints 37: kill -s 0 2147483647; echo $?
+kill -s 0 2147483647; echo $?
+## stdout:
+1
+
+#### ints 38: trap : 64 65 9999999999 -1; echo $?
+trap : 64 65 9999999999 -1; echo $?
+## stdout:
+1
+
+#### ints 45: printf '%d\n' 0x8000000000000000 -0x8000000000000001 9999...
+printf '%d\n' 0x8000000000000000 -0x8000000000000001 99999999999999999999; echo $?
+## stdout:
+9223372036854775807
+-9223372036854775808
+9223372036854775807
+1
+
+#### ints 46: printf '%u %o %x\n' -1 -1 -9223372036854775808; echo $?
+printf '%u %o %x\n' -1 -1 -9223372036854775808; echo $?
+## stdout:
+18446744073709551615 1777777777777777777777 8000000000000000
+0
+
+#### ints 48: printf '%2147483648d\n' 1; echo $?
+printf '%2147483648d\n' 1; echo $?
+## skip: bash
+## stdout:
+2
+
+#### ints 50: printf '%*s|\n' 9223372036854775807 x; echo $?
+printf '%*s|\n' 9223372036854775807 x; echo $?
+## skip: dash
+## stdout:
+x|
+1
+
+#### ints 52: printf '%5%|%-5c|%05s|\n' x y
+printf '%5%|%-5c|%05s|\n' x y
+## skip: bash
+## status: 2
+
+#### ints 56: printf '%d %d\n' "'a" '"' ; printf '%d\n' "'"; echo $?
+printf '%d %d\n' "'a" '"' ; printf '%d\n' "'"; echo $?
+## stdout:
+97 0
+0
+0
+
+#### ints 57: echo $((9223372036854775807 + 1)) $((-9223372036854775808...
+echo $((9223372036854775807 + 1)) $((-9223372036854775808 / -1)) $((-9223372036854775808 % -1)) $((1 << 64)) $((1 << -1)) $((1 >> 65)) $((2 ** 64)) $((-2 ** 63)) $((0 ** 0))
+## skip: dash
+## stdout:
+-9223372036854775808 -9223372036854775808 0 1 -9223372036854775808 0 0 -9223372036854775808 1
+
+#### ints 61: echo ${#x} ${x:-} ${x#?????????????????????????????????} ...
+echo ${#x} ${x:-} ${x#?????????????????????????????????} ${x%%*}
+## stdout:
+0
+
+#### ints 69: LINENO=99999999999999999999; echo $LINENO
+LINENO=99999999999999999999; echo $LINENO
+## skip: bash
+## stdout:
+99999999999999999999
+
+#### ints 70: set -- a b c; shift 4; echo "$? $#"
+set -- a b c; shift 4; echo "$? $#"
+## skip: dash
+## stdout:
+1 3
+
+#### ints 71: cd .........................................................
+cd ..........................................................................; echo $?
+## skip: dash
+## stdout:
+1
+
+#### ints 72: x=$(printf '%070000d' 1); echo ${#x}
+x=$(printf '%070000d' 1); echo ${#x}
+## stdout:
+70000
+
+#### ints 75: alias =x; alias a=b c; unalias; echo $?
+alias =x; alias a=b c; unalias; echo $?
+## skip: bash
+## stdout:
+0
+
+#### ints 77: local x; echo $?
+local x; echo $?
+## skip: dash
+## stdout:
+1
+
+#### ints 78: readonly -p x=1; readonly x=2; echo $?
+readonly -p x=1; readonly x=2; echo $?
+## skip: dash
+## status: 1
+
+#### ints 79: export -p >/dev/null; export =x; export 1x=2; echo $?
+export -p >/dev/null; export =x; export 1x=2; echo $?
+## skip: dash
+## status: 1
