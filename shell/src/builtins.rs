@@ -1025,7 +1025,8 @@ fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     if let Some(prompt) = prompt
         && unsafe { libc::isatty(fd) } == 1
     {
-        eprint!("{prompt}");
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), "{prompt}");
     }
     // The line, each byte with whether a backslash quoted it.
     let mut line: Vec<(u8, bool)> = Vec::new();

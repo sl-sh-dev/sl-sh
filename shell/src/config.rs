@@ -188,12 +188,12 @@ pub fn get_config(help: &str) -> Option<Config> {
         Ok(config) => Some(config),
         Err(ConfigExit::Done) => None,
         Err(ConfigExit::Usage(msg)) => {
-            eprintln!("{}: {msg}", crate::shell_name());
+            errln!("{}: {msg}", crate::shell_name());
             let arg0 = crate::shell_arg0();
             let name = std::path::Path::new(&arg0)
                 .file_name()
                 .map_or("slosh".into(), |name| name.to_string_lossy());
-            eprintln!(
+            errln!(
                 "Usage: {name} [-ils] [-abCefhmnuvx] [-o option] [-c command [arg...]] [script [arg...]]"
             );
             std::process::exit(2);
@@ -237,11 +237,11 @@ pub fn parse_args(args: Vec<OsString>, help: &str) -> Result<Config, ConfigExit>
             "--posix" => config.mode = Some(ScriptMode::Posix),
             "--lisp" => config.mode = Some(ScriptMode::Lisp),
             "--version" => {
-                println!("{VERSION_STRING}");
+                outln!("{VERSION_STRING}");
                 return Err(ConfigExit::Done);
             }
             "--help" => {
-                println!("{help}");
+                outln!("{help}");
                 return Err(ConfigExit::Done);
             }
             _ if arg.starts_with("--") => {

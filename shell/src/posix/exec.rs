@@ -357,10 +357,11 @@ pub fn command_line_len(
 /// set -v: write input to standard error as it is read.
 pub fn verbose(text: &str) {
     let _ = io::stdout().flush();
-    if text.ends_with('\n') {
-        eprint!("{text}");
-    } else {
-        eprintln!("{text}");
+    // A failed write (2>&-, a full disk) is ignored, as errln! does.
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(text.as_bytes());
+    if !text.ends_with('\n') {
+        let _ = stderr.write_all(b"\n");
     }
 }
 

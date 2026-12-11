@@ -19,13 +19,22 @@ use sl_liner::{
 };
 use std::io::{ErrorKind, Write};
 
+/// eprintln! that ignores a failed write (2>&-), as the shell crate's errln! does.
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 fn main() {
     shell::signals::save_startup_signals();
+    // A shell dies of SIGPIPE (the Rust runtime ignores it), --help into a closed pipe too.
+    shell::startup::default_sigpipe();
     let Some(config) = get_config(shell::config::SHELL_HELP) else {
         return;
     };
     if config.mode == Some(ScriptMode::Lisp) {
-        eprintln!("{}: --lisp: this shell has no Lisp", shell::shell_name());
+        errln!("{}: --lisp: this shell has no Lisp", shell::shell_name());
         std::process::exit(2);
     }
     shell::startup::init_env();
@@ -44,8 +53,6 @@ fn main() {
     if let Some(plus) = config.list_options {
         shell::builtins::print_options(&jobs, !plus);
     }
-    // A shell dies of SIGPIPE (the Rust runtime ignores it).
-    shell::startup::default_sigpipe();
     let status = if let Some(command) = &config.command {
         // As sh -c: the operands are $0 (the shell's name without one) and $1 ...
         let mut args = config.args.clone().into_iter();
@@ -155,7 +162,7 @@ fn read_line(con: &mut Context, prompt: String, jobs: &mut Jobs) -> Option<Optio
                     // input is gone.
                     errors += 1;
                     if errors > 3 {
-                        eprintln!("{}: error on input: {err}", shell::shell_name());
+                        errln!("{}: error on input: {err}", shell::shell_name());
                         return None;
                     }
                     jobs.restore_terminal();
@@ -185,7 +192,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
         // No file yet (or no home directory): nothing to load.
         && err.kind() != ErrorKind::NotFound
     {
-        eprintln!(
+        errln!(
             "{}: {file}: {}",
             shell::shell_name(),
             shell::error_reason(&err)
@@ -249,7 +256,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
             continue;
         }
         if let Err(err) = con.history.push(text.clone()) {
-            eprintln!(
+            errln!(
                 "{}: history: {}",
                 shell::shell_name(),
                 shell::error_reason(&err)

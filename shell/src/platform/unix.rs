@@ -925,7 +925,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         ))]
         RLimit::MemLock => Ok(libc::RLIMIT_MEMLOCK),
         #[cfg(not(any(
@@ -933,7 +934,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         )))]
         RLimit::MemLock => Err(Error::new(ErrorKind::Unsupported, "not on platform")),
         #[cfg(any(
@@ -941,7 +943,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         ))]
         RLimit::RSS => Ok(libc::RLIMIT_RSS),
         #[cfg(not(any(
@@ -949,7 +952,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         )))]
         RLimit::RSS => Err(Error::new(ErrorKind::Unsupported, "not on platform")),
         RLimit::MaxFiles => Ok(libc::RLIMIT_NOFILE),
@@ -969,7 +973,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         ))]
         RLimit::MaxProcs => Ok(libc::RLIMIT_NPROC),
         #[cfg(not(any(
@@ -977,7 +982,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         )))]
         RLimit::MaxProcs => Err(Error::new(ErrorKind::Unsupported, "not on platform")),
         #[cfg(not(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]

@@ -644,8 +644,11 @@ pub fn install_sigint_handler() -> bool {
     };
 
     if let Err(errno) = result {
-        eprint!("ERROR Failed to install SIGINT handler due to: ");
-        errln!("{} ({}).", errno.desc(), errno);
+        errln!(
+            "ERROR Failed to install SIGINT handler due to: {} ({}).",
+            errno.desc(),
+            errno
+        );
         false
     } else {
         SIG_INT_HANDLED.store(true, Ordering::Relaxed);

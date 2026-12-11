@@ -84,7 +84,8 @@ impl<'a> Fields<'a> {
         let field = self.current();
         field.text.push_str(text);
         field.pattern.push_str(text);
-        field.glob |= crate::glob::has_special(text);
+        // A `[` here may be closed by a `]` from a later piece ([$x]): finish_globbing decides.
+        field.glob |= crate::glob::may_be_special(text);
     }
 
     /// The result of an unquoted expansion: split on IFS (2.6.5), then globbed.
@@ -340,7 +341,7 @@ impl<'a> Fields<'a> {
         let mut words = Vec::new();
         let noglob = !glob || self.jobs.option(crate::options::Opt::Noglob);
         for field in self.done {
-            let matches = if field.glob && !noglob {
+            let matches = if field.glob && !noglob && crate::glob::has_special(&field.pattern) {
                 crate::glob::glob_paths(&field.pattern)
             } else {
                 Vec::new()
@@ -380,10 +381,12 @@ pub fn param_value(jobs: &Jobs, name: &str) -> Option<String> {
         "0" => Some(jobs.arg0().to_string()),
         // Set if there are parameters (for ${@-word}); "$@" itself is expanded by Fields::param.
         "@" | "*" => (!positional.is_empty()).then(|| positional.join(" ")),
-        _ if name.bytes().all(|b| b.is_ascii_digit()) => name
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| positional.get(n.checked_sub(1)?).cloned()),
+        // ${00} is $0, ${01} is $1.
+        _ if name.bytes().all(|b| b.is_ascii_digit()) => match name.parse::<usize>() {
+            Ok(0) => Some(jobs.arg0().to_string()),
+            Ok(n) => positional.get(n - 1).cloned(),
+            Err(_) => None,
+        },
         // The line of the command running, unless set to something else.
         "LINENO" if jobs.get_env_or_local_var(name.as_ref()).is_none() => {
             Some(crate::lineno().to_string())

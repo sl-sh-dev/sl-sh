@@ -1495,10 +1495,14 @@ impl<'a> Parser<'a> {
                     part?
                 }
                 '`' => self.backquote(false)?,
+                // In an assignment's value: at its start (nothing expanded or quoted before:
+                // lit restarts after each), or after a `:`.
                 '~' if (parts.is_empty() && lit.is_empty())
-                    || (assign_like && (Some(lit.len()) == value_start || lit.ends_with(':'))) =>
+                    || (assign_like
+                        && ((parts.is_empty() && Some(lit.len()) == value_start)
+                            || lit.ends_with(':'))) =>
                 {
-                    match self.tilde(assign_like) {
+                    match self.tilde(assign_like, false) {
                         Some(part) => part,
                         None => {
                             self.pos += 1;
@@ -1545,11 +1549,15 @@ impl<'a> Parser<'a> {
     }
 
     /// ~ or ~user at the current position (a ~ followed by a name up to a / or the end of the
-    /// word), or None if it is just a ~.
-    fn tilde(&mut self, assign_like: bool) -> Option<WordPart> {
+    /// word, or the } of ${...} in_braces), or None if it is just a ~.
+    fn tilde(&mut self, assign_like: bool, in_braces: bool) -> Option<WordPart> {
         let mut end = self.pos + 1;
         while let Some(&ch) = self.chars.get(end) {
-            if ch == '/' || ch == '}' || is_word_end(ch) || (assign_like && ch == ':') {
+            if ch == '/'
+                || (in_braces && ch == '}')
+                || is_word_end(ch)
+                || (assign_like && ch == ':')
+            {
                 break;
             }
             if !(is_name_char(ch) || ch == '.' || ch == '-') {
@@ -1949,7 +1957,7 @@ impl<'a> Parser<'a> {
                         && ((parts.is_empty() && lit.is_empty())
                             || (self.assign_value && lit.ends_with(':'))) =>
                 {
-                    match self.tilde(self.assign_value) {
+                    match self.tilde(self.assign_value, true) {
                         Some(part) => part,
                         None => {
                             self.pos += 1;

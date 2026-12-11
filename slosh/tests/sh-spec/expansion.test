@@ -120,6 +120,25 @@ test "$x" = "$HOME/y" && echo yes
 echo a~ a/~
 ## stdout: a~ a/~
 
+#### a ~ after an expansion in an assignment is literal (unless after a :)
+d=/t
+f=$d/a~
+tmp=$d.tmp~
+x=$d:~
+echo "$f $tmp"
+test "$x" = "/t:$HOME" && echo yes
+## stdout:
+/t/a~ /t.tmp~
+yes
+
+#### a ~ before a } outside ${...} is literal
+set -- ~} ${u-~} ${u-~}x
+echo "$1"
+test "$2 $3" = "$HOME ${HOME}x" && echo yes
+## stdout:
+~}
+yes
+
 #### dollar at the end is literal
 echo a$ $
 ## stdout: a$ $

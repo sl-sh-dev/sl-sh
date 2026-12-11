@@ -19,8 +19,9 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// True if pattern has an unescaped `*`, `?` or `[` (so it can match more than itself).
-pub fn has_special(pattern: &str) -> bool {
+/// True if pattern has an unescaped `*`, `?` or `[` (so it may match more than itself: a `[`
+/// does only if a `]` closes it, see has_special).  Quick, for one piece of a word at a time.
+pub fn may_be_special(pattern: &str) -> bool {
     let mut chars = pattern.chars();
     while let Some(ch) = chars.next() {
         match ch {
@@ -28,6 +29,29 @@ pub fn has_special(pattern: &str) -> bool {
                 chars.next();
             }
             '*' | '?' | '[' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True if pattern can match more than itself: it has an unescaped `*`, `?`, or a bracket
+/// expression.  A `[` with no `]` to close it is just a character, so the command `[` (and
+/// `echo a[`) is not a pattern and reads no directory.
+pub fn has_special(pattern: &str) -> bool {
+    let mut chars = pattern.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '*' | '?' => return true,
+            '[' => {
+                let rest: Vec<char> = pattern[i..].chars().collect();
+                if bracket(&rest, 0, '\0').is_some() {
+                    return true;
+                }
+            }
             _ => {}
         }
     }

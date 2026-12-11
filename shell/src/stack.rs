@@ -9,15 +9,17 @@ use std::cell::Cell;
 
 /// Stop going deeper with less than this left: a debug build's frames are large, and the
 /// furthest apart two checks are (arithmetic between two shell levels) takes about this much.
+/// A smaller stack (`ulimit -s 512`) keeps half of what it has free instead, so commands still
+/// run (see near_end).
 const RESERVE: usize = 512 * 1024;
 
 /// The error for nesting that goes too deep.
 pub const TOO_DEEP: &str = "nesting too deep";
 
 thread_local! {
-    /// The lowest address of this thread's stack we can use: None until looked up, Some(0) if
-    /// unknown.
-    static LOW: Cell<Option<usize>> = const { Cell::new(None) };
+    /// The lowest address of this thread's stack we can use and the reserve to keep above it:
+    /// None until looked up, Some((0, _)) if unknown.
+    static LOW: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     /// Has low() been true since take_hit()?
     static HIT: Cell<bool> = const { Cell::new(false) };
 }
@@ -38,20 +40,23 @@ pub fn low() -> bool {
 }
 
 fn near_end() -> bool {
-    let low = LOW.with(|cell| match cell.get() {
-        Some(low) => low,
+    let here = 0u8;
+    let sp = std::hint::black_box(&here) as *const u8 as usize;
+    let (low, reserve) = LOW.with(|cell| match cell.get() {
+        Some(found) => found,
         None => {
+            // Looked up near the top of the stack (the first check, or the first after
+            // `ulimit -s`): what is free now is about the whole stack.
             let low = Sys::stack_lowest_address();
-            cell.set(Some(low));
-            low
+            let found = (low, RESERVE.min(sp.saturating_sub(low) / 2));
+            cell.set(Some(found));
+            found
         }
     });
     if low == 0 {
         return false;
     }
-    let here = 0u8;
-    let sp = std::hint::black_box(&here) as *const u8 as usize;
-    sp.saturating_sub(low) < RESERVE
+    sp.saturating_sub(low) < reserve
 }
 
 /// Look the stack's end up again (the stack size limit changed: `ulimit -s`).

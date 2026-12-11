@@ -68,6 +68,10 @@ test -d "$HOME" && echo set
 test -n "$0" && echo set
 ## stdout: set
 
+#### ${00} is $0 and ${01} is $1
+$SH -c 'echo "${00} ${01} ${010}"' nm a b c d e f g h i j
+## stdout: nm a j
+
 #### dollar bang after a background command
 sleep 0 &
 test -n "$!" && echo set
