@@ -24,6 +24,14 @@ pub(crate) fn builtin_warning(builtin: &str, msg: impl Display) {
     errln!("{}: {builtin}: {msg}", crate::msg_prefix());
 }
 
+/// A number operand (shift, return, break, exit): blanks around it are fine, as in bash and
+/// dash (`shift "$(wc -l <f)"`, which macOS pads).
+fn number_operand(arg: &OsStr) -> Result<i64, std::num::ParseIntError> {
+    arg.to_string_lossy()
+        .trim_matches([' ', '\t', '\n'])
+        .parse::<i64>()
+}
+
 thread_local! {
     /// A built-in reported an error (see note_error).
     static ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -189,10 +197,12 @@ fn ulimit(args: Vec<OsString>) -> i32 {
     let mut all = false;
     let mut resources: Vec<char> = Vec::new();
     let mut value: Option<String> = None;
+    let mut options_done = false;
     for arg in args {
         let arg = arg.to_string_lossy().to_string();
         match arg.strip_prefix('-') {
-            Some(opts) if !opts.is_empty() && value.is_none() => {
+            Some("-") if !options_done && value.is_none() => options_done = true,
+            Some(opts) if !opts.is_empty() && !options_done && value.is_none() => {
                 for opt in opts.chars() {
                     match opt {
                         'H' => hard = true,
@@ -397,7 +407,14 @@ fn cd_in(args: Vec<OsString>, jobs: Option<&Jobs>, lisp: bool) -> i32 {
             return error;
         }
         Some(dir) => {
-            let dir = cd_expand_all_dots(dir.into());
+            // sl-sh's `cd ...` (up two levels, and so on): for Lisp's cd, and at the prompt
+            // when there is no such directory; sh's cd in a script goes to the directory.
+            let dir: PathBuf = dir.into();
+            let dir = if lisp || (jobs.is_some_and(|jobs| jobs.interactive()) && !dir.exists()) {
+                cd_expand_all_dots(dir)
+            } else {
+                dir
+            };
             match cdpath_dir(&dir, jobs).filter(|_| !lisp) {
                 Some((found, through_cdpath)) => {
                     print_dir |= through_cdpath;
@@ -524,7 +541,7 @@ fn hash(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         if name.contains('/') || BUILTIN_NAMES.contains(&&*name) || jobs.function(&name).is_some() {
             continue;
         }
-        match find_files(&name, false).into_iter().next() {
+        match find_files(&name, false, jobs).into_iter().next() {
             Some(path) => {
                 jobs.hashed_mut().insert(name, path);
             }
@@ -617,22 +634,19 @@ pub fn pwd(args: Vec<OsString>, jobs: &Jobs) -> i32 {
     }
 }
 
-/// If path start with HOME then replace with ~.
+/// If path is HOME or starts with HOME/, replace that with ~ (None otherwise, or with HOME unset,
+/// empty or /).
 pub fn compress_tilde(path: &str) -> Option<String> {
-    if let Ok(mut home) = env::var("HOME") {
-        if home.ends_with('/') {
-            home.pop();
-        }
-        if path.starts_with(&home) {
-            Some(path.replace(&home, "~"))
-        } else {
-            None
-        }
-    } else {
-        None
+    let home = env::var("HOME").ok()?;
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return None;
     }
+    let rest = path.strip_prefix(home)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| format!("~{rest}"))
 }
 
+/// `...` is `../..`, `....` is `../../..` and so on (sl-sh's cd).
 fn cd_expand_all_dots(cd: PathBuf) -> PathBuf {
     let mut all_dots = false;
     let cd_ref = cd.to_string_lossy();
@@ -748,7 +762,7 @@ fn export(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     status
 }
 
-/// unset [-v|-f] NAME..., as in sh.  -f (functions) is accepted, but there are no functions yet.
+/// unset [-v|-f] NAME..., as in sh: -v variables, -f functions.
 fn unset(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     // None: neither -v nor -f (a variable, else a function, as bash).
@@ -894,7 +908,10 @@ fn readonly(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     while let Some(opt) = args.first().map(|arg| arg.to_string_lossy()) {
         match &*opt {
             "-p" => print = true,
-            "--" => {}
+            "--" => {
+                args = &args[1..];
+                break;
+            }
             _ if opt.starts_with('-') && opt.len() > 1 => {
                 builtin_error("readonly", format!("{opt}: invalid option"));
                 errln!("readonly: usage: readonly [-p] [name[=value] ...]");
@@ -1008,13 +1025,35 @@ fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     if let Some(prompt) = prompt
         && unsafe { libc::isatty(fd) } == 1
     {
-        eprint!("{prompt}");
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), "{prompt}");
     }
     // The line, each byte with whether a backslash quoted it.
     let mut line: Vec<(u8, bool)> = Vec::new();
     let mut status = 0;
     let mut escaped = false;
+    // A signal that can end read (SIGINT, a trap) wakes it while it waits for input (see
+    // wait_for): checked first, it could come before read blocks.  A file never blocks.
+    let wakeable = crate::signals::read_wakeable()
+        && !is_regular_file(fd)
+        && crate::signals::wake_fd().is_some();
+    if wakeable && crate::signals::test_clear_sigint() {
+        // From before read (as in wait): the shell stops what it runs after it.
+        crate::signals::note_interrupt();
+    }
     loop {
+        if wakeable {
+            if crate::signals::test_clear_sigint() {
+                crate::signals::note_interrupt();
+                return 128 + libc::SIGINT;
+            }
+            if let Some(sig) = crate::signals::pending_trap_but(libc::SIGCHLD) {
+                return 128 + sig;
+            }
+            if crate::signals::wait_for(Some(fd)) == crate::signals::Ready::Signal {
+                continue;
+            }
+        }
         let mut byte = 0u8;
         let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
         if n < 0 {
@@ -1211,7 +1250,11 @@ fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<
         optind += 1;
         char_at = 0;
     }
-    let spec = optstring.chars().position(|ch| ch == opt && ch != ':');
+    // (A byte offset: the optstring can have multi-byte chars.)
+    let spec = optstring
+        .char_indices()
+        .find(|(_, ch)| *ch == opt && *ch != ':')
+        .map(|(at, _)| at);
     let Some(spec) = spec else {
         if silent {
             set(jobs, "OPTARG", &opt.to_string());
@@ -1430,7 +1473,7 @@ pub fn print_options(jobs: &Jobs, on: bool) {
 fn shift(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let n = match args.as_slice() {
         [] => 1,
-        [arg] => match arg.to_string_lossy().parse::<i64>() {
+        [arg] => match number_operand(arg) {
             Ok(n) if n < 0 => {
                 builtin_warning("shift", format!("{n}: shift count out of range"));
                 return 1;
@@ -1507,7 +1550,7 @@ fn find_command(name: &str, jobs: &Jobs, all: bool) -> Vec<Found> {
         });
     }
     if all || found.is_empty() {
-        found.extend(find_files(name, all).into_iter().map(Found::File));
+        found.extend(find_files(name, all, jobs).into_iter().map(Found::File));
     }
     if !all {
         found.truncate(1);
@@ -1534,13 +1577,14 @@ pub(crate) fn find_standard(name: &str) -> Option<PathBuf> {
         .next()
 }
 
-/// The executable files name runs (with a `/`, itself; else the first, or all, on $PATH).
-fn find_files(name: &str, all: bool) -> Vec<PathBuf> {
-    find_files_in(name, all, env::var_os("PATH"))
+/// The executable files name runs (with a `/`, itself; else the first, or all, on the shell's
+/// $PATH, exported or not).
+fn find_files(name: &str, all: bool, jobs: &Jobs) -> Vec<PathBuf> {
+    find_files_in(name, all, crate::posix::exec::shell_path(jobs))
 }
 
 /// find_files on path (a $PATH value).
-fn find_files_in(name: &str, all: bool, path: Option<OsString>) -> Vec<PathBuf> {
+pub(crate) fn find_files_in(name: &str, all: bool, path: Option<OsString>) -> Vec<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |path: &Path| {
         path.metadata()
@@ -1697,7 +1741,7 @@ fn type_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     for name in names {
         let found = if force_path {
-            find_files(&name, all)
+            find_files(&name, all, jobs)
                 .into_iter()
                 .map(Found::File)
                 .collect()
@@ -1747,7 +1791,7 @@ fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             let (last, depth) = (jobs.last_status(), jobs.function_depth());
             jobs.traps().exit_status(last, Some(depth))
         }
-        [arg] => match arg.to_string_lossy().parse::<i64>() {
+        [arg] => match number_operand(arg) {
             // As bash: the low 8 bits (return -1 is 255).
             Ok(n) => (n & 0xff) as i32,
             Err(_) => {
@@ -1759,8 +1803,9 @@ fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
         },
         _ => {
+            // As bash: it still returns (with 2).
             builtin_warning("return", "too many arguments");
-            return 2;
+            2
         }
     };
     jobs.set_jump(Some(crate::jobs::Jump::Return(status)));
@@ -1769,15 +1814,21 @@ fn return_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// local name[=value]...: make variables local to the function running (bash's and dash's
 /// `local`): their old values come back when it returns.  Without a value the variable is
-/// unset in the function, as in bash.
+/// unset in the function, as in bash.  `local -` does that for the options (`set -e`...).
 fn local(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     if jobs.function_depth() == 0 {
         builtin_error("local", "can only be used in a function");
         return 1;
     }
     let mut status = 0;
-    for arg in args {
+    // (No options, but `--` may end them, as in bash.)
+    let skip = usize::from(args.first().is_some_and(|arg| arg == "--"));
+    for arg in args.into_iter().skip(skip) {
         let arg = arg.to_string_lossy();
+        if arg == "-" {
+            jobs.save_local_options();
+            continue;
+        }
         let (name, value) = match arg.split_once('=') {
             Some((name, value)) => (name, Some(value)),
             None => (&*arg, None),
@@ -1944,11 +1995,13 @@ fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         return job.exit_status();
     }
     outln!("{}", job.command());
-    let term_settings = jobs.term_settings().clone();
-    let status = match Sys::foreground_job(&mut job, &term_settings) {
+    let status = match Sys::foreground_job(&mut job) {
         Ok(status) => {
+            jobs.terminal_back(&job);
+            job.report_killed();
             if job.killed_by(libc::SIGINT) {
                 crate::signals::note_interrupt();
+                crate::run::interrupt_script(jobs);
             }
             status
         }
@@ -2089,6 +2142,14 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             status = job.exit_status();
             continue;
         }
+        if job.status() == JobStatus::Stopped {
+            // It would never end (until continued): don't wait, as bash.  (Its stop was
+            // already reported, so waitpid wouldn't see it again.)
+            builtin_warning("wait", format!("job {id} stopped"));
+            status = 128 + job.stop_signal();
+            jobs.push_job(job);
+            continue;
+        }
         match Sys::wait_job_interruptible(&mut job) {
             Some(job_status) => {
                 status = job_status;
@@ -2112,6 +2173,13 @@ fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
     }
     if args.is_empty() { 0 } else { status }
+}
+
+/// Is fd open on a regular file (whose reads never block)?
+fn is_regular_file(fd: i32) -> bool {
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    let ok = unsafe { libc::fstat(fd, &mut stat) } == 0;
+    ok && stat.st_mode & libc::S_IFMT == libc::S_IFREG
 }
 
 /// Print the signal names for `kill -l`, as bash does (` 1) SIGHUP` in columns).
@@ -2208,6 +2276,12 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         return 2;
     }
     let cont = Sys::signal_number("CONT").unwrap_or(0);
+    // A stopped job is continued after TERM or HUP (as bash), so it can act on them; not after
+    // others (kill -STOP %1 on a stopped job leaves it stopped).
+    let wakes = [
+        Sys::signal_number("TERM").unwrap_or(0),
+        Sys::signal_number("HUP").unwrap_or(0),
+    ];
     let mut status = 0;
     for target in rest {
         let result = if target.starts_with('%') {
@@ -2215,7 +2289,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             match jobs.find_job(target) {
                 Ok(id) => match jobs.get_job_mut(id) {
                     Some(job) => {
-                        let stopped = job.status() == JobStatus::Stopped;
+                        let stopped = job.status() == JobStatus::Stopped && wakes.contains(&signal);
                         let pids: Vec<i32> = if job.interactive() {
                             vec![-i32::from(job.pgid())]
                         } else {
@@ -2228,7 +2302,7 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                         let mut result = Ok(());
                         for pid in pids {
                             result = result.and(Sys::send_signal(pid, signal));
-                            if stopped && signal != cont {
+                            if stopped {
                                 let _ = Sys::send_signal(pid, cont);
                             }
                         }
@@ -2255,6 +2329,25 @@ fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// Run argv as a built-in if argv\[0\] is one (see BUILTIN_NAMES), returning its exit status.
 pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
+    crate::take_write_error();
+    let status = run_builtin_inner(argv, jobs)?;
+    // Its output couldn't be written (`pwd >&-`, a full disk): an error, as in sh.  Quietly
+    // for a pipe with no reader (where SIGPIPE isn't the default, as in Lisp).
+    Some(match crate::take_write_error() {
+        Some(err) => {
+            if err.kind() != io::ErrorKind::BrokenPipe {
+                let name = argv[0].to_string_lossy();
+                let reason = crate::error_reason(&err);
+                // (Not an error that ends a script from a special built-in, as bash.)
+                builtin_warning(&name, format!("write error: {reason}"));
+            }
+            if status == 0 { 1 } else { status }
+        }
+        None => status,
+    })
+}
+
+fn run_builtin_inner(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
     let (name, args) = argv.split_first()?;
     let mut args = args.iter().cloned();
     // TODO #247 how can we document builtins?
@@ -2327,7 +2420,7 @@ pub fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
             if args.is_empty() {
                 0
             } else {
-                Sys::exec_shell(&args)
+                Sys::exec_shell(&args, crate::posix::exec::shell_path(jobs).as_deref())
             }
         }
         "alias" => alias(args.collect(), jobs),
@@ -2361,7 +2454,7 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
             return 2;
         }
-        [arg] => match arg.to_string_lossy().parse::<i64>() {
+        [arg] => match number_operand(arg) {
             Ok(n) if n <= 0 => {
                 // As bash: an error, and it leaves every loop.
                 builtin_warning(name, format!("{n}: loop count out of range"));
@@ -2393,12 +2486,15 @@ fn loop_jump(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 
 /// exit [n]: exit the shell with status n (default the last command's status).
 fn exit(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
+    if !jobs.may_leave() {
+        return 1;
+    }
     let status = match args.as_slice() {
         [] => {
             let last = jobs.last_status();
             jobs.traps().exit_status(last, None)
         }
-        [arg] => match arg.to_string_lossy().parse::<i64>() {
+        [arg] => match number_operand(arg) {
             Ok(n) => (n & 0xff) as i32,
             Err(_) => {
                 builtin_error(
@@ -2431,9 +2527,14 @@ pub const POSIX_SPECIAL_BUILTINS: &[&str] = &[
 ];
 
 /// True if name would run something as a command: a built-in, a path to an executable file,
-/// or an executable file in a $PATH directory.  (Aliases are not checked.)
-pub fn is_command(name: &str) -> bool {
-    BUILTIN_NAMES.contains(&name) || !find_files(name, false).is_empty()
+/// or an executable file in a directory of the shell's PATH (exported or not; jobs gives it,
+/// else the environment's).  (Aliases are not checked.)
+pub fn is_command(name: &str, jobs: Option<&Jobs>) -> bool {
+    let path = match jobs {
+        Some(jobs) => crate::posix::exec::shell_path(jobs),
+        None => env::var_os("PATH"),
+    };
+    BUILTIN_NAMES.contains(&name) || !find_files_in(name, false, path).is_empty()
 }
 
 /// Takes a PathBuf, if it contains ~ then replaces it with HOME and returns the new PathBuf, else

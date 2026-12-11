@@ -65,6 +65,9 @@ thread_local! {
     // Lisp has run in this process: its open files (buffered) must be closed by the VM, so
     // the last command can't replace the process (see run_command's last).
     static LISP_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A trap that StdinScript ran while it waited for input had an error that ends a script
+    /// (see run_units).
+    static TRAP_ABORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -285,6 +288,12 @@ pub fn load_sloshrc(environment: &mut SloshVm, path: Option<LooseString>) {
 }
 
 fn history_file() -> String {
+    share_file("history")
+}
+
+/// A file in slosh's share directory (`~/.local/share/slosh`, made if it isn't there): the
+/// history files.
+pub(crate) fn share_file(name: &str) -> String {
     let mut share_dir = if let Ok(mut home) = env::var("HOME") {
         if home.ends_with('/') {
             home.push_str(".local/share/slosh");
@@ -301,7 +310,8 @@ fn history_file() -> String {
             share_dir, err
         );
     }
-    share_dir.push_str("/history");
+    share_dir.push('/');
+    share_dir.push_str(name);
     share_dir
 }
 
@@ -490,8 +500,9 @@ Section: core"#,
 
 fn export_args(env: &mut SloshVm) {
     let mut v = Vec::new();
-    for a in std::env::args() {
-        let s = env.alloc_string(a);
+    // (Lossy: an argument that isn't UTF-8 must not panic; the shell's $1... are lossy too.)
+    for a in std::env::args_os() {
+        let s = env.alloc_string(a.to_string_lossy().into_owned());
         v.push(s);
     }
     // We should always have at least one arg, the shell executable, so this should be fine (won't panic).
@@ -637,7 +648,7 @@ pub fn run(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
 pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
     shell::signals::save_startup_signals();
     let mut status = 0;
-    if let Some(config) = get_config() {
+    if let Some(config) = get_config(shell::config::SLOSH_HELP) {
         shell::startup::init_env();
         SHELL_ENV.with(|jobs| shell::startup::init_vars(&mut jobs.borrow_mut()));
         ENV.with(|renv| {
@@ -653,7 +664,12 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         SHELL_ENV.with(|jobs| {
             let mut jobs = jobs.borrow_mut();
             for (opt, on) in &config.options {
-                jobs.set_option(*opt, *on);
+                // (See Jobs::defer_monitor.)
+                if *opt == shell::options::Opt::Monitor && config.interactive_on_tty() {
+                    jobs.defer_monitor(*on);
+                } else {
+                    jobs.set_option(*opt, *on);
+                }
             }
             if let Some(plus) = config.list_options {
                 shell::builtins::print_options(&jobs, !plus);
@@ -670,7 +686,8 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         let posix = config
             .script
             .as_deref()
-            .and_then(|script| posix_script(script, config.mode, config.named_sh));
+            .zip(config.script_path.as_deref())
+            .and_then(|(script, path)| posix_script(script, path, config.mode, config.named_sh));
         // Shell text dies of SIGPIPE, as sh (see default_sigpipe): POSIX first, --posix and
         // POSIX scripts.  Text that mixes Lisp and shell (-c, stdin) switches for each unit
         // (exec_expr_or_run_command); Lisp keeps it ignored, to see a closed pipe as an error.
@@ -826,6 +843,19 @@ fn interactive_without_terminal() {
     });
 }
 
+/// The line editor's keys: vi (with slosh's word rule: `-` and `_` are in words) or emacs.
+fn set_keys(con: &mut Context, vi_keys: bool) {
+    if vi_keys {
+        let mut vi = keymap::Vi::new();
+        vi.set_keyword_rule(Box::new(AlphanumericAndVariableKeywordRule::new(vec![
+            "_", "-",
+        ])));
+        con.set_keymap(Box::new(vi));
+    } else {
+        con.set_keymap(Box::new(keymap::Emacs::new()));
+    }
+}
+
 fn run_shell_tty() -> i32 {
     let mut con = Context::new();
     //con.set_completer(Box::new(FilenameCompleter::new(Some("."))));
@@ -836,22 +866,19 @@ fn run_shell_tty() -> i32 {
     } else {
         make_editor_rules()
     });
-    let mut vi = keymap::Vi::new();
-    let vi_keywords = vec!["_", "-"];
-    vi.set_keyword_rule(Box::new(AlphanumericAndVariableKeywordRule::new(
-        vi_keywords,
-    )));
-    /*if let Some((ch1, ch2, timeout)) = repl_settings.vi_esc_sequence {
-        vi.set_esc_sequence(ch1, ch2, timeout);
-    }
-    vi.set_normal_prompt_prefix(repl_settings.vi_normal_prompt_prefix.clone());
-    vi.set_normal_prompt_suffix(repl_settings.vi_normal_prompt_suffix.clone());
-    vi.set_insert_prompt_prefix(repl_settings.vi_insert_prompt_prefix.clone());
-    vi.set_insert_prompt_suffix(repl_settings.vi_insert_prompt_suffix.clone());*/
-    //Box::new(keymap::Emacs::new())
-    con.set_keymap(Box::new(vi));
+    // vi keys unless the startup files or the command line chose emacs (set -o emacs);
+    // `set -o vi` and `set -o emacs` at the prompt switch them.
+    let mut vi_keys = SHELL_ENV.with(|jobs| {
+        let mut jobs = jobs.borrow_mut();
+        if !jobs.option(shell::options::Opt::Emacs) {
+            jobs.set_option(shell::options::Opt::Vi, true);
+        }
+        jobs.option(shell::options::Opt::Vi)
+    });
+    set_keys(&mut con, vi_keys);
 
-    if let Err(e) = con.history.set_file_name_and_load_history(history_file()) {
+    let history = history_file();
+    if let Err(e) = con.history.set_file_name_and_load_history(history) {
         eprintln!("Error loading history: {e}");
     }
     // An interactive shell on a terminal has job control (POSIX first, set up before the
@@ -864,6 +891,7 @@ fn run_shell_tty() -> i32 {
     });
     let mut status = 0;
     let mut input_errors = 0;
+    let mut eofs = 0;
     let mut next_line = 1;
     let mut commands = 1;
     loop {
@@ -872,6 +900,10 @@ fn run_shell_tty() -> i32 {
             // Traps of signals that came while Lisp ran.
             shell::traps::run_pending(&mut jobs);
             jobs.reap_procs();
+            if jobs.option(shell::options::Opt::Vi) != vi_keys {
+                vi_keys = !vi_keys;
+                set_keys(&mut con, vi_keys);
+            }
         });
         // The prompt's own commands ($sh "git ...") aren't traced by set -x.
         let xtrace = SHELL_ENV.with(|jobs| {
@@ -908,11 +940,20 @@ fn run_shell_tty() -> i32 {
         let res = match con.read_line(Prompt::from(prompt), color) {
             Ok(input) => {
                 input_errors = 0;
+                eofs = 0;
                 input
             }
             Err(err) => match err.kind() {
-                // Ctrl-D: exit with the last status, as sh does.
-                ErrorKind::UnexpectedEof => break,
+                // Ctrl-D: exit with the last status, as sh does (but see ignore_eof).
+                ErrorKind::UnexpectedEof => {
+                    if SHELL_ENV.with(|jobs| {
+                        let mut jobs = jobs.borrow_mut();
+                        shell::startup::ignore_eof(&jobs, &mut eofs) || !jobs.may_leave()
+                    }) {
+                        continue;
+                    }
+                    break;
+                }
                 ErrorKind::Interrupted => {
                     // Ctrl-C (read as a key): an INT trap runs, as for the signal in bash.
                     shell::signals::note_ctrl_c();
@@ -1049,11 +1090,13 @@ fn set_shell_args(arg0: String, positional: Vec<String>) {
 /// be read and gives no sign of being POSIX is left to the Lisp loader, which reports it.
 fn posix_script(
     script: &str,
+    path: &std::path::Path,
     flag: Option<ScriptMode>,
     named_sh: bool,
 ) -> Option<Result<File, i32>> {
     use std::io::Seek;
-    let file = File::open(script).and_then(|file| {
+    // (path: script as given, which need not be UTF-8.)
+    let file = File::open(path).and_then(|file| {
         // A directory opens, but can't be read.
         if file.metadata()?.is_dir() {
             Err(std::io::Error::new(
@@ -1134,11 +1177,66 @@ trait ScriptSource: BufRead {
     fn at_end(&mut self) -> bool {
         false
     }
+
+    /// The text not read yet, if it is all there (-c's): a unit's end can be found in it
+    /// (see rest_of_command).
+    fn rest(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl ScriptSource for &[u8] {
     fn at_end(&mut self) -> bool {
         self.iter().all(u8::is_ascii_whitespace)
+    }
+
+    fn rest(&self) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+
+/// Is unit shell text (not Lisp) in this mode?
+fn shell_unit(unit: &str, mode: Option<ScriptMode>) -> bool {
+    match mode {
+        Some(ScriptMode::Posix) => true,
+        Some(ScriptMode::Lisp) => false,
+        None => !mode::starts_as_lisp(unit.trim()),
+    }
+}
+
+/// unit is an incomplete shell command and rest is the text after it: how many bytes of rest
+/// complete it, or None if that isn't known (then the lines are read and checked one at a
+/// time).  The command's end is looked for in a window of rest that doubles while the command
+/// needs more, so a long command (a big here-document) isn't parsed again after every line.
+fn rest_of_command(
+    unit: &str,
+    rest: &[u8],
+    mode: Option<ScriptMode>,
+    line: usize,
+) -> Option<usize> {
+    if !shell_unit(unit, mode) {
+        return None;
+    }
+    let mut want = unit.len().max(4096);
+    loop {
+        // Whole lines only.
+        let cut = match rest[want.min(rest.len())..]
+            .iter()
+            .position(|&b| b == b'\n')
+        {
+            Some(at) => want.min(rest.len()) + at + 1,
+            None => rest.len(),
+        };
+        let eof = cut == rest.len();
+        let more = std::str::from_utf8(&rest[..cut]).ok()?;
+        let window = format!("{unit}{more}");
+        let len = SHELL_ENV
+            .with(|jobs| shell::posix::exec::command_line_len(&window, line, eof, &jobs.borrow()));
+        match len {
+            Ok(Some(used)) if used > unit.len() => return Some(used - unit.len()),
+            Ok(None) if !eof => want = cut * 2,
+            _ => return None,
+        }
     }
 }
 
@@ -1189,6 +1287,22 @@ impl BufRead for StdinScript {
                 Ok(n) => self.buf.truncate(n),
                 Err(err) => {
                     self.buf.clear();
+                    // A trapped signal came while the shell waited for more of its input (a
+                    // pipe, a FIFO): its command runs now (see run_pending_at_read; an error
+                    // in it that ends a script is noted for run_units).  read_until then
+                    // reads again.
+                    if err.kind() == ErrorKind::Interrupted
+                        && shell::signals::pending_trap().is_some()
+                    {
+                        SHELL_ENV.with(|jobs| {
+                            if let Ok(mut jobs) = jobs.try_borrow_mut()
+                                && shell::traps::run_pending_at_read(&mut jobs)
+                            {
+                                jobs.take_aborted();
+                                TRAP_ABORTED.set(true);
+                            }
+                        });
+                    }
                     return Err(err);
                 }
             }
@@ -1238,7 +1352,12 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
     let mut unit_line = 1;
     let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
     let prompts = interactive && POSIX_FIRST.get() && input.prompts();
+    let mut heredoc: Option<shell::posix::parse::HereDocWait> = None;
+    // A shell command read a line at a time (see shell::posix::parse::LineByLine).
+    let mut lines = shell::posix::parse::LineByLine::default();
     let mut commands = 1;
+    // End-of-file in a row that set -o ignoreeof ignored (see shell::startup::ignore_eof).
+    let mut eofs = 0;
     shell::set_script_name(Some(name));
     loop {
         if interactive {
@@ -1261,8 +1380,15 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         // Read bytes, not a String: a line that is not UTF-8 (a Latin-1 comment, say) must not
         // end the script.
         match input.read_until(b'\n', &mut line) {
+            // slosh -i with ignoreeof: end-of-file between units is ignored (10 times).
+            Ok(0)
+                if interactive
+                    && input.prompts()
+                    && unit.trim().is_empty()
+                    && SHELL_ENV
+                        .with(|jobs| shell::startup::ignore_eof(&jobs.borrow(), &mut eofs)) => {}
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(_) => eofs = 0,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
                 eprintln!(
@@ -1274,13 +1400,49 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
                 break;
             }
         }
+        // A trap that ran while this line was awaited (see StdinScript) had an error that ends
+        // a script: the line doesn't run.
+        let trap_error = TRAP_ABORTED
+            .take()
+            .then(|| SHELL_ENV.with(|jobs| jobs.borrow().last_status()));
+        if let Some(trap_status) = trap_error
+            && !interactive
+        {
+            status = trap_status;
+            break;
+        }
         if unit.is_empty() {
             unit_line = next_line;
         }
         next_line += 1;
-        unit.push_str(&String::from_utf8_lossy(&line));
-        if !unit_complete(&unit, mode) {
-            continue;
+        let text = String::from_utf8_lossy(&line);
+        unit.push_str(&text);
+        // More of a here-document body that can't end it: still incomplete (see
+        // shell::posix::parse::heredoc_wait), so don't check the whole unit again.
+        if let Some(wait) = &mut heredoc {
+            if !wait.line_may_end(&text) {
+                continue;
+            }
+            heredoc = None;
+        }
+        if !unit_complete_by_line(&unit, mode, &mut lines) {
+            // A shell command waiting for a here-document's delimiter.
+            heredoc = shell_unit(&unit, mode)
+                .then(shell::posix::parse::heredoc_wait)
+                .flatten();
+            // With the rest of the text there, take the rest of the command at once.
+            let Some(extra) = input
+                .rest()
+                .and_then(|rest| rest_of_command(&unit, rest, mode, unit_line))
+            else {
+                continue;
+            };
+            let rest = input.rest().unwrap_or_default();
+            let more = String::from_utf8_lossy(&rest[..extra]).into_owned();
+            next_line += more.matches('\n').count();
+            unit.push_str(&more);
+            input.consume(extra);
+            heredoc = None;
         }
         input.sync();
         SHELL_ENV.with(|jobs| {
@@ -1308,6 +1470,7 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             }
         }
         unit.clear();
+        lines.reset();
     }
     // Run what is left at the end: it is incomplete (the parser reports the line where it
     // ends), or complete only with aliases the completeness check doesn't know.
@@ -1324,6 +1487,30 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
         jobs.borrow_mut().reap_procs();
     });
     status
+}
+
+/// unit_complete, for a unit read a line at a time: a shell command is checked with lines
+/// (shell::posix::parse::LineByLine), so a long one isn't parsed again in full for each line.
+fn unit_complete_by_line(
+    unit: &str,
+    mode: Option<ScriptMode>,
+    lines: &mut shell::posix::parse::LineByLine,
+) -> bool {
+    if !shell_unit(unit, mode) {
+        return unit_complete(unit, mode);
+    }
+    // (The text shell_completeness checks.)
+    let text = unit.trim_start();
+    let more = SHELL_ENV.with(|jobs| match jobs.try_borrow() {
+        Ok(jobs) => lines.still_incomplete(text, &|name| jobs.get_alias(name)),
+        Err(_) => lines.still_incomplete(text, &|_| None),
+    });
+    if more {
+        return false;
+    }
+    let complete = unit_complete(unit, mode);
+    lines.parsed(text, !complete);
+    complete
 }
 
 /// Is a unit of script text complete (see run_units)?
@@ -1361,6 +1548,15 @@ fn read_expression_to_list(res: String, env: &mut SloshVm) -> Result<Vec<Value>,
     reader.collect()
 }
 
+/// After a Lisp error: the debugger (it reads commands from the terminal) only at the
+/// interactive prompt.  -c text, stdin and scripts go on (or stop) without it.
+fn debug_if_interactive(env: &mut SloshVm) {
+    let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
+    if interactive && Sys::is_tty(STDIN_FILENO) {
+        debug(env);
+    }
+}
+
 /// Read, compile and run Lisp text, printing each non-nil result.  Errors are printed to
 /// stderr; returns false if there was one.  A form that fails to compile stops the rest, one
 /// that fails while running does not.
@@ -1391,7 +1587,7 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                                 err_frame.current_offset()
                             );
                         }
-                        debug(env);
+                        debug_if_interactive(env);
                         return false;
                     }
                 }
@@ -1406,8 +1602,13 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                 let chunk = Arc::new(state.chunk.clone());
                 match env.execute(chunk.clone()) {
                     Ok(res) => {
-                        if !res.is_nil() {
-                            println!("{}", display_value(env, res));
+                        // (Not println!: it panics on a closed pipe.)
+                        if !res.is_nil()
+                            && let Err(err) =
+                                writeln!(std::io::stdout(), "{}", display_value(env, res))
+                        {
+                            eprintln!("ERROR: writing the result: {}", shell::error_reason(&err));
+                            return false;
                         }
                     }
                     Err(err) => {
@@ -1421,7 +1622,7 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                                 err_frame.current_offset()
                             );
                         }
-                        debug(env);
+                        debug_if_interactive(env);
                         ok = false;
                     }
                 }

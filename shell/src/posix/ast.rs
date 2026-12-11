@@ -484,10 +484,21 @@ fn heredoc_text(body: &Word) -> Result<String, fmt::Error> {
                     text.push(ch);
                 }
             }
+            // Its word is read as in "..." (see write_param).
+            WordPart::Param(param) => write!(text, "{}", InDquotes(param))?,
             part => write!(text, "{part}")?,
         }
     }
     Ok(text)
+}
+
+/// A parameter expansion as written in "..." or a here-document's body.
+struct InDquotes<'a>(&'a Param);
+
+impl Display for InDquotes<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write_param(f, self.0, true)
+    }
 }
 
 /// The here-document bodies of a program's commands, in order (see heredoc_bodies).
@@ -634,10 +645,44 @@ fn write_dquoted(f: &mut Formatter<'_>, parts: &[WordPart]) -> fmt::Result {
                     write!(f, "{ch}")?;
                 }
             }
+            WordPart::Param(param) => write_param(f, param, true)?,
             part => write!(f, "{part}")?,
         }
     }
     Ok(())
+}
+
+/// A parameter expansion.  in_dquotes: it is in "...", where the word of a `-` `=` `?` `+`
+/// operator is read as in "..." too (a `'` there is itself), so its quoted characters are
+/// written with backslashes (`}` too, or it would end it), not in single quotes.
+fn write_param(f: &mut Formatter<'_>, param: &Param, in_dquotes: bool) -> fmt::Result {
+    if !param.braces {
+        return write!(f, "${}", param.name);
+    }
+    let length = if param.length { "#" } else { "" };
+    write!(f, "${{{length}{}", param.name)?;
+    if let Some((op, word)) = &param.op {
+        f.write_str(op)?;
+        if in_dquotes && !op.starts_with(['#', '%']) {
+            for part in &word.0 {
+                match part {
+                    WordPart::Quoted(text) => {
+                        for ch in text.chars() {
+                            if matches!(ch, '$' | '`' | '"' | '\\' | '}') {
+                                f.write_str("\\")?;
+                            }
+                            write!(f, "{ch}")?;
+                        }
+                    }
+                    WordPart::Param(param) => write_param(f, param, true)?,
+                    part => write!(f, "{part}")?,
+                }
+            }
+        } else {
+            write!(f, "{word}")?;
+        }
+    }
+    f.write_str("}")
 }
 
 /// An arithmetic expression, as it was written: its text (Lit) as it is, an escaped character
@@ -674,17 +719,7 @@ impl Display for WordPart {
                 write_dquoted(f, parts)?;
                 f.write_str("\"")
             }
-            WordPart::Param(param) => {
-                if !param.braces {
-                    return write!(f, "${}", param.name);
-                }
-                let length = if param.length { "#" } else { "" };
-                write!(f, "${{{length}{}", param.name)?;
-                if let Some((op, word)) = &param.op {
-                    write!(f, "{op}{word}")?;
-                }
-                f.write_str("}")
-            }
+            WordPart::Param(param) => write_param(f, param, false),
             WordPart::CmdSubst(program) => {
                 // $( (sub)) needs the space, or it would be read as $((...)).
                 let text = text(program)?;

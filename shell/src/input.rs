@@ -70,7 +70,7 @@ impl Read for StdinInput {
 /// Open a script to run, as sh does: at fd 10 or above (close-on-exec), so the script's own
 /// redirections of fds 3-9 (`exec 3>file`) don't meet it.  If it can't be opened, says why and
 /// gives the status to exit with: 127 if it doesn't exist, else 126 (a directory too).
-pub fn open_script(path: &str) -> Result<File, i32> {
+pub fn open_script(path: &std::path::Path) -> Result<File, i32> {
     let file = File::open(path).and_then(|file| {
         // A directory opens, but can't be read.
         if file.metadata()?.is_dir() {
@@ -86,8 +86,9 @@ pub fn open_script(path: &str) -> Result<File, i32> {
         Ok(file) => file,
         Err(err) => {
             errln!(
-                "{}: {path}: {}",
+                "{}: {}: {}",
                 crate::shell_name(),
+                path.display(),
                 crate::error_reason(&err)
             );
             return Err(if err.kind() == io::ErrorKind::NotFound {

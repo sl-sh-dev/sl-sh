@@ -4,10 +4,19 @@ use crate::signals::{install_sigint_handler, mask_signals};
 use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-pub fn setup_shell_tty(shell_terminal: FileDesc) {
-    Sys::terminal_foreground(shell_terminal);
+/// Set up an interactive shell on its terminal: in the foreground, in its own process group,
+/// with the terminal, and its signals.  Returns whether it can have job control (false if the
+/// terminal can't be had; the shell is still interactive).
+pub fn setup_shell_tty(shell_terminal: FileDesc) -> bool {
     // An interactive shell can trap what was ignored when it started.
     crate::signals::forget_entry_ignored();
+    if !Sys::terminal_foreground(shell_terminal) {
+        crate::startup::interactive_signals(false);
+        if !install_sigint_handler() {
+            std::process::exit(1)
+        }
+        return false;
+    }
 
     mask_signals();
 
@@ -25,15 +34,20 @@ pub fn setup_shell_tty(shell_terminal: FileDesc) {
         errln!("Couldn't put the shell in its own process group: {}\n", err)
     }
     /* Grab control of the terminal.  */
-    if let Err(err) = Sys::grab_terminal(shell_terminal) {
-        errln!("Couldn't grab control of terminal: {err}");
-        return;
-    }
-    Sys::keep_terminal(shell_terminal);
-
+    let grabbed = match Sys::grab_terminal(shell_terminal) {
+        Ok(()) => {
+            Sys::keep_terminal(shell_terminal);
+            true
+        }
+        Err(err) => {
+            errln!("Couldn't grab control of terminal: {err}");
+            false
+        }
+    };
     if !install_sigint_handler() {
         std::process::exit(1)
     }
+    grabbed
 }
 
 /// The process group the interactive shell started in (0: none to give the terminal back to),
@@ -65,7 +79,7 @@ extern "C" fn give_back_terminal() {
 /// 0, as in sh; its last pid is recorded (see Jobs::last_background_pid).
 pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32 {
     job.mark_running();
-    let status = if background {
+    if background {
         let last_pid = job.pids().last().map(|pid| pid.pid());
         let stealth = job.stealth();
         let id = jobs.push_job(job);
@@ -80,8 +94,11 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
     } else {
         // wait_job only returns None for a job with no processes.
         let status = Sys::wait_job(&mut job).unwrap_or(0);
+        jobs.terminal_back(&job);
+        job.report_killed();
         if job.killed_by(nix::libc::SIGINT) {
             crate::signals::note_interrupt();
+            interrupt_script(jobs);
         }
         if job.status() == JobStatus::Stopped {
             let id = jobs.push_job(job);
@@ -92,9 +109,18 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
             jobs.report_job(id);
         }
         status
-    };
-    jobs.restore_terminal();
-    status
+    }
+}
+
+/// A foreground job died of SIGINT (Ctrl-C).  A script with job control (set -m) is not in
+/// its job's process group, so the Ctrl-C reached only the job: the shell acts as if it had
+/// reached it too, as dash: its INT trap runs, or it ends.  (Without job control it did get
+/// it.)
+pub(crate) fn interrupt_script(jobs: &Jobs) {
+    if jobs.job_control() && !jobs.interactive() {
+        // Safety: sending a signal to this process.
+        unsafe { nix::libc::kill(nix::libc::getpid(), nix::libc::SIGINT) };
+    }
 }
 
 /// Parse command (shell text) and run it.  A syntax error is returned as an InvalidInput

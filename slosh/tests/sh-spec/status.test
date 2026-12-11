@@ -108,3 +108,26 @@ true; true; true; true; true; true; true; true; true; true; true; true; true; tr
 cat < /nonexistent_xyz; echo after-redirect
 ## stdout: after-redirect
 ## stderr: nonempty
+
+#### ! ! negates twice; ! with | right after it, or after |, is an error
+! ! true; echo "a $?"
+! ! ! true; echo "b $?"
+$SH -c '!|cat' 2>/dev/null; echo "c $?"
+$SH -c 'true | ! false' 2>/dev/null; echo "d $?"
+## skip: dash
+## stdout:
+a 0
+b 1
+c 2
+d 2
+
+#### ! before a redirection negates, and an alias after ! is one too
+echo hi > f
+!<f cat; echo "r1=$?"
+alias not='! '
+not not true; echo "r2=$?"
+## stdout:
+hi
+r1=1
+r2=0
+## skip: dash

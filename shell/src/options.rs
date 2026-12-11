@@ -15,7 +15,8 @@ pub enum Opt {
     Noglob,
     /// -h: remember where commands are (accepted, no effect).
     Hashall,
-    /// -m: job control (on in an interactive shell).
+    /// -m: job control (on in an interactive shell; a script can turn it on if it has a
+    /// terminal, see Jobs::set_option).
     Monitor,
     /// -n: read commands without running them (a non-interactive shell).
     Noexec,
@@ -25,15 +26,16 @@ pub enum Opt {
     Verbose,
     /// -x: write each command to standard error (after $PS4) before it runs.
     Xtrace,
-    /// -o ignoreeof (accepted, no effect).
+    /// -o ignoreeof: Ctrl-D at the prompt doesn't exit (see startup::ignore_eof).
     Ignoreeof,
     /// -o nolog (accepted, no effect).
     Nolog,
     /// -o pipefail: a pipeline's status is that of its last command that failed.
     Pipefail,
-    /// -o vi (accepted: the line editor always uses vi keys).
+    /// -o vi: the line editor uses vi keys (slosh's default; turns -o emacs off).
     Vi,
-    /// -o emacs (accepted, no effect; turns -o vi off, as the other way around).
+    /// -o emacs: the line editor uses emacs keys (the shell binary's default; turns -o vi
+    /// off).
     Emacs,
 }
 

@@ -35,7 +35,7 @@ echo 'echo from-s' | $SH -s
 ## stdout: from-s
 
 #### a command in a piped script reads the next line
-echo 'sh -c read' > s.txt
+echo "sh -c 'read x'" > s.txt
 echo hello >> s.txt
 echo 'echo after' >> s.txt
 cat s.txt | $SH
@@ -45,7 +45,7 @@ cat s.txt | $SH
 ## stderr: empty
 
 #### a command in a script read from a file on stdin reads the next line
-echo 'sh -c read' > s.txt
+echo "sh -c 'read x'" > s.txt
 echo hello >> s.txt
 echo 'echo after' >> s.txt
 $SH < s.txt
@@ -58,3 +58,24 @@ $SH < s.txt
 $SH -Z -c true
 ## status: 2
 ## stderr: nonempty
+
+#### a file that isn't executable on an unexported PATH is Permission denied
+mkdir -p pd && echo 'echo ran' > pd/only
+unset PATH; PATH=$PWD/pd:/bin:/usr/bin
+only 2>/dev/null; echo "rc=$?"
+## stdout:
+rc=126
+
+#### with PATH unset, a name without / is not found
+unset PATH
+ls /dev/null 2>/dev/null; echo "rc=$?"
+/bin/echo slash runs
+## stdout:
+rc=127
+slash runs
+
+#### sh -i with ignoreeof ignores ten end-of-files without a terminal
+$SH -i -o ignoreeof </dev/null 2>&1 | grep -c 'Use "exit"'
+## stdout:
+10
+## skip: dash

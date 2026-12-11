@@ -66,3 +66,40 @@ sleep 0.2
 echo done
 ## stdout: done
 ## stderr: empty
+
+#### quick children don't hang a wait (one that ends before the shell blocks still wakes it)
+i=0
+while [ $i -lt 300 ]; do x=$(echo $i); (:) & wait; : | :; i=$((i+1)); done
+echo $x
+## stdout: 299
+
+#### set -m without a terminal turns job control off and says so
+$SH -c 'set -m; case $- in *m*) echo on;; *) echo off;; esac' </dev/null 2>err | cat
+grep -c "job control turned off" err
+## stdout:
+off
+1
+## skip: bash
+
+#### kill -STOP on a stopped job leaves it stopped (CONT follows only TERM and HUP)
+sleep 5 &
+kill -STOP %1; sleep 0.2
+kill -STOP %1; sleep 0.2
+ps -o stat= -p $! | cut -c1
+kill -KILL %1; wait 2>/dev/null
+echo done
+## skip: dash
+## stdout:
+T
+done
+
+#### a command a signal killed is reported, but not for SIGINT
+{ sh -c 'kill -9 $$'; } 2>err; echo st=$?
+grep -c Killed err
+{ sh -c 'kill -INT $$'; } 2>err; echo st=$?; wc -c < err | tr -d ' '
+## skip: bash
+## stdout:
+st=137
+1
+st=130
+0

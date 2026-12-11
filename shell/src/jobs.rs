@@ -84,6 +84,8 @@ pub struct Job {
     /// Job control: the job gets its own process group (and the terminal, if in the
     /// foreground).  Without it the processes stay in the shell's process group.
     interactive: bool,
+    /// The signal that stopped it last (SIGTSTP, SIGSTOP...).
+    stop_signal: i32,
     background: bool,
     stealth: bool, // If true don't report when background job ends.
     /// set -o pipefail when it started: its status is that of its last process that failed.
@@ -101,6 +103,7 @@ impl Job {
             names: vec![],
             status: JobStatus::New,
             interactive,
+            stop_signal: nix::libc::SIGTSTP,
             background: false,
             stealth: false,
             pipefail: false,
@@ -133,8 +136,32 @@ impl Job {
     }
 
     /// Mark the job as stopped.
-    pub fn mark_stopped(&mut self) {
+    pub fn mark_stopped(&mut self, signal: i32) {
         self.status = JobStatus::Stopped;
+        self.stop_signal = signal;
+    }
+
+    /// The signal that stopped the job (for its status, 128 plus it).
+    pub fn stop_signal(&self) -> i32 {
+        self.stop_signal
+    }
+
+    /// After a foreground job: if a signal killed it (its last process), other than SIGINT
+    /// and SIGPIPE, say so on stderr, as dash (`Killed: 9`).
+    pub fn report_killed(&self) {
+        if let Some(PidStatus::Signaled(_, signal)) = self.pids.last()
+            && *signal != nix::libc::SIGINT
+            && *signal != nix::libc::SIGPIPE
+        {
+            errln!("{}", Sys::signal_description(*signal));
+        }
+    }
+
+    /// True if a process of the job was killed by a signal.
+    pub fn signaled(&self) -> bool {
+        self.pids
+            .iter()
+            .any(|pid| matches!(pid, PidStatus::Signaled(..)))
     }
 
     /// Mark the job as running.
@@ -329,6 +356,13 @@ pub struct Jobs {
     /// One frame per function call running: the variables its `local` saved, to restore when
     /// it returns.
     frames: Vec<Vec<SavedVar>>,
+    /// For each frame, the options `local -` saved, to restore when the call returns.
+    frame_options: Vec<Option<Options>>,
+    /// See defer_monitor.
+    deferred_monitor: Option<bool>,
+    /// See may_leave: it warned of stopped jobs in this command, or in the one before.
+    stopped_warned: bool,
+    stopped_warned_before: bool,
     /// How many `.` (source) files are running (`return` leaves one).
     sourcing: usize,
     /// Variables made readonly.
@@ -433,6 +467,10 @@ impl Jobs {
             hashed: BTreeMap::new(),
             function_files: HashMap::new(),
             frames: Vec::new(),
+            frame_options: Vec::new(),
+            deferred_monitor: None,
+            stopped_warned: false,
+            stopped_warned_before: false,
             sourcing: 0,
             readonly: HashSet::new(),
             export_when_set: HashSet::new(),
@@ -498,11 +536,31 @@ impl Jobs {
     /// Start a function call's frame for its `local` variables.
     pub fn push_frame(&mut self) {
         self.frames.push(Vec::new());
+        self.frame_options.push(None);
     }
 
-    /// End the innermost function call: the variables its `local` saved, to restore.
+    /// End the innermost function call: the variables its `local` saved, to restore.  The
+    /// options `local -` saved are restored now.
     pub fn pop_frame(&mut self) -> Vec<SavedVar> {
+        if let Some(Some(saved)) = self.frame_options.pop() {
+            for (name, on) in saved.list() {
+                if let Some(opt) = Opt::from_name(name)
+                    && self.option(opt) != on
+                {
+                    self.set_option(opt, on);
+                }
+            }
+        }
         self.frames.pop().unwrap_or_default()
+    }
+
+    /// `local -`: the options come back as they are now when the innermost function call
+    /// returns (once per call).
+    pub fn save_local_options(&mut self) {
+        let options = self.options;
+        if let Some(saved @ None) = self.frame_options.last_mut() {
+            *saved = Some(options);
+        }
     }
 
     /// Record a variable's old value in the innermost function call (once per call), so it is
@@ -744,10 +802,30 @@ impl Jobs {
             (Opt::Emacs, true) => self.options.set(Opt::Vi, false),
             _ => {}
         }
-        // set -m turns job control on or off, in a shell on a terminal (cap_term): elsewhere
-        // jobs taking the terminal would stop the shell (SIGTTOU).
-        if opt == Opt::Monitor && self.term_settings.is_some() {
-            self.job_control = on;
+        // set -m turns job control on or off, in a shell on a terminal (cap_term).  A script
+        // (or -c text) takes the terminal it is in the foreground of, as bash; without one
+        // job control stays off, as dash.  An interactive shell sets up its own (see
+        // crate::startup::interactive_tty).
+        if opt == Opt::Monitor {
+            if on && self.term_settings.is_none() && !self.interactive {
+                match Sys::foreground_terminal() {
+                    Some(terminal) => {
+                        Sys::keep_terminal(terminal);
+                        self.cap_term();
+                    }
+                    None => {
+                        errln!(
+                            "{}: can't access tty; job control turned off",
+                            crate::msg_prefix()
+                        );
+                        self.options.set(opt, false);
+                        return;
+                    }
+                }
+            }
+            if self.term_settings.is_some() {
+                self.job_control = on;
+            }
         }
     }
 
@@ -1080,12 +1158,70 @@ impl Jobs {
         }
     }
 
+    /// After a foreground job under job control: the terminal back to the shell.  As bash,
+    /// a job that exited leaves the terminal's settings as it set them (`stty -echo` stays,
+    /// and is what the shell keeps from then on); one a signal killed or stopped gets the
+    /// shell's back.
+    pub fn terminal_back(&mut self, job: &Job) {
+        if self.term_settings.is_none() || !job.interactive() {
+            return;
+        }
+        if job.signaled() || job.status() == JobStatus::Stopped {
+            self.restore_terminal();
+        } else {
+            if let Err(err) = Sys::take_terminal() {
+                errln!("Error taking back the terminal: {}", err);
+            }
+            self.cap_term();
+        }
+    }
+
+    /// A command line starts running (see may_leave).
+    pub fn command_starts(&mut self) {
+        self.stopped_warned_before = std::mem::take(&mut self.stopped_warned);
+    }
+
+    /// `exit`, or Ctrl-D at the prompt, in an interactive shell with job control: if jobs are
+    /// stopped, the first time say so and stay, as bash (they would be killed); leave if it
+    /// comes right after that (the next command, or another Ctrl-D).
+    pub fn may_leave(&mut self) -> bool {
+        if !self.interactive
+            || !self.job_control
+            || self.stopped_warned
+            || self.stopped_warned_before
+        {
+            return true;
+        }
+        self.update_jobs();
+        if !self
+            .jobs
+            .iter()
+            .any(|job| job.status() == JobStatus::Stopped && !job.stealth)
+        {
+            return true;
+        }
+        errln!("There are stopped jobs.");
+        self.stopped_warned = true;
+        false
+    }
+
+    /// `-m` or `+m` on the command line of a shell that will be interactive on a terminal:
+    /// it is set after that (see crate::startup::interactive_tty), as the terminal is only
+    /// known then.
+    pub fn defer_monitor(&mut self, on: bool) {
+        self.deferred_monitor = Some(on);
+    }
+
+    pub(crate) fn take_deferred_monitor(&mut self) -> Option<bool> {
+        self.deferred_monitor.take()
+    }
+
     /// Restore terminal settings and put the shell back into the foreground.
     pub fn restore_terminal(&self) {
         // Move the shell back into the foreground.
         if let Some(term_settings) = &self.term_settings {
             // Restore terminal settings.
-            if let Err(err) = Sys::restore_terminal(term_settings, self.shell_pid) {
+            if let Err(err) = Sys::restore_terminal(term_settings) {
                 errln!("Error resetting shell terminal settings: {}", err);
             }
         }

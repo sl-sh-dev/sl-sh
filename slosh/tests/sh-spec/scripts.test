@@ -155,6 +155,18 @@ $SH l 2>/dev/null
 ## skip: bash dash shell
 ## stdout: after
 
+
+#### ... nor one read from stdin or given with -c
+printf '(sh "readonly zz=1; zz=2")\n(prn "after")\necho shell\n' | $SH 2>/dev/null
+$SH -c '(sh "readonly zz=1; zz=2") (prn "after-c")' 2>/dev/null
+## skip: bash dash shell
+## stdout:
+1
+after
+shell
+1
+after-c
+
 #### $LINENO counts the script's lines
 cat > l.sh <<'EOF'
 echo "line $LINENO"
@@ -426,3 +438,37 @@ CDPATH=$PWD/cp $SH l
 true
 true
 srctrue
+
+#### a long here-document read from a pipe and from -c isn't parsed again for every line
+i=0; { echo 'cat <<EOF | wc -l'; while [ $i -lt 6000 ]; do echo "line $i"; i=$((i+1)); done; echo EOF; } > big.sh
+cat big.sh | $SH | tr -d ' '
+$SH -c "$(cat big.sh)" | tr -d ' '
+## stdout:
+6000
+6000
+
+#### Lisp output to a closed pipe is a Lisp error, not a panic
+printf '(loop (i) (0) (do (prn "y") (recur (+ i 1))))\n' > l
+$SH l 2>err | head -1
+grep -q panicked err || echo no-panic
+## skip: bash dash shell
+## stdout:
+y
+no-panic
+
+#### a Lisp error in -c text doesn't start the debugger
+$SH -c '(err "boom")
+echo after' </dev/null 2>/dev/null
+ls history_debug 2>/dev/null; echo done
+## skip: bash dash shell
+## stdout:
+after
+done
+
+#### sh -i goes on after the line a syntax error is on, not the whole command
+printf 'if true; then\n  : 1\n  echo ) ; echo dropped\nfi\necho c1\necho c2\n' > typed.sh
+$SH -i typed.sh 2>/dev/null
+## stdout:
+c1
+c2
+## skip: bash dash slosh

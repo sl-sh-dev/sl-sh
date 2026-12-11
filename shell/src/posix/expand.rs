@@ -4,7 +4,6 @@
 use super::ast::{Param, Word, WordPart};
 use super::exec;
 use crate::jobs::Jobs;
-use std::env;
 use std::ffi::OsString;
 
 /// A failed expansion (`${x?}`, a bad substitution): the message to print.
@@ -85,7 +84,8 @@ impl<'a> Fields<'a> {
         let field = self.current();
         field.text.push_str(text);
         field.pattern.push_str(text);
-        field.glob |= crate::glob::has_special(text);
+        // A `[` here may be closed by a `]` from a later piece ([$x]): finish_globbing decides.
+        field.glob |= crate::glob::may_be_special(text);
     }
 
     /// The result of an unquoted expansion: split on IFS (2.6.5), then globbed.
@@ -162,7 +162,7 @@ impl<'a> Fields<'a> {
                 }
                 self.parts(parts, true)?;
             }
-            WordPart::Tilde(user) => match tilde(user) {
+            WordPart::Tilde(user) => match tilde(user, self.jobs) {
                 Some(home) => {
                     self.quoted(&home);
                     self.tilde_slash = home.ends_with('/');
@@ -215,6 +215,12 @@ impl<'a> Fields<'a> {
     /// $@ or $* (name), each parameter a field or joined.
     fn all_args(&mut self, name: &str, quoted: bool) {
         let args = self.jobs.positional().to_vec();
+        self.args_as(name, args, quoted);
+    }
+
+    /// args (the positional parameters, or each changed by an operator: ${@#x}) as $name
+    /// gives them (see all_args).
+    fn args_as(&mut self, name: &str, args: Vec<String>, quoted: bool) {
         if quoted && name == "*" || self.mode != Mode::Fields {
             // "$*" (and $@ where nothing is split): one string, joined with the first IFS
             // character ($@ with a space).
@@ -243,8 +249,9 @@ impl<'a> Fields<'a> {
         }
         let value = param_value(self.jobs, name);
         // set -u: an unset parameter is an error, unless an operator gives a value for it
-        // (${x-word}, ${x+word}, ${x=word}, ${x?word}).
+        // (${x-word}, ${x+word}, ${x=word}, ${x?word}).  Never $@ or $* (${#@} is 0, as sh).
         if value.is_none()
+            && !all_args
             && self.jobs.option(crate::options::Opt::Nounset)
             && param
                 .op
@@ -307,6 +314,14 @@ impl<'a> Fields<'a> {
                     format!("{name}: {message}")
                 });
             }
+            // Of each parameter, as bash: "${@%/}" is each without a trailing /.
+            "#" | "##" | "%" | "%%" if all_args => {
+                let pattern = expand_pattern(word, self.jobs)?;
+                let args = (self.jobs.positional().iter())
+                    .map(|arg| remove_affix(arg, &pattern, op))
+                    .collect();
+                self.args_as(name, args, quoted);
+            }
             "#" | "##" | "%" | "%%" => {
                 let value = value.unwrap_or_default();
                 let pattern = expand_pattern(word, self.jobs)?;
@@ -326,7 +341,7 @@ impl<'a> Fields<'a> {
         let mut words = Vec::new();
         let noglob = !glob || self.jobs.option(crate::options::Opt::Noglob);
         for field in self.done {
-            let matches = if field.glob && !noglob {
+            let matches = if field.glob && !noglob && crate::glob::has_special(&field.pattern) {
                 crate::glob::glob_paths(&field.pattern)
             } else {
                 Vec::new()
@@ -366,10 +381,12 @@ pub fn param_value(jobs: &Jobs, name: &str) -> Option<String> {
         "0" => Some(jobs.arg0().to_string()),
         // Set if there are parameters (for ${@-word}); "$@" itself is expanded by Fields::param.
         "@" | "*" => (!positional.is_empty()).then(|| positional.join(" ")),
-        _ if name.bytes().all(|b| b.is_ascii_digit()) => name
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| positional.get(n.checked_sub(1)?).cloned()),
+        // ${00} is $0, ${01} is $1.
+        _ if name.bytes().all(|b| b.is_ascii_digit()) => match name.parse::<usize>() {
+            Ok(0) => Some(jobs.arg0().to_string()),
+            Ok(n) => positional.get(n - 1).cloned(),
+            Err(_) => None,
+        },
         // The line of the command running, unless set to something else.
         "LINENO" if jobs.get_env_or_local_var(name.as_ref()).is_none() => {
             Some(crate::lineno().to_string())
@@ -380,11 +397,11 @@ pub fn param_value(jobs: &Jobs, name: &str) -> Option<String> {
     }
 }
 
-/// The home directory for ~ ($HOME, else the user's) or ~user.
-fn tilde(user: &str) -> Option<String> {
+/// The home directory for ~ (the shell's $HOME, exported or not, else the user's) or ~user.
+fn tilde(user: &str, jobs: &Jobs) -> Option<String> {
     use nix::unistd::{User, getuid};
     let user = if user.is_empty() {
-        if let Ok(home) = env::var("HOME") {
+        if let Some(home) = param_value(jobs, "HOME") {
             return Some(home);
         }
         User::from_uid(getuid())
@@ -396,25 +413,46 @@ fn tilde(user: &str) -> Option<String> {
 
 /// Remove the shortest (# %) or longest (## %%) prefix (#) or suffix (%) matching pattern.
 fn remove_affix(value: &str, pattern: &str, op: &str) -> String {
-    let matches = |text: &str| crate::glob::matches(pattern, text);
-    let mut cuts: Vec<usize> = value.char_indices().map(|(i, _)| i).collect();
-    cuts.push(value.len());
+    // (The chars collected once: each cut is tried against the pattern.)
+    let pattern: Vec<char> = pattern.chars().collect();
+    let chars: Vec<char> = value.chars().collect();
+    let matches = |text: &[char]| crate::glob::matches_chars(&pattern, text);
+    // A literal char the match has to end with (for #) or start with (for %): a cut where the
+    // text has another char there is no match, without trying it (`${x##*/}` on long text).
+    let last_literal = match pattern.as_slice() {
+        [.., before, last] if *before != '\\' && !matches!(last, '*' | '?' | ']' | '\\') => {
+            Some(*last)
+        }
+        [last] if !matches!(last, '*' | '?' | ']' | '\\') => Some(*last),
+        _ => None,
+    };
+    let first_literal = match pattern.as_slice() {
+        ['\\', escaped, ..] => Some(*escaped),
+        [first, ..] if !matches!(first, '*' | '?' | '[' | '\\') => Some(*first),
+        _ => None,
+    };
+    // Byte offsets of the char boundaries, for the result.
+    let mut bytes: Vec<usize> = value.char_indices().map(|(i, _)| i).collect();
+    bytes.push(value.len());
+    let mut cuts: Vec<usize> = (0..=chars.len()).collect();
     let longest = op.len() == 2;
     if op.starts_with('#') {
         if longest {
             cuts.reverse();
         }
         cuts.into_iter()
-            .find(|&i| matches(&value[..i]))
-            .map_or(value, |i| &value[i..])
+            .filter(|&i| last_literal.is_none_or(|ch| i > 0 && chars[i - 1] == ch))
+            .find(|&i| matches(&chars[..i]))
+            .map_or(value, |i| &value[bytes[i]..])
             .to_string()
     } else {
         if !longest {
             cuts.reverse();
         }
         cuts.into_iter()
-            .find(|&i| matches(&value[i..]))
-            .map_or(value, |i| &value[..i])
+            .filter(|&i| first_literal.is_none_or(|ch| chars.get(i) == Some(&ch)))
+            .find(|&i| matches(&chars[i..]))
+            .map_or(value, |i| &value[..bytes[i]])
             .to_string()
     }
 }
@@ -453,6 +491,9 @@ fn brace_expand(word: &Word) -> Vec<Vec<Piece<'_>>> {
         .collect();
     let mut expanded = Vec::new();
     brace_items(&items, &mut expanded);
+    if expanded.len() > MAX_BRACE_WORDS {
+        return vec![word.0.iter().map(Piece::Part).collect()];
+    }
     expanded
         .into_iter()
         .map(|items| {
@@ -470,6 +511,10 @@ fn brace_expand(word: &Word) -> Vec<Vec<Piece<'_>>> {
 }
 
 fn brace_items<'a>(items: &[Item<'a>], out: &mut Vec<Vec<Item<'a>>>) {
+    // Too many already (see MAX_BRACE_WORDS): the caller gives up.
+    if out.len() > MAX_BRACE_WORDS {
+        return;
+    }
     let is = |i: usize, c: char| matches!(items[i], Item::Char(ch) if ch == c);
     for open in (0..items.len()).filter(|&i| is(i, '{')) {
         let mut depth = 0;
@@ -512,6 +557,11 @@ fn brace_items<'a>(items: &[Item<'a>], out: &mut Vec<Vec<Item<'a>>>) {
     out.push(items.to_vec());
 }
 
+/// The most words brace expansion makes of a word (or values a {start..end} range gives): a
+/// word that would make more stays as it is (not expanded), rather than take all the memory
+/// there is.
+const MAX_BRACE_WORDS: usize = 1 << 20;
+
 /// The values of a {start..end} range of numbers or letters.
 fn brace_range(items: &[Item]) -> Option<Vec<String>> {
     let text: String = items
@@ -530,6 +580,9 @@ fn brace_range(items: &[Item]) -> Option<Vec<String>> {
         }
     };
     if let (Ok(a), Ok(b)) = (start.parse::<i64>(), end.parse::<i64>()) {
+        if (i128::from(a) - i128::from(b)).abs() >= MAX_BRACE_WORDS as i128 {
+            return None;
+        }
         return Some(range(a, b).iter().map(i64::to_string).collect());
     }
     let letter = |s: &str| match s.as_bytes() {

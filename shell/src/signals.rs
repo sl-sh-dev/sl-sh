@@ -1,11 +1,241 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use nix::{
+    errno::Errno,
     libc,
     sys::signal::{self, SigHandler, Signal, sigaction},
 };
 
 static SIG_INT: AtomicBool = AtomicBool::new(false);
+
+/// Is the shell's SIGINT handler (sig_int_handle) installed?
+static SIG_INT_HANDLED: AtomicBool = AtomicBool::new(false);
+
+/// The wake pipe (a self-pipe), read and write ends, or -1.  The shell's signal handlers write
+/// a byte to it after recording the signal, so a wait or read that blocks in poll or select
+/// with it (see wait_for) wakes for a signal that comes after it last looked: checking for a
+/// signal and then blocking in waitpid or read would miss one that comes in between.  Made when
+/// first needed (see wake_fd), non-blocking and close-on-exec, at a high fd.
+static WAKE_READ: AtomicI32 = AtomicI32::new(-1);
+static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+/// Write a byte to the wake pipe, if there is one.  Called from signal handlers (only
+/// async-signal-safe calls, errno kept).  A full pipe already wakes, so a failed write is
+/// fine.
+fn wake() {
+    let fd = WAKE_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let errno = Errno::last_raw();
+        let byte = 0u8;
+        unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+        Errno::set_raw(errno);
+    }
+}
+
+/// Make the wake pipe if there isn't one yet, and return its read end.  Call before the
+/// checks wait_for follows: a signal that comes before the pipe is there doesn't write to it.
+/// None if it can't be made: wait_for then returns at once and the caller blocks as before
+/// (and can miss a signal, see WAKE_READ).
+pub fn wake_fd() -> Option<RawFd> {
+    let fd = WAKE_READ.load(Ordering::Relaxed);
+    if fd >= 0 {
+        return Some(fd);
+    }
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // Out of the way of the fds scripts use (see dup_high); not at all if that would be below
+    // 64.
+    let [read, write] = fds.map(|fd| {
+        let high = dup_high(fd, 64);
+        unsafe { libc::close(fd) };
+        if let Some(high) = high {
+            unsafe {
+                let flags = libc::fcntl(high, libc::F_GETFL);
+                libc::fcntl(high, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        high
+    });
+    let (Some(read), Some(write)) = (read, write) else {
+        for fd in [read, write].into_iter().flatten() {
+            unsafe { libc::close(fd) };
+        }
+        return None;
+    };
+    WAKE_READ.store(read, Ordering::Relaxed);
+    // Last: a handler only writes once the pipe is complete.
+    WAKE_WRITE.store(write, Ordering::Relaxed);
+    Some(read)
+}
+
+/// A close-on-exec copy of fd for the shell's own use, out of the way of the fds scripts use
+/// (exec 10>file): 255 and up, as bash, or with a lower fd limit (256 is common, 64 some) the
+/// highest free one under it, but not below floor.  None if there is none.
+pub(crate) fn dup_high(fd: RawFd, floor: libc::c_int) -> Option<RawFd> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let top = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        limit.rlim_cur.saturating_sub(1).min(255) as libc::c_int
+    } else {
+        255
+    };
+    // (F_DUPFD gives the lowest free fd from min up.)
+    (floor..=top)
+        .rev()
+        .map(|min| unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
+        .find(|high| *high >= 0)
+}
+
+/// Empty the wake pipe.
+fn drain_wake(fd: RawFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 && !(n < 0 && Errno::last() == Errno::EINTR) {
+            break;
+        }
+    }
+}
+
+/// In a new child, before its handlers can run: the wake pipe is the parent's (its fds are
+/// closed with the other close-on-exec ones), so forget it.  The child makes its own if it
+/// needs one; sharing the parent's, it could take a wakeup meant for the parent.
+pub fn forget_wake() {
+    WAKE_WRITE.store(-1, Ordering::Relaxed);
+    WAKE_READ.store(-1, Ordering::Relaxed);
+}
+
+/// In a new child, once block_trapped(false) has unblocked SIGINT (blocked for the fork): the
+/// child doesn't handle SIGINT (see reset_child_signals), until it sets that up itself.
+pub fn forget_int_handler() {
+    SIG_INT_HANDLED.store(false, Ordering::Relaxed);
+}
+
+/// What wait_for saw.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ready {
+    /// The fd can be read (or wait_for can't tell: read it, it blocks or fails as before).
+    Fd,
+    /// A signal came (or the wait was interrupted): check for it, then wait again.
+    Signal,
+}
+
+/// Block until a signal handler writes to the wake pipe (Ready::Signal) or, with an fd, until
+/// it can be read (Ready::Fd).  Make the pipe first (wake_fd), then check for the signals that
+/// matter before each call: one that comes after the check wakes the call.  Without a wake
+/// pipe, or with an fd select can't take, returns Ready::Fd at once (the caller blocks as
+/// before).
+pub fn wait_for(fd: Option<RawFd>) -> Ready {
+    let wake = WAKE_READ.load(Ordering::Relaxed);
+    if wake < 0 {
+        return Ready::Fd;
+    }
+    let ready = match fd {
+        // poll: it takes any fd (and a pipe on macOS, whose poll takes no devices).
+        None => {
+            let mut pfd = libc::pollfd {
+                fd: wake,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut pfd, 1, -1) } < 0 && Errno::last() != Errno::EINTR {
+                return Ready::Fd;
+            }
+            Ready::Signal
+        }
+        // select: fd may be a terminal, which macOS's poll does not take.
+        Some(fd) => {
+            let limit = libc::FD_SETSIZE as RawFd;
+            if !(0..limit).contains(&fd) || wake >= limit {
+                return Ready::Fd;
+            }
+            // Safety: set is a valid fd_set, cleared before use, and both fds are below
+            // FD_SETSIZE.
+            unsafe {
+                let mut set = std::mem::zeroed::<libc::fd_set>();
+                libc::FD_ZERO(&mut set);
+                libc::FD_SET(wake, &mut set);
+                libc::FD_SET(fd, &mut set);
+                let none = std::ptr::null_mut();
+                let n = libc::select(fd.max(wake) + 1, &mut set, none, none, std::ptr::null_mut());
+                if n < 0 {
+                    return if Errno::last() == Errno::EINTR {
+                        Ready::Signal
+                    } else {
+                        // (A bad fd: read reports it.)
+                        Ready::Fd
+                    };
+                }
+                if libc::FD_ISSET(fd, &set) {
+                    Ready::Fd
+                } else {
+                    Ready::Signal
+                }
+            }
+        }
+    };
+    drain_wake(wake);
+    ready
+}
+
+/// Could a signal wake a read (see wait_for)?  A trapped signal (but SIGCHLD, which doesn't
+/// end a read), or SIGINT with the shell's handler.  Without one, a read just blocks.
+pub fn read_wakeable() -> bool {
+    TRAPPED.load(Ordering::Relaxed) & !bit(libc::SIGCHLD) != 0
+        || SIG_INT_HANDLED.load(Ordering::Relaxed)
+}
+
+extern "C" fn child_wake(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    wake();
+}
+
+/// While one is alive, SIGCHLD wakes wait_for: a child that ends or stops.  Its handler is the
+/// shell's only while it waits (it does no more than wake, with SA_RESTART), then is put back.
+/// A trapped SIGCHLD keeps its trap's handler, which wakes too.
+pub struct ChildWake(Option<libc::sigaction>);
+
+impl ChildWake {
+    /// Also makes the wake pipe (wake_fd).
+    pub fn new() -> Self {
+        wake_fd();
+        if TRAPPED.load(Ordering::Relaxed) & bit(libc::SIGCHLD) != 0 {
+            return ChildWake(None);
+        }
+        let old = signal_action(libc::SIGCHLD);
+        let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+            child_wake;
+        // (A handler, unlike SIG_IGN, also keeps the children waitable.)
+        if set_handler(
+            libc::SIGCHLD,
+            handler as usize,
+            libc::SA_SIGINFO | libc::SA_RESTART,
+        )
+        .is_err()
+        {
+            return ChildWake(None);
+        }
+        ChildWake(Some(old))
+    }
+}
+
+impl Default for ChildWake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ChildWake {
+    fn drop(&mut self) {
+        if let Some(old) = &self.0 {
+            unsafe { libc::sigaction(libc::SIGCHLD, old, std::ptr::null_mut()) };
+        }
+    }
+}
 
 /// Ctrl-C happened: the shell got SIGINT before a wait, or a foreground command was killed by
 /// SIGINT (see note_interrupt).
@@ -221,6 +451,7 @@ pub fn set_kept_ignored(sig: i32, on: bool) {
 extern "C" fn trap_handle(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
     // Only the trap runs: a trapped SIGINT doesn't stop what the shell runs (as bash).
     PENDING.fetch_or(bit(sig), Ordering::Relaxed);
+    wake();
 }
 
 /// sig came (Ctrl-C typed at the prompt, which the line editor reads as a key): run its trap
@@ -236,11 +467,15 @@ pub fn note_ctrl_c() {
     note_trapped(libc::SIGINT);
 }
 
-/// Block (true) or unblock the trapped signals.  fork blocks them so that one that comes
-/// before the child has reset its handlers gets the default action in the child (not lost
-/// as a trap the child has forgotten), and is still the parent's when it is for the parent.
+/// Block (true) or unblock the trapped signals, and SIGINT if the shell handles it.  fork
+/// blocks them so that one that comes before the child has reset its handlers gets the default
+/// action in the child (not lost as a trap the child has forgotten, or a Ctrl-C the child's
+/// copy of the shell's handler swallows), and is still the parent's when it is for the parent.
 pub fn block_trapped(block: bool) {
-    let mask = TRAPPED.load(Ordering::Relaxed);
+    let mut mask = TRAPPED.load(Ordering::Relaxed);
+    if SIG_INT_HANDLED.load(Ordering::Relaxed) {
+        mask |= bit(libc::SIGINT);
+    }
     if mask == 0 {
         return;
     }
@@ -282,9 +517,16 @@ pub fn catch_signal(sig: i32) -> Result<(), nix::errno::Errno> {
     Ok(())
 }
 
-/// Ignore sig (trap '' SIG).
+/// Ignore sig (trap '' SIG).  Not SIGCHLD in the shell itself: ignored, the system reaps the
+/// children and their statuses are lost.  It stays ignored in the commands the shell starts
+/// (see set_kept_ignored), as bash.
 pub fn ignore_signal(sig: i32) -> Result<(), nix::errno::Errno> {
-    set_handler(sig, libc::SIG_IGN, 0)?;
+    let handler = if sig == libc::SIGCHLD {
+        libc::SIG_DFL
+    } else {
+        libc::SIG_IGN
+    };
+    set_handler(sig, handler, 0)?;
     TRAPPED.fetch_and(!bit(sig), Ordering::Relaxed);
     Ok(())
 }
@@ -354,9 +596,15 @@ pub fn clear_pending(sig: i32) {
     PENDING.fetch_and(!bit(sig), Ordering::Relaxed);
 }
 
-/// Ignore sig in this process and keep it ignored in the commands it starts.
+/// Ignore sig in this process and keep it ignored in the commands it starts.  SIGCHLD only in
+/// those (see ignore_signal): the shell gets the default action.
 pub fn keep_ignored(sig: Signal) {
-    let _ = unsafe { signal::signal(sig, SigHandler::SigIgn) };
+    let handler = if sig == Signal::SIGCHLD {
+        SigHandler::SigDfl
+    } else {
+        SigHandler::SigIgn
+    };
+    let _ = unsafe { signal::signal(sig, handler) };
     KEEP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
 }
 
@@ -382,6 +630,7 @@ pub fn kept_ignored(sig: Signal) -> bool {
 
 extern "C" fn sig_int_handle(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
     SIG_INT.store(true, Ordering::Relaxed);
+    wake();
 }
 
 pub fn install_sigint_handler() -> bool {
@@ -395,10 +644,14 @@ pub fn install_sigint_handler() -> bool {
     };
 
     if let Err(errno) = result {
-        eprint!("ERROR Failed to install SIGINT handler due to: ");
-        errln!("{} ({}).", errno.desc(), errno);
+        errln!(
+            "ERROR Failed to install SIGINT handler due to: {} ({}).",
+            errno.desc(),
+            errno
+        );
         false
     } else {
+        SIG_INT_HANDLED.store(true, Ordering::Relaxed);
         true
     }
 }

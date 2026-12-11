@@ -7,8 +7,11 @@ use std::ffi::OsString;
 pub struct Config {
     /// The command text given with -c.
     pub command: Option<String>,
-    /// The script file to run (the first operand, without -c or -s).
+    /// The script file to run (the first operand, without -c or -s), as text (for `$0` and
+    /// messages).
     pub script: Option<String>,
+    /// The script operand as given, to open (its name need not be UTF-8).
+    pub script_path: Option<std::path::PathBuf>,
     /// The operands after the command text or script.
     pub args: Vec<String>,
     /// A login shell: -l, --login, or a program name starting with '-' (as login and sshd start
@@ -32,6 +35,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// Will the shell be interactive on a terminal: no -c text or script, and stdin is a
+    /// terminal?
+    pub fn interactive_on_tty(&self) -> bool {
+        use crate::platform::{Platform, STDIN_FILENO, Sys};
+        self.command.is_none() && self.script.is_none() && Sys::is_tty(STDIN_FILENO)
+    }
+
     /// POSIX-first mode: slosh started as `sh`, or with --posix and no script.  No init.slosh:
     /// a login shell reads /etc/profile and ~/.profile, an interactive one $ENV; the prompt is
     /// $PS1 and every line is a shell command (`(` is a subshell); -c and stdin are POSIX.  A
@@ -108,7 +118,8 @@ fn shebang_mode(line: &str) -> Option<ScriptMode> {
 
 pub const VERSION_STRING: &str = env!("VERSION_STRING");
 
-const HELP: &str = r#"slosh - Simple Lisp Shell
+/// slosh's --help.
+pub const SLOSH_HELP: &str = r#"slosh - Simple Lisp Shell
 
 USAGE:
     slosh [-ils] [-abCefhmnuvx] [-o option] [--posix|--lisp] [-c command [name [arg...]]]
@@ -138,6 +149,29 @@ A script is Lisp unless --posix is given, its #! line names a POSIX shell (sh, b
 dash, ksh ...) or slosh --posix, or its name ends in .sh (started as sh: POSIX unless
 its #! line names slosh or its name ends in .slosh)."#;
 
+/// The `shell` binary's --help (sh with no Lisp).
+pub const SHELL_HELP: &str = r#"shell - a POSIX shell (slosh's, with no Lisp)
+
+USAGE:
+    shell [-ils] [-abCefhmnuvx] [-o option] [-c command [name [arg...]]] [script [arg...]]
+
+OPTIONS:
+    -c command     Run command.  The arguments after it are $0, $1 ... (as in sh).
+    -i             Interactive (on a terminal or not): read the file $ENV names even with
+                   -c, write $PS1 and $PS2 without a terminal.
+    -l, --login    Login shell: read /etc/profile and ~/.profile first.
+    -s             Read commands from stdin.
+    -abCefhmnuvx   Shell options, as set takes them (-e: exit when a command fails, -x:
+    -o option      show commands as they run, -o pipefail ...); +e, +o option turn one off.
+                   -o or +o alone lists them.
+    --posix        Accepted (this shell is always POSIX).
+    --version      Print the version, platform and revision then exit.
+    --help         Print help (this) and exit.
+
+Options can be combined (-lc, -ilc) and may follow -c (-c -l command), as in sh.
+Without -c, -s or a script, it reads commands from stdin (with line editing, history
+and job control on a terminal)."#;
+
 /// Why the command line didn't give a config to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigExit {
@@ -147,19 +181,19 @@ pub enum ConfigExit {
     Usage(String),
 }
 
-/// Read the shell's command line, as sh does.  Prints help, the version, or a usage error (and
-/// exits 2 for an error).  Returns None if the shell should exit with status 0.
-pub fn get_config() -> Option<Config> {
-    match parse_args(env::args_os().collect()) {
+/// Read the shell's command line, as sh does.  Prints help (help, for --help), the version, or a
+/// usage error (and exits 2 for an error).  Returns None if the shell should exit with status 0.
+pub fn get_config(help: &str) -> Option<Config> {
+    match parse_args(env::args_os().collect(), help) {
         Ok(config) => Some(config),
         Err(ConfigExit::Done) => None,
         Err(ConfigExit::Usage(msg)) => {
-            eprintln!("{}: {msg}", crate::shell_name());
+            errln!("{}: {msg}", crate::shell_name());
             let arg0 = crate::shell_arg0();
             let name = std::path::Path::new(&arg0)
                 .file_name()
                 .map_or("slosh".into(), |name| name.to_string_lossy());
-            eprintln!(
+            errln!(
                 "Usage: {name} [-ils] [-abCefhmnuvx] [-o option] [-c command [arg...]] [script [arg...]]"
             );
             std::process::exit(2);
@@ -167,8 +201,9 @@ pub fn get_config() -> Option<Config> {
     }
 }
 
-/// Parse a command line (args\[0\] is the program name).  Help and the version are printed here.
-pub fn parse_args(args: Vec<OsString>) -> Result<Config, ConfigExit> {
+/// Parse a command line (args\[0\] is the program name).  Help (help) and the version are
+/// printed here.
+pub fn parse_args(args: Vec<OsString>, help: &str) -> Result<Config, ConfigExit> {
     let mut args = args.into_iter();
     let arg0 = args
         .next()
@@ -186,8 +221,15 @@ pub fn parse_args(args: Vec<OsString>) -> Result<Config, ConfigExit> {
         arg.into_string()
             .map_err(|arg| ConfigExit::Usage(format!("{}: not UTF-8", arg.to_string_lossy())))
     };
+    // An operand that isn't UTF-8 (a Latin-1 file name from find or xargs) still runs, with
+    // U+FFFD for its bad bytes (the shell's values are strings); an option must be UTF-8.
+    let lossy = |arg: OsString| arg.to_string_lossy().into_owned();
     while let Some(arg) = args.next() {
-        let arg = utf8(arg)?;
+        let raw = arg.clone();
+        let arg = match arg.as_encoded_bytes().first() {
+            Some(b'-' | b'+') => utf8(arg)?,
+            _ => lossy(arg),
+        };
         match arg.as_str() {
             "--" => break,
             "-" => break,
@@ -195,11 +237,11 @@ pub fn parse_args(args: Vec<OsString>) -> Result<Config, ConfigExit> {
             "--posix" => config.mode = Some(ScriptMode::Posix),
             "--lisp" => config.mode = Some(ScriptMode::Lisp),
             "--version" => {
-                println!("{VERSION_STRING}");
+                outln!("{VERSION_STRING}");
                 return Err(ConfigExit::Done);
             }
             "--help" => {
-                println!("{HELP}");
+                outln!("{help}");
                 return Err(ConfigExit::Done);
             }
             _ if arg.starts_with("--") => {
@@ -240,25 +282,27 @@ pub fn parse_args(args: Vec<OsString>) -> Result<Config, ConfigExit> {
                 }
             }
             _ => {
-                operands.push(arg);
+                operands.push(raw);
                 break;
             }
         }
     }
-    for arg in args {
-        operands.push(utf8(arg)?);
-    }
+    operands.extend(args);
     let mut operands = operands.into_iter();
     if command_flag {
         config.command = Some(
             operands
                 .next()
+                .map(lossy)
                 .ok_or_else(|| ConfigExit::Usage("-c: option requires an argument".into()))?,
         );
-    } else if !config.stdin {
-        config.script = operands.next();
+    } else if !config.stdin
+        && let Some(script) = operands.next()
+    {
+        config.script = Some(lossy(script.clone()));
+        config.script_path = Some(script.into());
     }
-    config.args = operands.collect();
+    config.args = operands.map(lossy).collect();
     Ok(config)
 }
 
@@ -267,7 +311,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Config, ConfigExit> {
-        parse_args(args.iter().map(OsString::from).collect())
+        parse_args(args.iter().map(OsString::from).collect(), SLOSH_HELP)
     }
 
     fn command(args: &[&str]) -> (Option<String>, Vec<String>, bool, bool) {

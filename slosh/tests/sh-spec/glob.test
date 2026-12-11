@@ -60,6 +60,13 @@ p='f*'
 echo $p
 ## stdout: f1 f2
 
+#### a [ with no ] to close it is not a pattern
+touch ab ac '[x'
+x=b
+y='c]'
+echo a[$x] a[$y a[ [ x[
+## stdout: ab ac a[ [ x[
+
 #### quoted variable glob is literal
 touch f1
 p='f*'

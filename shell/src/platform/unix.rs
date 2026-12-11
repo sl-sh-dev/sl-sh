@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::ptr;
 use std::str::FromStr;
@@ -42,28 +43,56 @@ impl Platform for Sys {
         Ok(UnixTermSettings(termios::tcgetattr(terminal)?))
     }
 
-    /// Restore terminal settings and put the shell back into the foreground.
-    fn restore_terminal(
-        term_settings: &UnixTermSettings,
-        shell_pid: UnixPid,
-    ) -> Result<(), io::Error> {
+    /// Restore terminal settings and put the shell's process group back into the foreground
+    /// (an interactive shell leads its own; a script with set -m stays in the one it started
+    /// in, as bash).
+    fn restore_terminal(term_settings: &UnixTermSettings) -> Result<(), io::Error> {
         let terminal = Self::terminal();
-        termios::tcsetattr(terminal, termios::SetArg::TCSANOW, &term_settings.0)?;
-        // XXX TODO- be more specific if the next line fails (ie only turn off tty if that is the error)?
-        unistd::tcsetpgrp(terminal, unistd::Pid::from_raw(shell_pid.0))?;
-        Ok(())
+        ttou_blocked(|| {
+            termios::tcsetattr(terminal, termios::SetArg::TCSANOW, &term_settings.0)?;
+            unistd::tcsetpgrp(terminal, unistd::getpgrp())?;
+            Ok(())
+        })
     }
 
-    /// Put terminal in the foreground, loop until this succeeds.
-    /// Used during shell startup.
-    fn terminal_foreground(terminal: UnixFileDesc) {
-        /* Loop until we are in the foreground.  */
-        let mut shell_pgid = unistd::getpgrp();
-        while unistd::tcgetpgrp(terminal) != Ok(shell_pgid) {
-            if let Err(err) = signal::kill(shell_pgid, Signal::SIGTTIN) {
-                errln!("Error sending sigttin: {}.", err);
+    /// Wait until the shell's process group is the terminal's foreground one (shell startup):
+    /// in the background (`shell -i &`), the shell's group stops itself with SIGTTIN (its
+    /// default action, even if it was ignored) until it is brought to the foreground, as bash.
+    /// False if terminal has no foreground group to wait for (it is not the controlling
+    /// terminal): the shell then has no job control.
+    fn terminal_foreground(terminal: UnixFileDesc) -> bool {
+        loop {
+            match unistd::tcgetpgrp(terminal) {
+                Ok(foreground) if foreground == unistd::getpgrp() => return true,
+                Ok(_) => {
+                    // Safety: setting a signal's action, put back after.
+                    let old = unsafe { signal::signal(Signal::SIGTTIN, SigHandler::SigDfl) };
+                    // Nor blocked (inherited blocked, it would never stop: a busy loop).
+                    let mut ttin = signal::SigSet::empty();
+                    ttin.add(Signal::SIGTTIN);
+                    let _ =
+                        signal::pthread_sigmask(signal::SigmaskHow::SIG_UNBLOCK, Some(&ttin), None);
+                    // (0: the shell's own process group.)
+                    if let Err(err) = signal::kill(unistd::Pid::from_raw(0), Signal::SIGTTIN) {
+                        errln!(
+                            "{}: can't stop for the terminal: {err}",
+                            crate::msg_prefix()
+                        );
+                        return false;
+                    }
+                    if let Ok(old) = old {
+                        let _ = unsafe { signal::signal(Signal::SIGTTIN, old) };
+                    }
+                }
+                Err(err) => {
+                    let reason = crate::error_reason(&io::Error::from(err));
+                    errln!(
+                        "{}: cannot set terminal process group ({reason}): no job control in this shell",
+                        crate::msg_prefix()
+                    );
+                    return false;
+                }
             }
-            shell_pgid = unistd::getpgrp();
         }
     }
 
@@ -90,22 +119,9 @@ impl Platform for Sys {
     }
 
     fn keep_terminal(terminal: UnixFileDesc) {
-        // High, out of the way of fds a user redirects (as bash does: 255, or the highest the
-        // fd limit allows), and closed in children (close_cloexec_fds).
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let high = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
-            (limit.rlim_cur.saturating_sub(1)).clamp(10, 255) as libc::c_int
-        } else {
-            255
-        };
-        let mut copy = unsafe { libc::fcntl(terminal.0, libc::F_DUPFD_CLOEXEC, high) };
-        if copy < 0 {
-            copy = unsafe { libc::fcntl(terminal.0, libc::F_DUPFD_CLOEXEC, 10) };
-        }
-        if copy >= 0 {
+        // High, out of the way of fds a user redirects (see dup_high), and closed in children
+        // (close_cloexec_fds).
+        if let Some(copy) = crate::signals::dup_high(terminal.0, 10) {
             let old = TERMINAL.swap(copy, Ordering::Relaxed);
             if old > 2 {
                 unsafe { libc::close(old) };
@@ -115,6 +131,21 @@ impl Platform for Sys {
 
     fn terminal() -> UnixFileDesc {
         UnixFileDesc(TERMINAL.load(Ordering::Relaxed))
+    }
+
+    fn take_terminal() -> Result<(), io::Error> {
+        ttou_blocked(|| unistd::tcsetpgrp(Self::terminal(), unistd::getpgrp()))?;
+        Ok(())
+    }
+
+    fn foreground_terminal() -> Option<UnixFileDesc> {
+        // The controlling terminal (it has a foreground group); in the background, stop until
+        // in its foreground (as bash and dash).
+        [libc::STDIN_FILENO, libc::STDERR_FILENO]
+            .into_iter()
+            .map(UnixFileDesc)
+            .find(|&fd| unistd::tcgetpgrp(fd).is_ok())
+            .filter(|&fd| Self::terminal_foreground(fd))
     }
 
     /// Return the input and output file descriptors for an anonymous pipe.
@@ -181,8 +212,10 @@ impl Platform for Sys {
                 }
             }
             reset_child_signals();
+            crate::signals::forget_wake();
             // A trapped signal that came since the fork now gets its default action here.
             crate::signals::block_trapped(false);
+            crate::signals::forget_int_handler();
             jobs.traps().enter_subshell();
             close_cloexec_fds(keep);
             // The shell's copy of the terminal was closed; a child has no job control.
@@ -201,7 +234,7 @@ impl Platform for Sys {
         Ok(())
     }
 
-    fn exec_argv(argv: &[OsString]) -> i32 {
+    fn exec_argv(argv: &[OsString], path: Option<&OsStr>) -> i32 {
         let Some(program) = argv.first() else {
             return 0;
         };
@@ -217,23 +250,68 @@ impl Platform for Sys {
         }
         let mut ptrs: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
         ptrs.push(ptr::null());
-        unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };
-        exec_error_status(program, &io::Error::last_os_error())
+        // The program is looked for on the shell's PATH (path), which can differ from the
+        // environment's that execvp would search (not exported, or unset: then only a name
+        // with a `/` runs, as sh).  As execvp: the first executable file, else the first file
+        // (which then fails, Permission denied).  execvp still runs a file without #! with sh.
+        let name = program.to_string_lossy();
+        let not_found = || {
+            let err = io::Error::from_raw_os_error(libc::ENOENT);
+            exec_error_status(program, &err, None)
+        };
+        let tried = if name.contains('/') {
+            std::path::PathBuf::from(program)
+        } else {
+            let Some(search) = path else {
+                return not_found();
+            };
+            let files: Vec<std::path::PathBuf> = std::env::split_paths(search)
+                .map(|dir| {
+                    // An empty entry is the current directory.
+                    let dir = if dir.as_os_str().is_empty() {
+                        ".".into()
+                    } else {
+                        dir
+                    };
+                    dir.join(program)
+                })
+                .filter(|file| file.is_file())
+                .collect();
+            let executable = files.iter().find(|file| {
+                std::fs::metadata(file).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+            });
+            match executable.or(files.first()) {
+                Some(file) => file.clone(),
+                None => return not_found(),
+            }
+        };
+        let file = os2c(tried.as_os_str(), &mut saw_nul);
+        // SIGCHLD ignored in what the shell starts (trap '' CHLD, or ignored when it
+        // started), but not in the shell itself (see reset_child_signals).
+        let ignore_chld = crate::signals::kept_ignored(Signal::SIGCHLD);
+        if ignore_chld {
+            let _ = unsafe { signal::signal(Signal::SIGCHLD, SigHandler::SigIgn) };
+        }
+        unsafe { libc::execvp(file.as_ptr(), ptrs.as_ptr()) };
+        let err = io::Error::last_os_error();
+        if ignore_chld {
+            let _ = unsafe { signal::signal(Signal::SIGCHLD, SigHandler::SigDfl) };
+        }
+        exec_error_status(program, &err, Some(&tried))
     }
 
     fn dup_fd_high(fd: UnixFileDesc) -> Result<UnixFileDesc, io::Error> {
-        // 255 and up, as bash, out of the way of fds scripts use (exec 10>file); 10 and up if
-        // the fd limit is lower.
-        let new = cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 255) })
-            .or_else(|_| cvt(unsafe { libc::fcntl(fd.0, libc::F_DUPFD_CLOEXEC, 10) }))?;
-        Ok(UnixFileDesc(new))
+        // Out of the way of fds scripts use (see dup_high).
+        crate::signals::dup_high(fd.0, 10)
+            .map(UnixFileDesc)
+            .ok_or_else(io::Error::last_os_error)
     }
 
     fn stack_lowest_address() -> usize {
         stack::lowest_address()
     }
 
-    fn exec_shell(argv: &[OsString]) -> i32 {
+    fn exec_shell(argv: &[OsString], path: Option<&OsStr>) -> i32 {
         let mut old = Vec::new();
         let sigs = crate::signals::CHILD_SIGNALS
             .iter()
@@ -245,7 +323,7 @@ impl Platform for Sys {
             }
         }
         reset_child_signals();
-        let status = Self::exec_argv(argv);
+        let status = Self::exec_argv(argv, path);
         for (sig, action) in old {
             unsafe { libc::sigaction(sig, &action, ptr::null_mut()) };
         }
@@ -269,22 +347,15 @@ impl Platform for Sys {
     }
     /// Move the job to the foreground (give it the terminal), continue it if it is stopped, and
     /// wait for it.  Returns its exit status.
-    fn foreground_job(
-        job: &mut Job,
-        term_settings: &Option<UnixTermSettings>,
-    ) -> Result<i32, io::Error> {
+    fn foreground_job(job: &mut Job) -> Result<i32, io::Error> {
         let pgid = job.pgid();
         job.set_background(false);
-        unistd::tcsetpgrp(Self::terminal(), unistd::Pid::from_raw(pgid.0))?;
+        ttou_blocked(|| unistd::tcsetpgrp(Self::terminal(), unistd::Pid::from_raw(pgid.0)))?;
         if let JobStatus::Stopped = job.status() {
             signal::kill(unistd::Pid::from_raw(-pgid.0), Signal::SIGCONT)?;
         }
         job.mark_running();
-        let status = Self::wait_job(job).unwrap_or(0);
-        if let Some(term_settings) = term_settings {
-            Self::restore_terminal(term_settings, job.shell_pid())?;
-        }
-        Ok(status)
+        Ok(Self::wait_job(job).unwrap_or(0))
     }
 
     fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error> {
@@ -573,7 +644,9 @@ fn realtime_signals() -> Vec<(OsSignal, String)> {
 /// errors are ignored.
 fn reset_child_signals() {
     for sig in crate::signals::CHILD_SIGNALS {
-        let handler = if crate::signals::kept_ignored(sig) {
+        // Not SIGCHLD, even if it is to stay ignored: a child that is a shell (a subshell,
+        // `$(...)`) waits for its own children.  It is ignored just before exec (exec_argv).
+        let handler = if crate::signals::kept_ignored(sig) && sig != Signal::SIGCHLD {
             SigHandler::SigIgn
         } else {
             SigHandler::SigDfl
@@ -607,6 +680,8 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
     if test_clear_sigint() {
         note_interrupt();
     }
+    // A child ending or stopping wakes wait_for below, as do SIGINT and trapped signals.
+    let _child_wake = crate::signals::ChildWake::new();
     let mut i = 0;
     while let Some(pid) = job.pids().get(i) {
         if stop_status.is_some() {
@@ -620,11 +695,11 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
             continue;
         }
         let pid = pid.pid();
+        let mut block = false;
         loop {
-            // SIGINT interrupts waitpid (the handler is installed without SA_RESTART).  A
-            // SIGINT that arrives between this check and the waitpid call is seen with the
-            // next one.
-            // A trapped signal interrupts wait too (its trap runs after it).
+            // Check for signals, then for the process, then wait for either.  A signal or
+            // the process ending after these checks wakes wait_for (the wake pipe), so none
+            // is missed.  A trapped signal interrupts wait (its trap runs after it).
             if interruptible && crate::signals::pending_trap().is_some() {
                 return None;
             }
@@ -647,13 +722,16 @@ fn wait_job_inner(job: &mut Job, interruptible: bool) -> Option<i32> {
                     int_cnt += 1;
                 }
             }
-            let (finished, status) = wait_pid(pid, job, true);
+            let (finished, status) = wait_pid(pid, job, block);
             if finished {
                 if job.status() == JobStatus::Stopped {
                     stop_status = status;
                 }
                 break;
             }
+            // Without a wake pipe, block in waitpid (a signal interrupts it, but one that
+            // comes just before is only seen after the process is done).
+            block = crate::signals::wait_for(None) == crate::signals::Ready::Fd;
         }
     }
     if stop_status.is_some() {
@@ -695,7 +773,7 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
             (true, Some(status))
         }
         Ok(WaitStatus::Stopped(_, signal)) => {
-            job.mark_stopped();
+            job.mark_stopped(signal as i32);
             (true, Some(128 + signal as i32))
         }
         Ok(WaitStatus::Signaled(pid, signal, _core_dumped)) => {
@@ -717,21 +795,12 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
 
 /// Print the error for a failed exec the way sh does, and return the exit status for it: 127
 /// if the command was not found, 126 if it was found but could not be run.
-fn exec_error_status(program: &OsStr, err: &io::Error) -> i32 {
+fn exec_error_status(program: &OsStr, err: &io::Error, tried: Option<&std::path::Path>) -> i32 {
     let shell = crate::msg_prefix();
     let program = program.to_string_lossy();
     let reason = crate::error_reason(err);
-    // The file exec tried: program itself, or the first match on PATH.
-    let path = if program.contains('/') {
-        Some(std::path::PathBuf::from(&*program))
-    } else {
-        std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|dir| dir.join(&*program))
-                .find(|path| path.is_file())
-        })
-    };
-    match path {
+    // tried: the file exec tried (none if none was found).
+    match tried {
         Some(path) if path.is_dir() => {
             errln!("{shell}: {program}: Is a directory");
             126
@@ -739,7 +808,7 @@ fn exec_error_status(program: &OsStr, err: &io::Error) -> i32 {
         // The file is there, so the #! interpreter is what is missing.
         Some(path) if err.kind() == ErrorKind::NotFound && path.exists() => {
             let mut first = Vec::new();
-            if let Ok(file) = std::fs::File::open(&path) {
+            if let Ok(file) = std::fs::File::open(path) {
                 let _ = io::Read::read_to_end(&mut io::Read::take(file, 256), &mut first);
             }
             let first = first.split(|&b| b == b'\n').next().unwrap_or_default();
@@ -806,15 +875,28 @@ fn setup_group_term(pid: UnixPid, job: &Job) {
         if let Err(_err) = unistd::setpgid(pid, pgid) {
             // Ignore, do in parent and child.
         }
-        // Only a foreground job gets the terminal.
-        if !job.background()
-            && let Err(_err) = unistd::tcsetpgrp(Sys::terminal(), pgid)
-        {
-            // Ignore, do in parent and child.
+        // Only a foreground job gets the terminal.  (Ignore an error: this is done in both
+        // parent and child.)
+        if !job.background() {
+            let _ = ttou_blocked(|| unistd::tcsetpgrp(Sys::terminal(), pgid));
         }
     }
     // Without job control a child stays in the process group it was born in (the shell's, or a
     // subshell's), as in sh.
+}
+
+/// Run f with SIGTTOU blocked, so that a process outside the terminal's foreground process
+/// group may set the terminal's foreground group and settings instead of being stopped: a new
+/// job's child taking the terminal before the shell has given it, and a non-interactive shell
+/// with set -m (which doesn't ignore SIGTTOU) taking it back after a job.
+fn ttou_blocked<T>(f: impl FnOnce() -> T) -> T {
+    let mut ttou = signal::SigSet::empty();
+    ttou.add(Signal::SIGTTOU);
+    let mut old = signal::SigSet::empty();
+    let _ = signal::pthread_sigmask(signal::SigmaskHow::SIG_BLOCK, Some(&ttou), Some(&mut old));
+    let result = f();
+    let _ = signal::pthread_sigmask(signal::SigmaskHow::SIG_SETMASK, Some(&old), None);
+    result
 }
 
 fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
@@ -843,7 +925,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         ))]
         RLimit::MemLock => Ok(libc::RLIMIT_MEMLOCK),
         #[cfg(not(any(
@@ -851,7 +934,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         )))]
         RLimit::MemLock => Err(Error::new(ErrorKind::Unsupported, "not on platform")),
         #[cfg(any(
@@ -859,7 +943,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         ))]
         RLimit::RSS => Ok(libc::RLIMIT_RSS),
         #[cfg(not(any(
@@ -867,7 +952,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         )))]
         RLimit::RSS => Err(Error::new(ErrorKind::Unsupported, "not on platform")),
         RLimit::MaxFiles => Ok(libc::RLIMIT_NOFILE),
@@ -887,7 +973,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         ))]
         RLimit::MaxProcs => Ok(libc::RLIMIT_NPROC),
         #[cfg(not(any(
@@ -895,7 +982,8 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "linux",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_vendor = "apple"
         )))]
         RLimit::MaxProcs => Err(Error::new(ErrorKind::Unsupported, "not on platform")),
         #[cfg(not(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]

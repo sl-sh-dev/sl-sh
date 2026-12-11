@@ -69,10 +69,45 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
     let mut eof = false;
     let mut status = 0;
     let mut chunk = vec![0u8; 64 * 1024];
+    // End-of-file in a row that set -o ignoreeof ignored (see crate::startup::ignore_eof).
+    let mut eofs = 0;
+    // While a here-document body waits for its delimiter: what it waits for, and where in text
+    // the lines not looked at yet start.
+    let mut waiting: Option<crate::posix::parse::HereDocWait> = None;
+    let mut scanned = 0;
+    // A command read a line at a time (StdinInput): see LineByLine.
+    let mut lines = crate::posix::parse::LineByLine::default();
     loop {
+        // More of a here-document body that can't end it: no need to parse it all again.
+        if let Some(wait) = &mut waiting
+            && !eof
+        {
+            let lines_end = text
+                .rfind('\n')
+                .map_or(scanned, |end| (end + 1).max(scanned));
+            let mut may_end = false;
+            for piece in text[scanned..lines_end].split_inclusive('\n') {
+                may_end |= wait.line_may_end(piece);
+            }
+            scanned = lines_end;
+            if may_end {
+                waiting = None;
+            }
+        }
         let rest = &text[at..];
-        if !rest.is_empty() {
-            match parse_window_to(rest, line, eof, jobs) {
+        if !rest.is_empty() && (waiting.is_none() || eof) {
+            waiting = None;
+            let result = if !eof && lines.still_incomplete(rest, &|name| jobs.get_alias(name)) {
+                Ok(None)
+            } else {
+                let result = parse_window_to(rest, line, eof, jobs);
+                lines.parsed(rest, matches!(result, Ok(None)));
+                result
+            };
+            if !matches!(result, Ok(None)) {
+                lines.reset();
+            }
+            match result {
                 // (A line always takes some text; if not, stop rather than run it forever.)
                 Ok(Some((_, 0))) => break,
                 Ok(Some((program, used))) => {
@@ -92,15 +127,17 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
                     continue;
                 }
                 // The line goes on in text not read yet.
-                Ok(None) => {}
+                Ok(None) => {
+                    waiting = crate::posix::parse::heredoc_wait();
+                    scanned = text.rfind('\n').map_or(at, |end| end + 1).max(at);
+                }
                 Err((err, end)) => {
                     report(err);
                     status = 2;
                     if !jobs.interactive() {
                         break;
                     }
-                    // Go on after all the text the error was found in (the whole command,
-                    // and at the end of input, all the rest), as bash.
+                    // Go on after the line the error was found on (see parse_window_to).
                     let skip = if end == 0 { rest.len() } else { end };
                     line += rest[..skip].matches('\n').count();
                     at += skip;
@@ -122,12 +159,41 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
             let _ = err.write_all(prompt.as_bytes());
             let _ = err.flush();
         }
+        scanned = scanned.saturating_sub(at);
         text.drain(..at);
         at = 0;
+        // A command that goes on past all the text read: read at least as much again, so that
+        // parsing it again after each read is linear overall, not quadratic.  (Input that
+        // gives a line a read, StdinInput, still is.)
+        if text.len() > chunk.len() {
+            chunk.resize(text.len().next_power_of_two(), 0);
+        }
         match input.read(&mut chunk) {
+            // sh -i with ignoreeof: end-of-file between commands is ignored (10 times).
+            Ok(0)
+                if prompts
+                    && jobs.interactive()
+                    && text.trim().is_empty()
+                    && crate::startup::ignore_eof(jobs, &mut eofs) => {}
             Ok(0) => eof = true,
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(n) => {
+                eofs = 0;
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                // A trapped signal came while the shell waited for more of its input (a pipe,
+                // a FIFO): its command runs now (see run_pending_at_read).
+                if crate::signals::pending_trap().is_some()
+                    && crate::traps::run_pending_at_read(jobs)
+                {
+                    jobs.take_aborted();
+                    status = jobs.last_status();
+                    if !jobs.interactive() {
+                        break;
+                    }
+                }
+                continue;
+            }
             Err(err) => {
                 report(format!(
                     "error reading input: {}",
@@ -143,15 +209,14 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
 }
 
 /// Run text typed at an interactive shell's prompt (all of one command, or several lines
-/// pasted at once) a command line at a time, as sh reads it: the lines before a syntax error
-/// run, an alias defined on one is there for the next, and an error in one doesn't stop the
-/// rest.  Its first line is line first_line.  Returns the status of the last command.
+/// pasted at once) a command line at a time, as sh reads it: an alias defined on one is there
+/// for the next, and an error in one (a syntax error too) doesn't stop the rest.  Its first line is line first_line.  Returns the status of the last command.
 pub fn run_typed(text: &str, first_line: usize, jobs: &mut Jobs) -> i32 {
     let mut rest = text;
     let mut line = first_line;
     let mut status = jobs.last_status();
     while !rest.is_empty() {
-        match parse_window(rest, line, true, jobs) {
+        match parse_window_to(rest, line, true, jobs) {
             Ok(Some((_, 0))) | Ok(None) => break,
             Ok(Some((program, used))) => {
                 if jobs.option(Opt::Verbose) {
@@ -165,11 +230,14 @@ pub fn run_typed(text: &str, first_line: usize, jobs: &mut Jobs) -> i32 {
                     jobs.take_aborted();
                 }
             }
-            Err(err) => {
+            Err((err, end)) => {
                 report(err);
                 status = 2;
                 jobs.set_last_status(status);
-                break;
+                // Go on after the line the error was found on (see parse_window_to).
+                let skip = if end == 0 { rest.len() } else { end };
+                line += rest[..skip].matches('\n').count();
+                rest = &rest[skip..];
             }
         }
     }
@@ -227,8 +295,9 @@ fn parse_window(
     parse_window_to(rest, line, eof, jobs).map_err(|(err, _)| err)
 }
 
-/// parse_window, with an error also giving how much of rest it looked at: an interactive
-/// shell goes on after that (the whole command in error, not one line of it).
+/// parse_window, with an error also giving how much of rest to skip: an interactive shell goes
+/// on after the line the error was found on, as bash (the rest of that line is dropped, the
+/// lines after it are read again), or after all of rest if it ended too soon.
 fn parse_window_to(
     rest: &str,
     line: usize,
@@ -236,31 +305,63 @@ fn parse_window_to(
     jobs: &Jobs,
 ) -> Result<Option<(Program, usize)>, (ParseError, usize)> {
     let mut want = 1;
+    // The end of the text the last parse looked at.
+    let mut tried = 0;
     loop {
         // Up to the first newline at or after want bytes (a char boundary: UTF-8 has no '\n'
-        // byte inside a char).
+        // byte inside a char).  If there is none, all the lines there are, if that is more
+        // than was looked at: the caller then waits for what may end a here-document in them
+        // (see crate::posix::parse::heredoc_wait), so they must all be read.
         let end = match rest.as_bytes()[want - 1..].iter().position(|&b| b == b'\n') {
             Some(at) => want + at,
             None if eof => rest.len(),
-            None => return Ok(None),
+            None => match rest.rfind('\n') {
+                Some(last) if last + 1 > tried => last + 1,
+                _ => return Ok(None),
+            },
         };
+        tried = end;
         let whole = eof && end == rest.len();
         match parse_first(&rest[..end], &|name| jobs.get_alias(name), line, whole) {
             Err(ParseError::Incomplete) if end < rest.len() => want = end * 2,
             Err(ParseError::Incomplete) if !eof => return Ok(None),
-            result => return result.map(Some).map_err(|err| (err, end)),
+            Err(ParseError::Incomplete) => return Err((ParseError::Incomplete, end)),
+            Err(err) => {
+                // parse_first noted the error's line.
+                let lines = crate::lineno().saturating_sub(line);
+                let skip = rest[..end]
+                    .match_indices('\n')
+                    .nth(lines)
+                    .map_or(end, |(at, _)| at + 1);
+                return Err((err, skip));
+            }
+            Ok(result) => return Ok(Some(result)),
         }
         want = want.min(rest.len());
     }
 }
 
+/// How long the first command line of text (starting on line `line`) is: Ok(Some(bytes)) if
+/// it ends in text, Ok(None) if it may go on past it (unless eof: text is all there is), or
+/// the syntax error.  For a reader that collects a command's lines itself (slosh's units),
+/// so it needn't check the text again after every line (see parse_window).
+pub fn command_line_len(
+    text: &str,
+    line: usize,
+    eof: bool,
+    jobs: &Jobs,
+) -> Result<Option<usize>, ParseError> {
+    Ok(parse_window(text, line, eof, jobs)?.map(|(_, used)| used))
+}
+
 /// set -v: write input to standard error as it is read.
 pub fn verbose(text: &str) {
     let _ = io::stdout().flush();
-    if text.ends_with('\n') {
-        eprint!("{text}");
-    } else {
-        eprintln!("{text}");
+    // A failed write (2>&-, a full disk) is ignored, as errln! does.
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(text.as_bytes());
+    if !text.ends_with('\n') {
+        let _ = stderr.write_all(b"\n");
     }
 }
 
@@ -355,6 +456,11 @@ fn abort_if_deep(jobs: &mut Jobs) {
     }
 }
 
+/// The shell's $PATH (exported or not).
+pub(crate) fn shell_path(jobs: &Jobs) -> Option<OsString> {
+    jobs.get_env_or_local_var(OsStr::new("PATH"))
+}
+
 /// `. file [args]`: run a file's commands in this shell.  A name without a `/` is looked for
 /// in $PATH, then (as bash does outside POSIX mode) in the current directory.  args, if any,
 /// are the positional parameters while it runs.  `return` leaves the file.
@@ -362,7 +468,7 @@ pub(crate) fn source_file(name: &str, args: Vec<String>, jobs: &mut Jobs) -> i32
     let path = if name.contains('/') {
         Some(std::path::PathBuf::from(name))
     } else {
-        env::var_os("PATH")
+        shell_path(jobs)
             .iter()
             .flat_map(env::split_paths)
             .map(|dir| dir.join(name))
@@ -439,6 +545,7 @@ pub fn capture_text(text: &str, jobs: &mut Jobs) -> Result<String, ParseError> {
 /// Run a program (a whole command line or script unit): a break, continue or Ctrl-C that
 /// reaches the top ends here.
 pub fn run_program(program: &Program, jobs: &mut Jobs) -> i32 {
+    jobs.command_starts();
     // Forget a Ctrl-C from before (while Lisp code ran, for instance).
     if jobs.interactive() {
         crate::signals::take_interrupt();
@@ -857,7 +964,46 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
             Ok(targets) => targets,
             Err(err) => return expansion_failed(err, jobs),
         };
+        // The assignments' values too, here: an error in one ends a script, and what it
+        // sets (`${y=5}`, `$((z=3))`) stays in the shell, as in sh.  Each is set while the
+        // next ones expand (`f=1 x=$f cmd`), then put back.
+        let mut values = Vec::new();
+        let mut old_vars = Vec::new();
+        let mut failed = None;
+        for assign in assigns {
+            match expand_text(&assign.value, jobs) {
+                Ok(value) => {
+                    old_vars.push(builtins::save_var(jobs, &assign.name));
+                    builtins::set_exported(jobs, assign.name.clone().into(), value.clone().into());
+                    values.push(value);
+                }
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            }
+        }
+        // What each variable holds now (a later one's expansion can change an earlier one:
+        // `x=1 y=$((x=5)) cmd` gives cmd x=5, as in sh).
+        if failed.is_none() {
+            for (assign, value) in assigns.iter().zip(values.iter_mut()) {
+                if let Some(now) = jobs.get_env_or_local_var(OsStr::new(&assign.name)) {
+                    *value = now.to_string_lossy().into_owned();
+                }
+            }
+        }
+        for var in old_vars.into_iter().rev() {
+            builtins::restore_var(jobs, var);
+        }
+        if let Some(err) = failed {
+            return expansion_failed(err.to_string(), jobs);
+        }
+        // Ctrl-C in a $(...) of an assignment stops the command, as in sh.
+        if interrupted(jobs) {
+            return 128 + libc::SIGINT;
+        }
         let redirects = (&command.redirects[..], Some(&targets[..]));
+        let assigns = (&assigns[..], Some(&values[..]));
         // All the words: exec_simple takes off a `command` prefix itself (for -p).
         if tail {
             // Output still buffered would be lost.
@@ -1007,7 +1153,7 @@ fn exec_builtin(
         return redirect_failed(err, jobs);
     }
     let _ = io::stdout().flush();
-    let status = Sys::exec_shell(args);
+    let status = Sys::exec_shell(args, shell_path(jobs).as_deref());
     if !jobs.interactive() {
         std::process::exit(status);
     }
@@ -1035,7 +1181,7 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
             match expand_command_words(words, jobs) {
                 Ok(argv) => {
                     let redirects = (&command.redirects[..], None);
-                    exec_simple(&argv, assigns, redirects, jobs, false, false)
+                    exec_simple(&argv, (assigns, None), redirects, jobs, false, false)
                 }
                 Err(err) => report(err),
             }
@@ -1438,17 +1584,21 @@ fn assign_error(jobs: &mut Jobs) {
 
 /// Run a simple command in a process of its own: a forked child, or (in_shell) the shell, as
 /// the last thing it does (see run_program_last).  A program replaces the process; a function
-/// or built-in runs in it.
+/// or built-in runs in it.  The assignments' values are expanded here unless given.
 fn exec_simple(
     argv: &[OsString],
-    assigns: &[Assign],
+    (assigns, values): (&[Assign], Option<&[String]>),
     (redirects, targets): (&[Redirect], Option<&[Option<OsString>]>),
     jobs: &mut Jobs,
     mut no_functions: bool,
     in_shell: bool,
 ) -> i32 {
-    for assign in assigns {
-        match expand_text(&assign.value, jobs) {
+    for (i, assign) in assigns.iter().enumerate() {
+        let value = match values.and_then(|values| values.get(i)) {
+            Some(value) => Ok(value.clone()),
+            None => expand_text(&assign.value, jobs),
+        };
+        match value {
             Ok(_) if !builtins::writable(jobs, assign.name.as_ref()) => return 1,
             Ok(value) => {
                 trace_assign(&assign.name, &value, jobs);
@@ -1488,7 +1638,7 @@ fn exec_simple(
         if argv.first().is_some_and(|word| word == "--") {
             argv = &argv[1..];
         }
-        return Sys::exec_argv(argv);
+        return Sys::exec_argv(argv, shell_path(jobs).as_deref());
     }
     if argv.is_empty() {
         return jobs.take_subst_status().unwrap_or(0);
@@ -1504,9 +1654,9 @@ fn exec_simple(
     }
     if in_shell {
         // The shell's own signal actions (traps, an ignored SIGINT) aren't the program's.
-        Sys::exec_shell(argv)
+        Sys::exec_shell(argv, shell_path(jobs).as_deref())
     } else {
-        Sys::exec_argv(argv)
+        Sys::exec_argv(argv, shell_path(jobs).as_deref())
     }
 }
 
@@ -1543,6 +1693,10 @@ fn run_builtin_here(
                 assign_failed = true;
                 return Ok(1);
             }
+        }
+        // Ctrl-C in a $(...) of an assignment stops the command, as in sh.
+        if interrupted(jobs) {
+            return Ok(128 + libc::SIGINT);
         }
         trace(argv, jobs);
         apply_redirects(redirects, jobs, Some(&mut saved))?;

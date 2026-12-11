@@ -19,13 +19,22 @@ use sl_liner::{
 };
 use std::io::{ErrorKind, Write};
 
+/// eprintln! that ignores a failed write (2>&-), as the shell crate's errln! does.
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 fn main() {
     shell::signals::save_startup_signals();
-    let Some(config) = get_config() else {
+    // A shell dies of SIGPIPE (the Rust runtime ignores it), --help into a closed pipe too.
+    shell::startup::default_sigpipe();
+    let Some(config) = get_config(shell::config::SHELL_HELP) else {
         return;
     };
     if config.mode == Some(ScriptMode::Lisp) {
-        eprintln!("{}: --lisp: this shell has no Lisp", shell::shell_name());
+        errln!("{}: --lisp: this shell has no Lisp", shell::shell_name());
         std::process::exit(2);
     }
     shell::startup::init_env();
@@ -34,13 +43,16 @@ fn main() {
     // Shell options from the command line; -o alone lists them (as bash and dash, then goes
     // on).
     for (opt, on) in &config.options {
-        jobs.set_option(*opt, *on);
+        // (See Jobs::defer_monitor.)
+        if *opt == Opt::Monitor && config.interactive_on_tty() {
+            jobs.defer_monitor(*on);
+        } else {
+            jobs.set_option(*opt, *on);
+        }
     }
     if let Some(plus) = config.list_options {
         shell::builtins::print_options(&jobs, !plus);
     }
-    // A shell dies of SIGPIPE (the Rust runtime ignores it).
-    shell::startup::default_sigpipe();
     let status = if let Some(command) = &config.command {
         // As sh -c: the operands are $0 (the shell's name without one) and $1 ...
         let mut args = config.args.clone().into_iter();
@@ -53,8 +65,8 @@ fn main() {
         // Errors say "$0: line 2: ..." (as bash).  No job control (as sh).
         shell::set_script_name(Some(arg0));
         shell::posix::exec::run_script_text(command, &mut jobs)
-    } else if let Some(script) = &config.script {
-        match shell::input::open_script(script) {
+    } else if let (Some(script), Some(path)) = (&config.script, &config.script_path) {
+        match shell::input::open_script(path) {
             Ok(mut file) => {
                 jobs.set_args(script.clone(), config.args.clone());
                 if config.interactive {
@@ -150,7 +162,7 @@ fn read_line(con: &mut Context, prompt: String, jobs: &mut Jobs) -> Option<Optio
                     // input is gone.
                     errors += 1;
                     if errors > 3 {
-                        eprintln!("{}: error on input: {err}", shell::shell_name());
+                        errln!("{}: error on input: {err}", shell::shell_name());
                         return None;
                     }
                     jobs.restore_terminal();
@@ -180,7 +192,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
         // No file yet (or no home directory): nothing to load.
         && err.kind() != ErrorKind::NotFound
     {
-        eprintln!(
+        errln!(
             "{}: {file}: {}",
             shell::shell_name(),
             shell::error_reason(&err)
@@ -190,6 +202,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
     let mut status = 0;
     // $LINENO counts the lines typed; ! in $PS1 is the number of the next command.
     let mut next_line = 1;
+    let mut eofs = 0;
     let mut commands = 1;
     'commands: loop {
         shell::traps::run_pending(jobs);
@@ -210,12 +223,16 @@ fn interactive(jobs: &mut Jobs) -> i32 {
             let prompt = shell::startup::prompt(kind, commands, jobs);
             let Some(read) = read_line(&mut con, prompt, jobs) else {
                 if text.is_empty() {
+                    if shell::startup::ignore_eof(jobs, &mut eofs) || !jobs.may_leave() {
+                        continue;
+                    }
                     // Ctrl-D at $PS1: exit with the last status, as sh does.
                     break 'commands;
                 }
                 // The end in the middle of a command: run it, for its error.
                 break;
             };
+            eofs = 0;
             // Traps of signals that came while the line was read.
             shell::traps::run_pending(jobs);
             let Some(read) = read else {
@@ -239,7 +256,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
             continue;
         }
         if let Err(err) = con.history.push(text.clone()) {
-            eprintln!(
+            errln!(
                 "{}: history: {}",
                 shell::shell_name(),
                 shell::error_reason(&err)

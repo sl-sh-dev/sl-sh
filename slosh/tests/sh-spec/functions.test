@@ -245,9 +245,10 @@ wrapped
 /
 
 #### deep nesting in the text is an error, not a crash
+# The ulimit: with a larger stack 3000 levels may fit, and the command just runs.
 o=; c=; i=0
 while [ $i -lt 3000 ]; do o="$o{ "; c="$c; }"; i=$((i + 1)); done
-out=$(eval "${o}echo ok$c")
+out=$(ulimit -s 8192 2>/dev/null; eval "${o}echo ok$c")
 echo st=$?
 ## skip: bash dash
 ## stdout: st=2
@@ -314,3 +315,44 @@ x
 printf 'set() { echo f; }\necho after\n' > f.sh
 $SH f.sh 2>/dev/null; echo "st=$?"
 ## stdout: st=2
+
+#### type writes the word of ${x-word} in quotes so that it reads back
+f() { echo "${u-\$y}" "${u-a\}b}" "${u-'q'}" "${y#'a'}"; }
+y=abc
+f
+type f | sed 1d > def.sh
+unset -f f
+. ./def.sh
+f
+## skip: dash
+## stdout:
+$y a}b 'q' bc
+$y a}b 'q' bc
+
+#### local - restores the options when the function returns
+w() { local -; set -u -f; case $- in *u*) echo "in u";; esac; }
+w
+case $- in *u*|*f*) echo "leaked $-";; *) echo "restored";; esac
+v() { set -f; local -; set +f; }
+v
+case $- in *f*) echo "kept f";; esac
+set +f
+## stdout:
+in u
+restored
+kept f
+
+#### type writes a here-document's ${x-word} so it reads back the same
+f() { cat <<E
+${x-\}} ${x-a\$b} ${x-"q"} ${x-'s'} ${x-$(echo c)} ${y-${x-n\}}}
+E
+}
+f
+type f | sed 1d > def.sh
+unset -f f
+. ./def.sh
+f
+## stdout:
+} a$b q 's' c n}
+} a$b q 's' c n}
+## skip: dash
