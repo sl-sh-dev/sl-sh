@@ -371,11 +371,15 @@ pub fn param_value(jobs: &Jobs, name: &str) -> Option<String> {
         "$" => Some(jobs.shell_pid().to_string()),
         "!" => jobs.last_background_pid().map(|pid| pid.to_string()),
         "#" => Some(positional.len().to_string()),
-        // The options on, by letter (and i in an interactive shell).
+        // The options on, by letter (and i in an interactive shell, s reading commands from
+        // stdin, as bash and dash).
         "-" => {
             let mut letters = jobs.options().letters();
             if jobs.interactive() {
                 letters.push('i');
+            }
+            if jobs.reading_stdin() {
+                letters.push('s');
             }
             Some(letters)
         }

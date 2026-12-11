@@ -17,6 +17,8 @@ pub struct Jobs {
     shell_pid: Pid,
     /// The shell is interactive (a prompt, or -i): errors don't end it, Ctrl-C stops a command.
     interactive: bool,
+    /// Commands come from stdin (no -c and no script file): `s` in $-.
+    reading_stdin: bool,
     /// Job control (set -m): jobs get their own process group and the terminal.  Only with a
     /// terminal.
     job_control: bool,
@@ -120,6 +122,7 @@ impl Jobs {
             table: JobTable::default(),
             shell_pid,
             interactive,
+            reading_stdin: false,
             job_control: interactive,
             term_settings,
             alias: HashMap::new(),
@@ -567,6 +570,16 @@ impl Jobs {
     /// runs, SIGTERM doesn't kill it.
     pub fn interactive(&self) -> bool {
         self.interactive
+    }
+
+    /// Set when the commands come from stdin (a prompt, -s, or no operands): `s` in $-.
+    pub fn set_reading_stdin(&mut self, on: bool) {
+        self.reading_stdin = on;
+    }
+
+    /// Do the commands come from stdin (see set_reading_stdin)?
+    pub(crate) fn reading_stdin(&self) -> bool {
+        self.reading_stdin
     }
 
     /// Turn job control on or off (it needs a terminal).

@@ -688,6 +688,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             // The REPL, or commands from stdin (-s, or stdin is not a terminal).  -s's
             // operands are the positional parameters.
             set_shell_args(shell::shell_arg0(), config.args.clone());
+            SHELL_ENV.with(|jobs| jobs.borrow_mut().set_reading_stdin(true));
             if mode != Some(ScriptMode::Posix) {
                 load_core_slosh();
             }

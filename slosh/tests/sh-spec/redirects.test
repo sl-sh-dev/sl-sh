@@ -304,6 +304,8 @@ exec 3>&1 1>&-
 x=$(/bin/echo c)
 exec 1>&3
 echo "x=$x"
+# (Closing stdin closes a script read from it.)
+## skip-mode: stdin
 ## stdout:
 a
 B
@@ -314,6 +316,8 @@ x=c
 exec <&-
 while :; do echo y; done | { read x; echo "got $x"; }
 echo done
+# (Closing stdin closes a script read from it.)
+## skip-mode: stdin
 ## stdout:
 got y
 done
@@ -321,6 +325,8 @@ done
 #### the EXIT trap writes where the shell does, not into the exiting command's redirection
 trap 'echo bye' EXIT
 { exit; } >/dev/null
+# (bash writes it into the redirection when it runs a file or stdin, not -c.)
+## skip: bash:file bash:stdin
 ## stdout: bye
 
 #### the EXIT trap after set -e in a redirected group, and one reading after exit in a loop
@@ -407,7 +413,8 @@ x=$(echo hi)
 exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 [ -s err ] && echo error
 grep -q 'os error' err || echo clean
+## skip: dash bash:stdin
+# (bash reading the script from stdin on Linux can't read it with ulimit -n 10: status 128.)
 ## stdout:
 error
 clean
-## skip: dash

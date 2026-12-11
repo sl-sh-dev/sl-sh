@@ -104,13 +104,24 @@ $SH p.sh 2>&1
 
 #### $- has the options on
 set -eu
-echo $- | tr -d hBc
+echo $- | tr -d hBcs
 set +eu -C
-echo $- | tr -d hBc
+echo $- | tr -d hBcs
 ## skip: dash
 ## stdout:
 eu
 C
+
+#### $- has s when the commands come from stdin
+# (Only run with the script on stdin: SH_SPEC_MODE=stdin.)
+case $- in *s*) echo s;; *) echo no s;; esac
+(case $- in *s*) echo s in a subshell;; esac)
+$SH -c 'case $- in *s*) echo s;; *) echo no s with -c;; esac'
+## skip-mode: c file
+## stdout:
+s
+s in a subshell
+no s with -c
 
 #### set -o lists the options, set +o as commands
 set -o pipefail

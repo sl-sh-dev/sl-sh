@@ -15,10 +15,16 @@
 //! Arguments that do not start with `-` filter the cases: a case runs if "file/case name"
 //! contains one of them.
 //!
+//! SH_SPEC_MODE says how the script reaches the shell: `c` (the default, `sh -c script`),
+//! `file` (`sh path`, the file outside the case's directory) or `stdin` (`sh` reading it from
+//! a pipe).  They are three different readers.  A case that depends on how the script arrives
+//! (it reads stdin, or prints $0) skips the others with `## skip-mode:`.
+//!
 //! Case file format:
 //!
 //! ```text
 //! ## slosh-only            (before the first case: skip this file for other shells)
+//! ## skip-mode: file       (before the first case: skip this file in these modes)
 //! #### case name
 //! script lines (passed to -c)
 //! ## stdout:               (the lines after it, up to the next ## line, are the output;
@@ -26,13 +32,18 @@
 //! ## stdout: one line      (expected output on one line)
 //! ## status: 2             (expected exit status, default 0; or nonzero)
 //! ## stderr: empty         (or nonempty; not checked by default)
-//! ## skip: dash            (shells, by file name, that do not run this case)
+//! ## our-stderr: text      (slosh and shell only: the first line of stderr, with the shell's
+//!                           or the script's path written as sh)
+//! ## skip: dash            (shells, by file name, that do not run this case; bash:file is
+//!                           bash in SH_SPEC_MODE file only)
+//! ## skip-mode: stdin      (SH_SPEC_MODEs that do not run this case)
 //! ## slosh-fails: reason   (slosh does not pass this yet)
 //! # a comment              (between directives)
 //! ```
 //!
-//! Each case runs in a new empty directory, which is also HOME, with stdin from /dev/null, a
-//! time limit of 10 seconds, LC_ALL=C, and SH set to the shell being tested.
+//! Each case runs in a new empty directory, which is also HOME, with stdin from /dev/null (but
+//! see SH_SPEC_MODE), a time limit of 10 seconds, LC_ALL=C, and SH set to the shell being
+//! tested.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -65,7 +76,10 @@ struct Case {
     /// The exit status, None for any nonzero status.
     status: Option<i32>,
     stderr: Option<StderrCheck>,
+    /// The first line of stderr from slosh or shell (see our_stderr).
+    our_stderr: Option<String>,
     skip: Vec<String>,
+    skip_mode: Vec<String>,
     slosh_fails: Option<String>,
     /// Line number (from 0) of the slosh-fails line.
     slosh_fails_line: Option<usize>,
@@ -74,6 +88,7 @@ struct Case {
 struct CaseFile {
     path: PathBuf,
     slosh_only: bool,
+    skip_mode: Vec<String>,
     cases: Vec<Case>,
 }
 
@@ -99,6 +114,7 @@ fn parse_file(path: &Path) -> Result<CaseFile, String> {
     let mut file = CaseFile {
         path: path.to_path_buf(),
         slosh_only: false,
+        skip_mode: Vec::new(),
         cases: Vec::new(),
     };
     let err = |n: usize, msg: &str| format!("{}:{}: {msg}", path.display(), n + 1);
@@ -107,6 +123,11 @@ fn parse_file(path: &Path) -> Result<CaseFile, String> {
     while i < lines.len() && !lines[i].starts_with("####") {
         if lines[i].trim() == "## slosh-only" {
             file.slosh_only = true;
+        } else if let Some(modes) = lines[i].strip_prefix("## skip-mode:") {
+            file.skip_mode = modes.split_whitespace().map(String::from).collect();
+            if let Some(mode) = file.skip_mode.iter().find(|m| Mode::from(m).is_none()) {
+                return Err(err(i, &format!("unknown mode {mode}")));
+            }
         } else if lines[i].starts_with("## ") {
             return Err(err(i, "unknown file directive"));
         }
@@ -122,7 +143,9 @@ fn parse_file(path: &Path) -> Result<CaseFile, String> {
             stdout: String::new(),
             status: Some(0),
             stderr: None,
+            our_stderr: None,
             skip: Vec::new(),
+            skip_mode: Vec::new(),
             slosh_fails: None,
             slosh_fails_line: None,
         };
@@ -168,7 +191,14 @@ fn parse_file(path: &Path) -> Result<CaseFile, String> {
                         _ => return Err(err(i, "stderr: is empty or nonempty")),
                     })
                 }
+                "our-stderr" => case.our_stderr = Some(value.to_string()),
                 "skip" => case.skip = value.split_whitespace().map(String::from).collect(),
+                "skip-mode" => {
+                    case.skip_mode = value.split_whitespace().map(String::from).collect();
+                    if let Some(mode) = case.skip_mode.iter().find(|m| Mode::from(m).is_none()) {
+                        return Err(err(i, &format!("unknown mode {mode}")));
+                    }
+                }
                 "slosh-fails" => {
                     case.slosh_fails = Some(value.to_string());
                     case.slosh_fails_line = Some(i);
@@ -206,16 +236,64 @@ fn kill_group(pid: u32) {
         .status();
 }
 
-fn run_case(shell: &[String], case: &Case) -> Output {
+/// How the script reaches the shell (SH_SPEC_MODE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// sh -c script
+    C,
+    /// sh path
+    File,
+    /// sh, the script on stdin (a pipe)
+    Stdin,
+}
+
+impl Mode {
+    fn from(name: &str) -> Option<Mode> {
+        match name {
+            "c" => Some(Mode::C),
+            "file" => Some(Mode::File),
+            "stdin" => Some(Mode::Stdin),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Mode::C => "c",
+            Mode::File => "file",
+            Mode::Stdin => "stdin",
+        }
+    }
+}
+
+/// The script's file (Mode::File), in a directory of its own so the case doesn't see it.
+const SCRIPT_NAME: &str = "script.sh";
+
+fn run_case(shell: &[String], case: &Case, mode: Mode) -> Output {
     let dir = tempfile::tempdir().expect("temp dir");
     let config = dir.path().join(".config").join("slosh");
     fs::create_dir_all(&config).expect("config dir");
     fs::write(config.join("init.slosh"), "").expect("init.slosh");
+    let script_dir = tempfile::tempdir().expect("temp dir");
+    let script_path = script_dir.path().join(SCRIPT_NAME);
     let mut cmd = Command::new(&shell[0]);
-    cmd.args(&shell[1..])
-        .arg("-c")
-        .arg(&case.script)
-        .current_dir(dir.path())
+    cmd.args(&shell[1..]);
+    match mode {
+        Mode::C => {
+            cmd.arg("-c").arg(&case.script);
+        }
+        Mode::File => {
+            fs::write(&script_path, format!("{}\n", case.script)).expect("script file");
+            cmd.arg(&script_path);
+        }
+        Mode::Stdin => {}
+    }
+    let stdin = if mode == Mode::Stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    cmd.current_dir(dir.path())
         .env_clear()
         .env(
             "PATH",
@@ -226,7 +304,7 @@ fn run_case(shell: &[String], case: &Case) -> Output {
         .env("LC_ALL", "C")
         .env("TERM", "dumb")
         .env("SH", shell.join(" "))
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -242,6 +320,14 @@ fn run_case(shell: &[String], case: &Case) -> Output {
         }
     };
     let pid = child.id();
+    if let Some(mut input) = child.stdin.take() {
+        // The shell may exit before it reads it all (exit, a syntax error).
+        let script = format!("{}\n", case.script);
+        thread::spawn(move || {
+            use std::io::Write;
+            let _ = input.write_all(script.as_bytes());
+        });
+    }
     let out_rx = read_all(child.stdout.take().expect("stdout"));
     let err_rx = read_all(child.stderr.take().expect("stderr"));
     let deadline = Instant::now() + TIMEOUT;
@@ -273,16 +359,39 @@ fn run_case(shell: &[String], case: &Case) -> Output {
     let stderr = err_rx
         .recv_timeout(Duration::from_secs(1))
         .unwrap_or_default();
+    let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
+    if mode == Mode::File {
+        stderr = stderr.replace(&*script_path.to_string_lossy(), "sh");
+    }
     Output {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stderr,
         status,
         timed_out,
     }
 }
 
-/// Why a case failed, or None if it passed.
-fn check(case: &Case, out: &Output) -> Option<String> {
+/// The first line of stderr with the shell's path (or name) written as sh: messages start
+/// with it (`/path/to/shell: line 1: ...`).
+fn first_stderr_line(stderr: &str, shell: &str) -> String {
+    let line = stderr.lines().next().unwrap_or_default();
+    let name = Path::new(shell)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for prefix in [shell, name.as_str()] {
+        if let Some(rest) = line.strip_prefix(prefix)
+            && rest.starts_with(':')
+        {
+            return format!("sh{rest}");
+        }
+    }
+    line.to_string()
+}
+
+/// Why a case failed, or None if it passed.  ours: the shell is slosh or shell (whose
+/// messages our-stderr gives).
+fn check(case: &Case, out: &Output, shell: &str, ours: bool) -> Option<String> {
     let mut why = Vec::new();
     if out.timed_out {
         why.push(format!("timed out after {}s", TIMEOUT.as_secs()));
@@ -309,6 +418,14 @@ fn check(case: &Case, out: &Output) -> Option<String> {
         Some(StderrCheck::Empty) if !out.stderr.is_empty() => why.push("stderr not empty".into()),
         Some(StderrCheck::NonEmpty) if out.stderr.is_empty() => why.push("stderr empty".into()),
         _ => {}
+    }
+    if let Some(want) = case.our_stderr.as_ref().filter(|_| ours) {
+        let got = first_stderr_line(&out.stderr, shell);
+        if &got != want {
+            why.push(format!(
+                "stderr's first line differs\n  expected: {want:?}\n  actual:   {got:?}"
+            ));
+        }
     }
     if why.is_empty() {
         None
@@ -396,6 +513,14 @@ fn main() {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let is_slosh = reference.is_none();
+    let ours = is_slosh || shell_name == "shell";
+    let mode = match env::var("SH_SPEC_MODE") {
+        Ok(name) if !name.is_empty() => Mode::from(&name).unwrap_or_else(|| {
+            eprintln!("SH_SPEC_MODE is c, file or stdin, not {name}");
+            std::process::exit(2);
+        }),
+        _ => Mode::C,
+    };
     let update = is_slosh && env::var_os("SH_SPEC_UPDATE").is_some();
 
     let mut cases = Vec::new();
@@ -407,7 +532,7 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        if file.slosh_only && !is_slosh {
+        if (file.slosh_only && !is_slosh) || file.skip_mode.iter().any(|m| m == mode.name()) {
             continue;
         }
         for case in file.cases {
@@ -415,7 +540,10 @@ fn main() {
             if !filters.is_empty() && !filters.iter().any(|f| full.contains(f.as_str())) {
                 continue;
             }
-            if case.skip.contains(&shell_name) {
+            let skip = |name: &String| {
+                *name == shell_name || *name == format!("{shell_name}:{}", mode.name())
+            };
+            if case.skip.iter().any(skip) || case.skip_mode.iter().any(|m| m == mode.name()) {
                 continue;
             }
             cases.push(case);
@@ -437,8 +565,8 @@ fn main() {
                 loop {
                     let next = queue.lock().unwrap().next();
                     let Some((n, case)) = next else { break };
-                    let out = run_case(shell, &case);
-                    let failure = check(&case, &out);
+                    let out = run_case(shell, &case, mode);
+                    let failure = check(&case, &out, &shell[0], ours);
                     results.lock().unwrap().push((n, case, failure));
                 }
             });
@@ -486,8 +614,9 @@ fn main() {
         println!("{f}\n");
     }
     println!(
-        "sh-spec ({}): {total} cases, {passed} passed, {known} known failures, {} unexpected",
+        "sh-spec ({}, {}): {total} cases, {passed} passed, {known} known failures, {} unexpected",
         shell.join(" "),
+        mode.name(),
         failures.len()
     );
     if update && !failures.is_empty() {

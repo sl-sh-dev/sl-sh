@@ -68,6 +68,7 @@ fn main() {
         // Commands from stdin (-s, or no operands): the operands are the positional
         // parameters.
         jobs.set_args(shell::shell_arg0(), config.args.clone());
+        jobs.set_reading_stdin(true);
         if Sys::is_tty(STDIN_FILENO) {
             shell::startup::interactive_tty(&mut jobs);
             shell::startup::read_startup_files(config.login, true, &mut jobs);

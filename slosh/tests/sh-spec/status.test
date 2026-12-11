@@ -56,6 +56,8 @@ true
 (exit 5)
 echo $?
 ## slosh-fails: by design: (exit 5) is valid Lisp, so slosh runs it as Lisp (see doc/src/shell-vs-lisp.md)
+# (A script file is POSIX sh in slosh, so there it passes: not run.)
+## skip: slosh:file
 ## stdout: 5
 
 #### status of a background command is 0

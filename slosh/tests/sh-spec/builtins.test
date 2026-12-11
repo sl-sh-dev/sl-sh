@@ -932,7 +932,7 @@ kill -l 0
 ## stdout: EXIT
 
 #### set - turns -x and -v off
-set -x; set -; echo "[$-]" | tr -d 'hBimc'
+set -x; set -; echo "[$-]" | tr -d 'hBimcs'
 ## stdout: []
 
 #### set -o emacs and vi are accepted, one at a time

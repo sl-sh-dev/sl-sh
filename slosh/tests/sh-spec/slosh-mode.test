@@ -1,4 +1,6 @@
 ## slosh-only
+# (slosh runs a script file as a POSIX sh script.)
+## skip-mode: file
 #
 # How slosh decides between Lisp and shell commands (slosh_lib/src/mode.rs).
 
