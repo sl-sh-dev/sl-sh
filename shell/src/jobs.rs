@@ -105,20 +105,12 @@ pub(crate) enum Jump {
     Abort,
 }
 
-/// Set $PPID: the shell's parent (a subshell's is the same, as sh).  A shell variable, unless
-/// the environment had one (that stays exported).
-fn set_parent_pid_var() {
-    let ppid = std::os::unix::process::parent_id().to_string();
-    let _ = crate::vars::set(OsStr::new("PPID"), ppid.into(), false);
-}
-
 impl Jobs {
     /// Create the shell's job state.  interactive turns on job control (each job gets its own
     /// process group and the terminal); it should only be true for an interactive shell on a
     /// terminal, as in sh.
     pub fn new(interactive: bool) -> Self {
         let shell_pid = Sys::getpid();
-        set_parent_pid_var();
         let term_settings = if interactive {
             Sys::get_term_settings(STDIN_FILENO).ok()
         } else {

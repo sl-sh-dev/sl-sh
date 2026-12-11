@@ -1,7 +1,9 @@
 //! Starting a POSIX shell: what slosh does in POSIX-first mode (started as `sh`, or `--posix`)
 //! and what the small `shell` program does.  Startup files, the prompts, the signals of an
 //! interactive shell, and the environment a shell sets up for itself.
+use crate::config::Config;
 use crate::jobs::Jobs;
+use crate::options::Opt;
 use crate::platform::{Platform, Sys};
 use crate::posix::exec::expand_quietly;
 use crate::signals;
@@ -15,36 +17,66 @@ use std::path::Path;
 pub(crate) const DEFAULT_PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Set up the variables a shell needs from its environment: `$PATH` if it is unset, and `$PWD`
-/// (an inherited one is kept if it names the current directory: it keeps symbolic links, as sh
-/// does).  Exported, so the commands the shell runs get them too.  Call at startup.
-pub fn init_env() {
-    let set_exported = |name: &str, value: std::ffi::OsString| {
-        let _ = vars::set(OsStr::new(name), value, true);
-    };
-    if !vars::is_set(OsStr::new("PATH")) {
-        set_exported("PATH", DEFAULT_PATH.into());
-    }
-    if let Some(dir) = crate::builtins::logical_pwd() {
-        set_exported("PWD", dir.into());
-    }
-    // $IFS from the environment is not used (as dash and bash; a script shouldn't split words
-    // as its caller chose).
-    if vars::is_set(OsStr::new("IFS")) {
-        set_exported("IFS", DEFAULT_IFS.into());
-    }
-}
-
 /// $IFS when the shell starts: space, tab and newline.
 pub(crate) const DEFAULT_IFS: &str = " \t\n";
 
-/// Set the shell variables a shell starts with (after init_env): $IFS and $OPTIND (POSIX 2.5.3).
-pub fn init_vars() {
-    if !vars::is_set(OsStr::new("IFS")) {
-        let _ = vars::set(OsStr::new("IFS"), DEFAULT_IFS.into(), false);
+/// Set up a shell, after crate::config::get_config read its command line: its variables (see
+/// init_vars), then the options given on the command line (`-o` alone lists them, as bash and
+/// dash do, then goes on).
+pub fn init(config: &Config, jobs: &mut Jobs) {
+    init_vars();
+    for (opt, on) in &config.options {
+        // (See Jobs::defer_monitor.)
+        if *opt == Opt::Monitor && config.interactive_on_tty() {
+            jobs.defer_monitor(*on);
+        } else {
+            jobs.set_option(*opt, *on);
+        }
     }
-    // OPTIND starts at 1 (POSIX), even if the environment had another value (it stays exported).
-    let _ = vars::set(OsStr::new("OPTIND"), "1".into(), false);
+    if let Some(plus) = config.list_options {
+        crate::builtins::print_options(jobs, !plus);
+    }
+}
+
+/// The variables a shell sets up when it starts, exported (so the commands it runs get them)
+/// if they came from the environment:
+/// - `$PATH` if it is unset (exported).
+/// - `$PWD` (exported): an inherited one is kept if it names the current directory, since it
+///   keeps symbolic links, as sh does.
+/// - `$IFS`: space, tab and newline.  One from the environment is not used (as dash and bash; a
+///   script shouldn't split words as its caller chose).
+/// - `$OPTIND`: 1 (POSIX 2.5.3), even if the environment had another value.
+/// - `$PPID`: the shell's parent (a subshell's is the same, as sh).
+fn init_vars() {
+    let set = |name: &str, value: std::ffi::OsString, export: bool| {
+        let _ = vars::set(OsStr::new(name), value, export);
+    };
+    if !vars::is_set(OsStr::new("PATH")) {
+        set("PATH", DEFAULT_PATH.into(), true);
+    }
+    if let Some(dir) = crate::builtins::logical_pwd() {
+        set("PWD", dir.into(), true);
+    }
+    set("IFS", DEFAULT_IFS.into(), false);
+    set("OPTIND", "1".into(), false);
+    let ppid = std::os::unix::process::parent_id().to_string();
+    set("PPID", ppid.into(), false);
+}
+
+/// -i without a terminal: an interactive shell, as sh -i.  Errors don't end it; SIGINT,
+/// SIGTERM and SIGQUIT don't kill it; `$-` has i.  Job control only with -m.
+pub fn interactive_without_terminal(jobs: &mut Jobs) {
+    jobs.set_interactive(true);
+    interactive_signals(jobs.option(Opt::Monitor));
+}
+
+/// The shell is done, with status: collect the jobs that finished, run the EXIT trap and write
+/// what is buffered.  The status to exit with (the trap can change it).
+pub fn finish(status: i32, jobs: &mut Jobs) -> i32 {
+    jobs.reap_procs();
+    let status = crate::traps::run_exit_trap(status, jobs);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    status
 }
 
 /// Read the startup files of a POSIX shell, as sh does: a login shell runs `/etc/profile` then

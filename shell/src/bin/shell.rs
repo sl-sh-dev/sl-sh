@@ -37,29 +37,15 @@ fn main() {
         errln!("{}: --lisp: this shell has no Lisp", shell::shell_name());
         std::process::exit(2);
     }
-    shell::startup::init_env();
     let mut jobs = Jobs::new(false);
-    shell::startup::init_vars();
-    // Shell options from the command line; -o alone lists them (as bash and dash, then goes
-    // on).
-    for (opt, on) in &config.options {
-        // (See Jobs::defer_monitor.)
-        if *opt == Opt::Monitor && config.interactive_on_tty() {
-            jobs.defer_monitor(*on);
-        } else {
-            jobs.set_option(*opt, *on);
-        }
-    }
-    if let Some(plus) = config.list_options {
-        shell::builtins::print_options(&jobs, !plus);
-    }
+    shell::startup::init(&config, &mut jobs);
     let status = if let Some(command) = &config.command {
         // As sh -c: the operands are $0 (the shell's name without one) and $1 ...
         let mut args = config.args.clone().into_iter();
         let arg0 = args.next().unwrap_or_else(shell::shell_arg0);
         jobs.set_args(arg0.clone(), args.collect());
         if config.interactive {
-            interactive_without_terminal(&mut jobs);
+            shell::startup::interactive_without_terminal(&mut jobs);
         }
         shell::startup::read_startup_files(config.login, config.interactive, &mut jobs);
         // Errors say "$0: line 2: ..." (as bash).  No job control (as sh).
@@ -70,7 +56,7 @@ fn main() {
             Ok(mut file) => {
                 jobs.set_args(script.clone(), config.args.clone());
                 if config.interactive {
-                    interactive_without_terminal(&mut jobs);
+                    shell::startup::interactive_without_terminal(&mut jobs);
                 }
                 shell::startup::read_startup_files(config.login, config.interactive, &mut jobs);
                 shell::set_script_name(Some(script.clone()));
@@ -88,7 +74,7 @@ fn main() {
             interactive(&mut jobs)
         } else {
             if config.interactive {
-                interactive_without_terminal(&mut jobs);
+                shell::startup::interactive_without_terminal(&mut jobs);
             }
             shell::startup::read_startup_files(config.login, config.interactive, &mut jobs);
             shell::set_script_name(Some(shell::shell_arg0()));
@@ -98,18 +84,7 @@ fn main() {
             shell::posix::exec::run_input(&mut input, &mut jobs, prompts)
         }
     };
-    jobs.reap_procs();
-    // The shell is exiting: its EXIT trap.
-    let status = shell::traps::run_exit_trap(status, &mut jobs);
-    let _ = std::io::stdout().flush();
-    std::process::exit(status);
-}
-
-/// -i without a terminal: an interactive shell, as sh -i.  Errors don't end it; SIGINT,
-/// SIGTERM and SIGQUIT don't kill it; `$-` has i.  Job control only with -m.
-fn interactive_without_terminal(jobs: &mut Jobs) {
-    jobs.set_interactive(true);
-    shell::startup::interactive_signals(jobs.option(Opt::Monitor));
+    std::process::exit(shell::startup::finish(status, &mut jobs));
 }
 
 /// Enter always gives the line back: the shell itself asks for more with $PS2 (as sh) when

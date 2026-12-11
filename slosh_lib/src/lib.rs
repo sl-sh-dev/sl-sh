@@ -639,7 +639,7 @@ Example:
     // Initialize the HOST variable
     let host: OsString = Sys::gethostname().unwrap_or_else(|| "Operating system hostname is not a string capable of being parsed by native platform???".into());
     let _ = shell::vars::set_exported("HOST", &host.to_string_lossy());
-    // ($PWD is set up by shell::startup::init_env.)
+    // ($PWD is set up by shell::startup::init.)
     export_args(env);
 }
 
@@ -651,8 +651,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
     shell::signals::save_startup_signals();
     let mut status = 0;
     if let Some(config) = get_config(shell::config::SLOSH_HELP) {
-        shell::startup::init_env();
-        shell::startup::init_vars();
+        SHELL_ENV.with(|jobs| shell::startup::init(&config, &mut jobs.borrow_mut()));
         ENV.with(|renv| {
             let mut env = renv.borrow_mut();
             env.pause_gc();
@@ -660,22 +659,6 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             modify_vm(&mut env);
             set_shell_builtins(&mut env);
             env.unpause_gc();
-        });
-        // Shell options from the command line (slosh -e script, -o pipefail); -o alone lists
-        // them (as bash and dash, then goes on).
-        SHELL_ENV.with(|jobs| {
-            let mut jobs = jobs.borrow_mut();
-            for (opt, on) in &config.options {
-                // (See Jobs::defer_monitor.)
-                if *opt == shell::options::Opt::Monitor && config.interactive_on_tty() {
-                    jobs.defer_monitor(*on);
-                } else {
-                    jobs.set_option(*opt, *on);
-                }
-            }
-            if let Some(plus) = config.list_options {
-                shell::builtins::print_options(&jobs, !plus);
-            }
         });
         let posix_first = config.posix_first();
         POSIX_FIRST.set(posix_first);
@@ -772,9 +755,6 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             // No job control for -c (as in sh): commands stay in slosh's process group.
             // Errors say "$0: line 2: ..." (as bash).
             status = run_units(command.as_bytes(), mode, arg0);
-            SHELL_ENV.with(|jobs| {
-                jobs.borrow_mut().reap_procs();
-            });
         } else if let Some(file) = posix {
             // A POSIX script (see posix_script) runs as sh runs it: no init.slosh (a login
             // shell's profile, and $ENV with -i, as sh), $0 is its name and its operands are
@@ -797,9 +777,6 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             let mut file = file;
             status = SHELL_ENV
                 .with(|jobs| shell::posix::exec::run_script(&mut file, &mut jobs.borrow_mut()));
-            SHELL_ENV.with(|jobs| {
-                jobs.borrow_mut().reap_procs();
-            });
         } else if let Some(script) = config.script {
             load_core_slosh();
             load_sloshrc_inner();
@@ -829,20 +806,14 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             });
         }
         // The shell is exiting: its EXIT trap.
-        status = SHELL_ENV.with(|jobs| shell::traps::run_exit_trap(status, &mut jobs.borrow_mut()));
+        status = SHELL_ENV.with(|jobs| shell::startup::finish(status, &mut jobs.borrow_mut()));
     }
     status
 }
 
-/// -i without a terminal (stdin or -c): an interactive shell, as sh -i.  Errors don't end it,
-/// SIGINT, SIGTERM and SIGQUIT don't kill it, `$-` has i.  Job control only with -m.
+/// -i without a terminal (stdin or -c): see shell::startup::interactive_without_terminal.
 fn interactive_without_terminal() {
-    SHELL_ENV.with(|jobs| {
-        let mut jobs = jobs.borrow_mut();
-        jobs.set_interactive(true);
-        let job_control = jobs.option(shell::options::Opt::Monitor);
-        shell::startup::interactive_signals(job_control);
-    });
+    SHELL_ENV.with(|jobs| shell::startup::interactive_without_terminal(&mut jobs.borrow_mut()));
 }
 
 /// The line editor's keys: vi (with slosh's word rule: `-` and `_` are in words) or emacs.
