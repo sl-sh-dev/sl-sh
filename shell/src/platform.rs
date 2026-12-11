@@ -148,6 +148,7 @@ pub trait FromFileDesc {
     /// Constructs a new instance of Self from the given UnixFileDesc.
     /// # Safety
     /// The fd passed in must be a valid and open file descriptor.
+    /// It must also be the caller's to give up: the result owns it, and closes it when dropped.
     unsafe fn from_file_desc(fd: FileDesc) -> Self;
 }
 

@@ -1127,6 +1127,7 @@ fn exec_builtin(
     // or closing one of the shell's for good would break it (Enter would read a closed fd).
     for redirect in redirects {
         let fd = redirect.fd.unwrap_or(redirect.op.default_fd());
+        // SAFETY: fcntl F_GETFD only takes integers and changes no memory; a closed fd gives -1.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if fd > 2 && flags != -1 && flags & libc::FD_CLOEXEC != 0 {
             return report(format!("exec: {fd}: file descriptor in use by the shell"));

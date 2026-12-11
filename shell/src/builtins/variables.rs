@@ -277,6 +277,7 @@ pub(super) fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         builtin_error("read", format!("`{bad}': not a valid identifier"));
         return 1;
     }
+    // SAFETY: isatty only takes an integer fd and changes no memory; a bad fd just gives 0.
     if let Some(prompt) = prompt
         && unsafe { libc::isatty(fd) } == 1
     {
@@ -310,6 +311,7 @@ pub(super) fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
         }
         let mut byte = 0u8;
+        // SAFETY: byte is a local u8, valid to write for the 1 byte asked for.
         let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
         if n < 0 {
             let err = io::Error::last_os_error();
@@ -670,6 +672,8 @@ fn set_var_exported(jobs: &mut Jobs, key: OsString, val: OsString, export: bool)
 
 /// Is fd open on a regular file (whose reads never block)?
 fn is_regular_file(fd: i32) -> bool {
+    // SAFETY: stat is plain C data, so all-zero bytes are a valid value; fstat only writes
+    // into it, and a bad fd just fails.
     let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
     let ok = unsafe { libc::fstat(fd, &mut stat) } == 0;
     ok && stat.st_mode & libc::S_IFMT == libc::S_IFREG

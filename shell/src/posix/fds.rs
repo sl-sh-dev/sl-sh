@@ -231,6 +231,7 @@ fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     if moved < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: moved is a new fd (F_DUPFD_CLOEXEC succeeded), owned by nothing else.
     Ok(unsafe { OwnedFd::from_raw_fd(moved) })
 }
 
@@ -490,6 +491,7 @@ fn temp_file() -> io::Result<(OwnedFd, File)> {
         }
         // mkstemp's fd may not be close-on-exec: the writer is dropped before any exec, but
         // set it anyway so a child can never inherit it.
+        // SAFETY: fcntl only takes integers; write still owns the fd, open across the call.
         unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
         // Safety: read is a new fd, owned by nothing else.
         let read = above_stdio(unsafe { OwnedFd::from_raw_fd(read) })?;
@@ -540,6 +542,7 @@ mod tests {
         }
         assert_eq!(inode(fd), before);
         // Still close-on-exec, as it was.
+        // SAFETY: fcntl F_GETFD only takes integers and changes no memory.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
         SAVED.with(|saved| assert!(saved.borrow().is_empty()));
@@ -604,6 +607,7 @@ mod tests {
         let (read, write) = pipe().unwrap();
         for fd in [read.as_raw_fd(), write.as_raw_fd()] {
             assert!(fd > 2);
+            // SAFETY: fcntl F_GETFD only takes integers and changes no memory.
             assert_ne!(
                 unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
                 0

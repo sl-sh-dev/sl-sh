@@ -197,6 +197,8 @@ pub(super) fn ulimit(args: Vec<OsString>) -> i32 {
 /// waited for), as `0m0.012s 0m0.004s`.
 pub(super) fn times() -> i32 {
     let usage = |who| {
+        // SAFETY: rusage is plain C data (integers and timevals), so all-zero bytes are a
+        // valid value.
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         // Safety: usage is a valid rusage to fill in.
         unsafe { libc::getrusage(who, &mut usage) };

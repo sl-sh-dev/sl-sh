@@ -84,6 +84,8 @@ impl Platform for Sys {
                         return false;
                     }
                     if let Ok(old) = old {
+                        // SAFETY: old is the action signal returned above, so this puts back
+                        // what was installed before.
                         let _ = unsafe { signal::signal(Signal::SIGTTIN, old) };
                     }
                 }
@@ -132,6 +134,8 @@ impl Platform for Sys {
         if let Some(copy) = crate::signals::dup_high(terminal.0, 10) {
             let old = TERMINAL.swap(copy, Ordering::Relaxed);
             if old > 2 {
+                // SAFETY: old is the shell's earlier copy of the terminal (from dup_high, here),
+                // held only in TERMINAL, which now holds the new one: nothing else owns or uses it.
                 unsafe { libc::close(old) };
             }
         }
@@ -173,9 +177,12 @@ impl Platform for Sys {
             target_os = "openbsd",
             target_os = "redox"
         ))] {
+            // SAFETY: fds is a [c_int; 2], which pipe2 fills in with the two ends.
             cvt(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })?;
             Ok((UnixFileDesc(fds[0]), UnixFileDesc(fds[1])))
         } else {
+            // SAFETY: pipe fills in fds, a [c_int; 2]; fcntl only takes integers and changes no
+            // memory.
             unsafe {
                 cvt(libc::pipe(fds.as_mut_ptr()))?;
                 cvt(libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC))?;
@@ -188,6 +195,7 @@ impl Platform for Sys {
 
     /// Close a raw Unix file descriptor.
     fn close_fd(fd: UnixFileDesc) -> Result<(), io::Error> {
+        // SAFETY: close only takes an integer; the caller gives up fd and doesn't use it after.
         unsafe {
             cvt(libc::close(fd.0))?;
         }
@@ -206,6 +214,10 @@ impl Platform for Sys {
         // shell, waiting for it, could never continue it), so it ignores the stop signals.
         let ignore_stops = jobs.job_control() && !job.interactive();
         crate::signals::block_trapped(true);
+        // SAFETY: the shell runs on one thread, so the child (a copy of that thread) can't inherit
+        // a lock another thread held (malloc's, stdout's), and can go on running ordinary code.
+        // The trapped signals are blocked across the fork, so their handlers don't run in the
+        // child before it resets them.
         let pid = unsafe { cvt(libc::fork()) };
         if !matches!(pid, Ok(0)) {
             crate::signals::block_trapped(false);
@@ -235,6 +247,8 @@ impl Platform for Sys {
             // A subshell that ends runs its EXIT trap.
             let status = crate::traps::run_exit_trap(status, jobs);
             let _ = io::Write::flush(&mut io::stdout());
+            // SAFETY: _exit only takes an integer and never returns.  stdout was flushed above; the
+            // parent's destructors and atexit handlers are not the child's to run.
             unsafe { libc::_exit(status) };
         }
         setup_group_term(UnixPid(pid), job);
@@ -304,8 +318,12 @@ impl Platform for Sys {
         // started), but not in the shell itself (see reset_child_signals).
         let ignore_chld = crate::signals::kept_ignored(Signal::SIGCHLD);
         if ignore_chld {
+            // SAFETY: SIG_IGN installs no handler, so there is no handler code to be
+            // async-signal-safe.
             let _ = unsafe { signal::signal(Signal::SIGCHLD, SigHandler::SigIgn) };
         }
+        // SAFETY: file is a NUL-terminated CString, and argp and envp are null-terminated arrays
+        // of pointers into args and env: all of them are alive across the call.
         unsafe { libc::execve(file.as_ptr(), argp.as_ptr(), envp.as_ptr()) };
         let mut err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ENOEXEC) {
@@ -314,10 +332,13 @@ impl Platform for Sys {
                 .into_iter()
                 .chain(args.iter().skip(1).map(CString::as_c_str));
             let shell_argp = pointers(shell_args);
+            // SAFETY: as above; shell_argp points into file and args, and the path is a C string
+            // literal.
             unsafe { libc::execve(c"/bin/sh".as_ptr(), shell_argp.as_ptr(), envp.as_ptr()) };
             err = io::Error::last_os_error();
         }
         if ignore_chld {
+            // SAFETY: SIG_DFL installs no handler (as above).
             let _ = unsafe { signal::signal(Signal::SIGCHLD, SigHandler::SigDfl) };
         }
         exec_error_status(program, &err, Some(&tried))
@@ -340,6 +361,8 @@ impl Platform for Sys {
             .iter()
             .map(|sig| *sig as libc::c_int);
         for sig in sigs.chain(crate::signals::trapped()) {
+            // SAFETY: sigaction is plain C data, so all-zero bytes are a valid value; the query
+            // only writes into action, and an invalid signal just fails.
             let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
             if unsafe { libc::sigaction(sig, ptr::null(), &mut action) } == 0 {
                 old.push((sig, action));
@@ -348,6 +371,8 @@ impl Platform for Sys {
         reset_child_signals();
         let status = Self::exec_argv(argv, path, env);
         for (sig, action) in old {
+            // SAFETY: action is what sigaction reported for sig above, so this puts back what was
+            // installed before.
             unsafe { libc::sigaction(sig, &action, ptr::null_mut()) };
         }
         status
@@ -384,6 +409,7 @@ impl Platform for Sys {
     fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error> {
         // Signal 0 sends nothing, it only checks that the process exists (kill -0 pid).
         // A number, as nix's Signal has no real-time signals.
+        // SAFETY: kill only takes integers and changes no memory.
         if unsafe { libc::kill(pid, signal) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -425,10 +451,13 @@ impl Platform for Sys {
 
     fn signal_description(signal: OsSignal) -> String {
         // strsignal returns a pointer to a static (or thread local) string, copy it right away.
+        // SAFETY: strsignal only takes an integer; its result is checked for null below.
         let desc = unsafe { libc::strsignal(signal) };
         if desc.is_null() {
             format!("Signal {signal}")
         } else {
+            // SAFETY: desc is not null, and points to a NUL-terminated string that strsignal keeps
+            // until its next call; it is copied here first (the shell runs on one thread).
             unsafe { std::ffi::CStr::from_ptr(desc) }
                 .to_string_lossy()
                 .to_string()
@@ -449,6 +478,7 @@ impl Platform for Sys {
 
     /// Duplicate a raw file descriptor to another file descriptor.
     fn dup2_fd(src_fd: UnixFileDesc, dst_fd: UnixFileDesc) -> Result<UnixFileDesc, io::Error> {
+        // SAFETY: dup2 only takes integers and changes no memory.
         Ok(UnixFileDesc(unsafe {
             cvt(libc::dup2(src_fd.0, dst_fd.0))?
         }))
@@ -523,6 +553,7 @@ impl Platform for Sys {
             rlim_cur: values.current,
             rlim_max: values.max,
         };
+        // SAFETY: val is a valid rlimit on the stack, which setrlimit only reads.
         unsafe {
             cvt(libc::setrlimit(
                 rlimit_to_c(rlimit)?,
@@ -537,6 +568,7 @@ impl Platform for Sys {
             rlim_cur: 0,
             rlim_max: 0,
         };
+        // SAFETY: val is a valid rlimit on the stack, which getrlimit only writes into.
         unsafe {
             cvt(libc::getrlimit(
                 rlimit_to_c(rlimit)?,
@@ -615,7 +647,12 @@ impl From<File> for UnixFileDesc {
     }
 }
 impl FromFileDesc for File {
+    /// # Safety
+    ///
+    /// fd must be open, and the caller gives it up: the File owns it and closes it when
+    /// dropped, so nothing else may use or close it after.
     unsafe fn from_file_desc(fd: UnixFileDesc) -> Self {
+        // SAFETY: fd is open and the caller gave it up (see above): the File is its only owner.
         unsafe { File::from_raw_fd(fd.0) }
     }
 }
@@ -703,6 +740,8 @@ fn reset_child_signals() {
         } else {
             SigHandler::SigDfl
         };
+        // SAFETY: SIG_IGN and SIG_DFL install no handler, so there is no handler code to be
+        // async-signal-safe.
         let _ = unsafe { signal::signal(sig, handler) };
     }
     // The other trapped ones too (their handler is the shell's).
@@ -712,6 +751,7 @@ fn reset_child_signals() {
             .any(|child| *child as i32 == sig)
         {
             // (A number: nix's Signal has no real-time signals.)
+            // SAFETY: signal with SIG_DFL only takes integers and installs no handler.
             unsafe { libc::signal(sig, libc::SIG_DFL) };
         }
     }
@@ -907,8 +947,12 @@ fn close_cloexec_fds(keep: &[RawFd]) {
     // The directory's own descriptor is in the list, but it is closed by now, so F_GETFD fails.
     let close = |fd: RawFd| {
         if fd > 2 && !keep.contains(&fd) {
+            // SAFETY: fcntl F_GETFD only takes integers and changes no memory.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             if flags >= 0 && flags & libc::FD_CLOEXEC != 0 {
+                // SAFETY: close only takes an integer.  The fd is one of the shell's own
+                // (close-on-exec), and the caller lists in keep the ones the child still uses, so
+                // the child uses none of those closed here.
                 unsafe { libc::close(fd) };
             }
         }
@@ -916,6 +960,7 @@ fn close_cloexec_fds(keep: &[RawFd]) {
     match fds {
         Some(fds) => fds.into_iter().for_each(close),
         None => {
+            // SAFETY: sysconf only takes an integer and changes no memory.
             let fd_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(0, 65536) as RawFd;
             (3..fd_max).for_each(close);
         }

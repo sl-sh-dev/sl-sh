@@ -188,11 +188,13 @@ fn unary(op: &OsStr, arg: &OsStr) -> Result<bool> {
         b"-r" => access(arg, libc::R_OK),
         b"-w" => access(arg, libc::W_OK),
         b"-x" => access(arg, libc::X_OK),
+        // SAFETY: geteuid and getegid take nothing, can't fail and change no memory.
         b"-O" => meta().is_some_and(|meta| meta.uid() == unsafe { libc::geteuid() }),
         b"-G" => meta().is_some_and(|meta| meta.gid() == unsafe { libc::getegid() }),
         b"-N" => meta().is_some_and(|meta| modified(&meta) > (meta.atime(), meta.atime_nsec())),
         b"-t" => {
             let fd = integer(arg)?;
+            // SAFETY: isatty only takes an integer fd and changes no memory; a bad fd just gives 0.
             i32::try_from(fd).is_ok_and(|fd| unsafe { libc::isatty(fd) } == 1)
         }
         b"-v" => crate::vars::is_set(arg),
@@ -254,6 +256,8 @@ fn access(path: &OsStr, mode: libc::c_int) -> bool {
     let Ok(path) = CString::new(path.as_bytes()) else {
         return false;
     };
+    // SAFETY: path is a NUL-terminated CString, alive across the call; faccessat only reads
+    // it.
     unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
 }
 

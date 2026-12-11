@@ -28,6 +28,8 @@ fn wake() {
     if fd >= 0 {
         let errno = Errno::last_raw();
         let byte = 0u8;
+        // SAFETY: byte is a local u8, valid to read for the 1 byte written; write is
+        // async-signal-safe.
         unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
         Errno::set_raw(errno);
     }
@@ -43,6 +45,7 @@ pub(crate) fn wake_fd() -> Option<RawFd> {
         return Some(fd);
     }
     let mut fds = [-1; 2];
+    // SAFETY: fds is a [c_int; 2], which pipe fills in with the two ends.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return None;
     }
@@ -50,8 +53,11 @@ pub(crate) fn wake_fd() -> Option<RawFd> {
     // 64.
     let [read, write] = fds.map(|fd| {
         let high = dup_high(fd, 64);
+        // SAFETY: fd is a pipe end made above and owned only here, and not used after (high is
+        // its copy, if there is one).
         unsafe { libc::close(fd) };
         if let Some(high) = high {
+            // SAFETY: fcntl only takes integers; high is the open copy dup_high just made.
             unsafe {
                 let flags = libc::fcntl(high, libc::F_GETFL);
                 libc::fcntl(high, libc::F_SETFL, flags | libc::O_NONBLOCK);
@@ -61,6 +67,7 @@ pub(crate) fn wake_fd() -> Option<RawFd> {
     });
     let (Some(read), Some(write)) = (read, write) else {
         for fd in [read, write].into_iter().flatten() {
+            // SAFETY: fd is a copy dup_high just made, owned only here and not used after.
             unsafe { libc::close(fd) };
         }
         return None;
@@ -79,12 +86,14 @@ pub(crate) fn dup_high(fd: RawFd, floor: libc::c_int) -> Option<RawFd> {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: limit is a valid rlimit, which getrlimit only writes into.
     let top = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
         limit.rlim_cur.saturating_sub(1).min(255) as libc::c_int
     } else {
         255
     };
     // (F_DUPFD gives the lowest free fd from min up.)
+    // SAFETY: fcntl only takes integers; the new fd is the caller's.
     (floor..=top)
         .rev()
         .map(|min| unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
@@ -95,6 +104,7 @@ pub(crate) fn dup_high(fd: RawFd, floor: libc::c_int) -> Option<RawFd> {
 fn drain_wake(fd: RawFd) {
     let mut buf = [0u8; 64];
     loop {
+        // SAFETY: buf is a local array, valid to write for the buf.len() bytes asked for.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n <= 0 && !(n < 0 && Errno::last() == Errno::EINTR) {
             break;
@@ -143,6 +153,7 @@ pub(crate) fn wait_for(fd: Option<RawFd>) -> Ready {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: pfd is one valid pollfd, and the count passed is 1.
             if unsafe { libc::poll(&mut pfd, 1, -1) } < 0 && Errno::last() != Errno::EINTR {
                 return Ready::Fd;
             }
@@ -232,6 +243,8 @@ impl Default for ChildWake {
 impl Drop for ChildWake {
     fn drop(&mut self) {
         if let Some(old) = &self.0 {
+            // SAFETY: old is the action signal_action read in new, so this puts back what was
+            // installed before.
             unsafe { libc::sigaction(libc::SIGCHLD, old, std::ptr::null_mut()) };
         }
     }
@@ -262,6 +275,8 @@ static SIGPIPE_IGNORED: AtomicBool = AtomicBool::new(false);
 /// it (it does so in main, after a program's initializers run).  Run as an initializer: a
 /// function in the platform's list of them.
 extern "C" fn record_sigpipe() {
+    // SAFETY: sigaction is plain C data, so all-zero bytes are a valid value; the query
+    // only writes into old.  A plain system call: it works before main has set anything up.
     let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
     let ignored = unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut old) } == 0
         && old.sa_sigaction == libc::SIG_IGN;
@@ -269,10 +284,13 @@ extern "C" fn record_sigpipe() {
 }
 
 #[used]
+// SAFETY: the section is an array of pointers to `extern "C" fn()`, called before main,
+// and this static is one; record_sigpipe needs nothing set up (see above).
 #[cfg_attr(
     any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     unsafe(link_section = ".init_array")
 )]
+// SAFETY: as above: __mod_init_func is Mach-O's array of initializer pointers.
 #[cfg_attr(
     target_vendor = "apple",
     unsafe(link_section = "__DATA,__mod_init_func")
@@ -336,6 +354,8 @@ pub fn save_startup_signals() {
         let ignored = if sig == Signal::SIGPIPE {
             pipe_ignored
         } else {
+            // SAFETY: sigaction is plain C data, so all-zero bytes are a valid value; the query
+            // only writes into old.
             let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
             let found = unsafe { libc::sigaction(sig as libc::c_int, std::ptr::null(), &mut old) };
             found == 0 && old.sa_sigaction == libc::SIG_IGN
@@ -349,6 +369,7 @@ pub fn save_startup_signals() {
     // Signals nix has no name for (Linux's real-time ones), by number.  Ignored ones stay so
     // in children (an ignored signal stays ignored across fork and exec).
     for sig in (1..=64).filter(|&sig| Signal::try_from(sig).is_err()) {
+        // SAFETY: sigaction is plain C data, so all-zero bytes are a valid value.
         let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
         // Safety: old is a valid sigaction to fill in; an invalid number just fails.
         let found = unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) };
@@ -371,6 +392,8 @@ const FAULT_SIGNALS: [libc::c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
 /// default action, as any program gets.
 fn forward_sent_faults() {
     for (i, &sig) in FAULT_SIGNALS.iter().enumerate() {
+        // SAFETY: sigaction is plain C data, so all-zero bytes are a valid value; the query
+        // only writes into old.
         let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
         if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } != 0
             || old.sa_sigaction == libc::SIG_DFL
@@ -401,6 +424,12 @@ extern "C" fn forward_fault(
         .position(|&fault_sig| fault_sig == sig)
         .map_or(0, |i| FAULT_HANDLERS[i].load(Ordering::Relaxed));
     if handler != 0 {
+        // FAULT_HANDLERS[i] is only stored in forward_sent_faults, from the sa_sigaction that
+        // sigaction reported for this signal, and only when it is not SIG_DFL or SIG_IGN and
+        // SA_SIGINFO is set: then it is a handler the kernel calls as void (*)(int, siginfo_t *,
+        // void *), which is this type (the Rust runtime's handler is declared so), and it is not
+        // null (checked above).  It is stored before forward_fault is installed, and
+        // save_startup_signals runs once (first thing in main), so it is never forward_fault.
         // Safety: it was installed as an SA_SIGINFO handler (checked in forward_sent_faults).
         let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
             unsafe { std::mem::transmute(handler) };
@@ -434,6 +463,7 @@ pub(crate) fn forget_entry_ignored() {
 
 /// The default action of a signal, as signal_action gives an action.
 pub(crate) fn default_action() -> libc::sigaction {
+    // SAFETY: sigaction is plain C data, so all-zero bytes are a valid value.
     let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
     action.sa_sigaction = libc::SIG_DFL;
     action
@@ -507,6 +537,8 @@ pub(crate) fn block_trapped(block: bool) {
 
 /// How sig is handled now.
 pub(crate) fn signal_action(sig: i32) -> libc::sigaction {
+    // SAFETY: sigaction is plain C data, so all-zero bytes are a valid value; the query
+    // only writes into old (an invalid sig just fails and leaves it zero: SIG_DFL).
     let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
     unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) };
     old
@@ -514,6 +546,8 @@ pub(crate) fn signal_action(sig: i32) -> libc::sigaction {
 
 /// Handle sig as action says (one from signal_action).
 pub(crate) fn set_signal_action(sig: i32, action: &libc::sigaction) {
+    // SAFETY: action is one signal_action or default_action gave, so its handler is SIG_DFL,
+    // SIG_IGN or one that was installed before.
     unsafe { libc::sigaction(sig, action, std::ptr::null_mut()) };
     TRAPPED.fetch_and(!bit(sig), Ordering::Relaxed);
 }
@@ -614,6 +648,8 @@ pub(crate) fn keep_ignored(sig: Signal) {
     } else {
         SigHandler::SigIgn
     };
+    // SAFETY: SIG_IGN and SIG_DFL install no handler, so there is no handler code to be
+    // async-signal-safe.
     let _ = unsafe { signal::signal(sig, handler) };
     KEEP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
 }
@@ -644,6 +680,8 @@ extern "C" fn sig_int_handle(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut li
 }
 
 pub(crate) fn install_sigint_handler() -> bool {
+    // SAFETY: sig_int_handle only stores to an atomic and calls wake, both
+    // async-signal-safe.
     let result = unsafe {
         let sig_action = signal::SigAction::new(
             signal::SigHandler::SigAction(sig_int_handle),
@@ -669,6 +707,8 @@ pub(crate) fn install_sigint_handler() -> bool {
 pub fn mask_signals() {
     take_stop_signals();
     /* Ignore interactive and job-control signals.  */
+    // SAFETY: SIG_IGN installs no handler, so there is no handler code to be
+    // async-signal-safe.
     unsafe {
         // Do not ignore SIGINT because we want the thread below to handle it (block it instead).
         //signal::signal(Signal::SIGINT, SigHandler::SigIgn).unwrap();

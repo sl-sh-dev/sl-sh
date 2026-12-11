@@ -6,6 +6,8 @@ use nix::libc;
 /// system can't say.
 #[cfg(target_vendor = "apple")]
 pub(super) fn lowest_address() -> usize {
+    // SAFETY: these calls only take the calling thread's handle (pthread_self, always valid)
+    // and return values; they change no memory.
     unsafe {
         // The address is the stack's top (its highest address).
         let thread = libc::pthread_self();
@@ -16,6 +18,8 @@ pub(super) fn lowest_address() -> usize {
 
 #[cfg(target_os = "openbsd")]
 pub(super) fn lowest_address() -> usize {
+    // SAFETY: stack_t is plain C data, so all-zero bytes are a valid value;
+    // pthread_stackseg_np only writes into it, for the calling thread.
     unsafe {
         // ss_sp is the stack's top.
         let mut stack = std::mem::zeroed::<libc::stack_t>();
@@ -41,6 +45,9 @@ pub(super) fn lowest_address() -> usize {
     target_os = "illumos",
 ))]
 pub(super) fn lowest_address() -> usize {
+    // SAFETY: attr is zeroed storage that thread_attributes initializes; it is used only if
+    // that succeeded, then destroyed once and not used after.  pthread_attr_getstack only
+    // writes into the two locals.
     unsafe {
         let mut attr = std::mem::zeroed::<libc::pthread_attr_t>();
         if !thread_attributes(&mut attr) {
@@ -70,6 +77,8 @@ pub(super) fn lowest_address() -> usize {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn main_thread_low(low: usize, top: usize) -> Option<usize> {
     const GUARD_GAP: usize = 16 << 20;
+    // SAFETY: gettid and getpid take nothing and can't fail; rlimit is plain C data, so
+    // all-zero bytes are a valid value, and getrlimit only writes into it.
     unsafe {
         if libc::gettid() != libc::getpid() {
             return None;
@@ -103,12 +112,24 @@ fn main_thread_low(low: usize, top: usize) -> Option<usize> {
     target_os = "cygwin",
     target_os = "solaris",
 ))]
+/// # Safety
+///
+/// attr is overwritten (one already initialized would leak).  If this returns true, attr is
+/// initialized: the caller must destroy it once (pthread_attr_destroy) and not use it after.
 unsafe fn thread_attributes(attr: &mut libc::pthread_attr_t) -> bool {
+    // SAFETY: attr is valid to write, and pthread_getattr_np initializes it for this thread.
     unsafe { libc::pthread_getattr_np(libc::pthread_self(), attr) == 0 }
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "dragonfly", target_os = "illumos"))]
+/// # Safety
+///
+/// attr is overwritten (one already initialized would leak).  If this returns true, attr is
+/// initialized: the caller must destroy it once (pthread_attr_destroy) and not use it after.
 unsafe fn thread_attributes(attr: &mut libc::pthread_attr_t) -> bool {
+    // SAFETY: attr is valid to write.  If pthread_attr_get_np fails, the attr that
+    // pthread_attr_init made is destroyed here, so attr is initialized exactly when this
+    // returns true.
     unsafe {
         // pthread_attr_get_np fills in an initialized attr.
         if libc::pthread_attr_init(attr) != 0 {
