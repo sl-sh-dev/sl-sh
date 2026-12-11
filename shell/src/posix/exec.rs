@@ -2,9 +2,8 @@
 //! redirections undone afterwards; everything else runs in forked children.
 
 use super::ast::*;
-use super::expand::{
-    arith_status, expand_arith, expand_pattern, expand_target, expand_text, expand_words,
-};
+use super::expand::{arith_status, expand_arith, expand_pattern, expand_text, expand_words};
+use super::fds::{self, Saved, apply_redirects, apply_redirects_with, expand_redirect_targets};
 use super::parse::{ParseError, parse_at, parse_first};
 use crate::builtins::{self, run_builtin};
 use crate::jobs::{Job, Jobs, Jump};
@@ -14,9 +13,9 @@ use crate::run::finish_run;
 use nix::libc;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
 /// Parse text (substituting aliases) and run it.  Returns the exit status, or the syntax error
@@ -678,6 +677,9 @@ fn errexit_check(status: i32, jobs: &mut Jobs) {
 
 /// Exit the shell (exit, set -e) with status, after its EXIT trap.
 pub(crate) fn exit_shell(status: i32, jobs: &mut Jobs) -> ! {
+    // The trap runs with the shell's own fds, not those of the command that exits (`{ exit; }
+    // >file`), as in sh.
+    fds::restore_all();
     let status = crate::traps::run_exit_trap(status, jobs);
     let _ = io::stdout().flush();
     std::process::exit(status);
@@ -700,18 +702,11 @@ pub fn run_piped(program: &Program, pipes: &[(RawFd, RawFd)], jobs: &mut Jobs) -
     let keep: Vec<RawFd> = pipes.iter().map(|(_, pipe)| *pipe).collect();
     let text = crate::posix::ast::try_text(program).unwrap_or_else(|| "...".into());
     fork(&mut job, jobs, &text, &keep, |jobs| {
-        if !pipes.iter().any(|(fd, _)| *fd == 0)
-            && let Ok(null) = File::open("/dev/null")
-        {
-            unsafe { libc::dup2(null.as_raw_fd(), 0) };
+        if !pipes.iter().any(|(fd, _)| *fd == 0) {
+            fds::stdin_from_null();
         }
         for &(fd, pipe) in pipes {
-            if fd != pipe {
-                unsafe {
-                    libc::dup2(pipe, fd);
-                    libc::close(pipe);
-                }
-            }
+            let _ = fds::put_raw_on(pipe, fd, true);
         }
         // One command (the usual case) runs in this process, so the pid is the command's.
         match &program.0[..] {
@@ -830,50 +825,31 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
 /// Fork every command of a pipeline, each reading the one before it.
 fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> io::Result<()> {
     let unattached = job.background() && !job.interactive();
-    let mut stdin: Option<RawFd> = None;
+    // The read end of the pipe from the command before (closed in the shell once forked).
+    let mut stdin: Option<OwnedFd> = None;
     for (i, command) in commands.iter().enumerate() {
         crate::set_lineno(command.line);
         let (next_stdin, stdout) = if i + 1 < commands.len() {
-            let (read, write) = match Sys::anon_pipe() {
-                Ok(pipe) => pipe,
-                Err(err) => {
-                    if let Some(fd) = stdin {
-                        unsafe { libc::close(fd) };
-                    }
-                    return Err(err);
-                }
-            };
-            (Some(read.into()), Some(write.into()))
+            let (read, write) = fds::pipe()?;
+            (Some(read), Some(write))
         } else {
             (None, None)
         };
-        let keep: Vec<RawFd> = [stdin, stdout].into_iter().flatten().collect();
+        let ends = [(stdin.as_ref(), 0), (stdout.as_ref(), 1)]
+            .map(|(fd, target)| fd.map(|fd| (fd.as_raw_fd(), target)));
+        let keep: Vec<RawFd> = ends.iter().flatten().map(|(fd, _)| *fd).collect();
         let result = fork(job, jobs, &command.text, &keep, |jobs| {
             if unattached {
-                background_child_setup(i == 0 && stdin.is_none());
+                background_child_setup(i == 0 && ends[0].is_none());
             }
-            for (fd, target) in [(stdin, 0), (stdout, 1)] {
-                if let Some(fd) = fd
-                    && fd != target
-                {
-                    unsafe {
-                        libc::dup2(fd, target);
-                        libc::close(fd);
-                    }
-                }
+            for (fd, target) in ends.iter().flatten() {
+                let _ = fds::put_raw_on(*fd, *target, true);
             }
             run_in_child(command, jobs)
         });
-        for fd in [stdin, stdout].into_iter().flatten() {
-            unsafe { libc::close(fd) };
-        }
+        // This command's ends are its own now; the next reads the new pipe.
         stdin = next_stdin;
-        if let Err(err) = result {
-            if let Some(fd) = stdin {
-                unsafe { libc::close(fd) };
-            }
-            return Err(err);
-        }
+        result?;
     }
     Ok(())
 }
@@ -885,13 +861,8 @@ fn background_child_setup(stdin: bool) {
     // Kept ignored in the commands it runs too (a subshell forks again).
     crate::signals::async_ignore(nix::sys::signal::Signal::SIGINT);
     crate::signals::async_ignore(nix::sys::signal::Signal::SIGQUIT);
-    if stdin && let Ok(null) = File::open("/dev/null") {
-        // null is closed when dropped (it is fd 0 only if 0 was closed, then dup2 does nothing).
-        if null.as_raw_fd() != 0 {
-            unsafe { libc::dup2(null.as_raw_fd(), 0) };
-        } else {
-            std::mem::forget(null);
-        }
+    if stdin {
+        fds::stdin_from_null();
     }
 }
 
@@ -906,7 +877,10 @@ fn fork(
 ) -> io::Result<()> {
     // Output still buffered would be written by both processes.
     let _ = io::stdout().flush();
-    Sys::fork_child(name, job, jobs, keep, &mut child)
+    Sys::fork_child(name, job, jobs, keep, &mut |jobs: &mut Jobs| {
+        fds::forget_saved();
+        child(jobs)
+    })
 }
 
 /// Run a command (not in a pipeline) in the foreground.
@@ -1147,9 +1121,9 @@ fn exec_builtin(
         };
     }
     // For the command; undone if it can't be run (an interactive shell goes on).
-    let mut saved = Vec::new();
-    if let Err(err) = apply_redirects(redirects, jobs, Some(&mut saved)) {
-        restore_fds(saved);
+    let saved = Saved::new();
+    if let Err(err) = apply_redirects(redirects, jobs, Some(&saved)) {
+        saved.restore();
         return redirect_failed(err, jobs);
     }
     let _ = io::stdout().flush();
@@ -1157,7 +1131,7 @@ fn exec_builtin(
     if !jobs.interactive() {
         std::process::exit(status);
     }
-    restore_fds(saved);
+    saved.restore();
     status
 }
 
@@ -1211,20 +1185,18 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
 
 /// Run a compound command (not a subshell) in the shell: its redirections last while it runs.
 fn run_compound_here(command: &Command, jobs: &mut Jobs) -> i32 {
-    let mut saved = Vec::new();
-    let status = match apply_redirects(&command.redirects, jobs, Some(&mut saved)) {
+    let saved = Saved::new();
+    match apply_redirects(&command.redirects, jobs, Some(&saved)) {
         Ok(()) => run_compound(&command.kind, jobs),
         Err(err) => {
             // Not looked at by run_and_or for a compound command (errexit_applies), but this
             // failure is the command's own.
             let status = report(err);
-            restore_fds(std::mem::take(&mut saved));
+            saved.restore();
             errexit_check(status, jobs);
             status
         }
-    };
-    restore_fds(saved);
-    status
+    }
 }
 
 /// Run the commands of a compound command (2.9.4), without its redirections.
@@ -1399,7 +1371,7 @@ fn call_function(
     jobs: &mut Jobs,
 ) -> i32 {
     let mut old_vars = Vec::new();
-    let mut saved_fds = Vec::new();
+    let saved_fds = Saved::new();
     let mut set_up = |jobs: &mut Jobs| {
         for assign in assigns {
             let value = expand_text(&assign.value, jobs)?;
@@ -1410,7 +1382,7 @@ fn call_function(
             }
         }
         trace(argv, jobs);
-        apply_redirects(redirects, jobs, Some(&mut saved_fds))?;
+        apply_redirects(redirects, jobs, Some(&saved_fds))?;
         Ok(true)
     };
     let status = match set_up(jobs) {
@@ -1451,7 +1423,7 @@ fn call_function(
         }
         Err(err) => expansion_failed(err, jobs),
     };
-    restore_fds(saved_fds);
+    saved_fds.restore();
     for var in old_vars.into_iter().rev() {
         builtins::restore_var(jobs, var);
     }
@@ -1673,7 +1645,7 @@ fn run_builtin_here(
     let name = argv[0].to_string_lossy();
     let special = !after_command && builtins::POSIX_SPECIAL_BUILTINS.contains(&&*name);
     let mut old_vars = Vec::new();
-    let mut saved = Vec::new();
+    let saved = Saved::new();
     let mut assign_failed = false;
     builtins::take_error();
     let mut run = |jobs: &mut Jobs| {
@@ -1699,7 +1671,7 @@ fn run_builtin_here(
             return Ok(128 + libc::SIGINT);
         }
         trace(argv, jobs);
-        apply_redirects(redirects, jobs, Some(&mut saved))?;
+        apply_redirects(redirects, jobs, Some(&saved))?;
         Ok::<i32, String>(run_builtin(argv, jobs).unwrap_or(127))
     };
     let result = run(jobs);
@@ -1713,7 +1685,7 @@ fn run_builtin_here(
         assign_error(jobs);
     }
     let status = result.unwrap_or_else(report);
-    restore_fds(saved);
+    saved.restore();
     // x=1 local x=2: the local stays (as in bash and dash), not the variable from before.
     let declares = argv[0] == "local";
     for (var, was_local) in old_vars.into_iter().rev() {
@@ -1754,13 +1726,11 @@ fn assign_only(assigns: &[Assign], command: &Command, jobs: &mut Jobs) -> i32 {
     {
         return redirect_subshell(command, jobs);
     }
-    let mut saved = Vec::new();
-    let status = match apply_redirects(redirects, jobs, Some(&mut saved)) {
+    let saved = Saved::new();
+    match apply_redirects(redirects, jobs, Some(&saved)) {
         Ok(_) => jobs.take_subst_status().unwrap_or(0),
         Err(err) => report(err),
-    };
-    restore_fds(saved);
-    status
+    }
 }
 
 /// Could expanding these parts set a variable (${x=word}, $((x=1)))?
@@ -1781,12 +1751,10 @@ fn may_assign(parts: &[WordPart]) -> bool {
 /// A command's redirections, with no command name, done in a forked child.  An expansion error
 /// in them still ends a script (POSIX 2.8.1): the child says so with a byte on a pipe.
 fn redirect_subshell(command: &Command, jobs: &mut Jobs) -> i32 {
-    let (read, write): (RawFd, RawFd) = match Sys::anon_pipe() {
-        Ok((read, write)) => (read.into(), write.into()),
+    let (mut read, write) = match fds::pipe() {
+        Ok((read, write)) => (File::from(read), File::from(write)),
         Err(err) => return report(err),
     };
-    // Safety: read and write are this function's own new fds (close-on-exec).
-    let (mut read, write) = unsafe { (File::from_raw_fd(read), File::from_raw_fd(write)) };
     let mut job = jobs.new_job();
     let child = |jobs: &mut Jobs| match apply_redirects(&command.redirects, jobs, None) {
         Ok(_) => jobs.take_subst_status().unwrap_or(0),
@@ -1824,21 +1792,15 @@ pub(crate) fn capture(program: &Program, jobs: &mut Jobs) -> String {
     // As in sh, a command substitution has no job control: it stays in the shell's process
     // group and never takes the terminal.
     job.set_no_job_control();
-    let started = Sys::anon_pipe().and_then(|(read, write)| {
-        let (read, write): (RawFd, RawFd) = (read.into(), write.into());
-        let result = fork(&mut job, jobs, "$(...)", &[write], |jobs| {
+    let started = fds::pipe().and_then(|(read, write)| {
+        let raw_write = write.as_raw_fd();
+        let result = fork(&mut job, jobs, "$(...)", &[raw_write], |jobs| {
             jobs.enter_substitution();
-            if write != 1 {
-                unsafe {
-                    libc::dup2(write, 1);
-                    libc::close(write);
-                }
-            }
+            let _ = fds::put_raw_on(raw_write, 1, true);
             run_program_last(program, jobs)
         });
-        unsafe { libc::close(write) };
-        let mut file = unsafe { File::from_raw_fd(read) };
-        result.and_then(|()| file.read_to_end(&mut output).map(|_| ()))
+        drop(write);
+        result.and_then(|()| File::from(read).read_to_end(&mut output).map(|_| ()))
     });
     let status = match started {
         Ok(()) => {
@@ -1972,258 +1934,4 @@ fn report(err: impl std::fmt::Display) -> i32 {
     let _ = io::stdout().flush();
     errln!("{}: {err}", crate::msg_prefix());
     1
-}
-
-/// An fd saved before a redirection changed it: (fd, None if it was closed, else a copy of it
-/// and whether it was close-on-exec).
-type Saved = Vec<(RawFd, Option<(RawFd, bool)>)>;
-
-/// Remember fd before a redirection changes it (if saved is given and it isn't saved yet).
-fn save_fd(fd: RawFd, saved: &mut Option<&mut Saved>) -> Result<(), String> {
-    if let Some(saved) = saved
-        && !saved.iter().any(|(f, _)| *f == fd)
-    {
-        if fd == 1 {
-            let _ = io::stdout().flush();
-        }
-        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
-        if copy < 0 {
-            // A closed fd is restored by closing it; any other failure (out of fds) would
-            // lose the original, so the redirection fails.
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EBADF) {
-                return Err(format!("{fd}: {}", crate::error_reason(&err)));
-            }
-        }
-        let cloexec = unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC != 0;
-        saved.push((fd, (copy >= 0).then_some((copy, cloexec))));
-    }
-    Ok(())
-}
-
-/// Put back the fds changed by redirections (in reverse order).
-fn restore_fds(saved: Saved) {
-    let _ = io::stdout().flush();
-    for (fd, copy) in saved.into_iter().rev() {
-        unsafe {
-            match copy {
-                Some((copy, cloexec)) => {
-                    libc::dup2(copy, fd);
-                    libc::close(copy);
-                    if cloexec {
-                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    }
-                }
-                None => {
-                    libc::close(fd);
-                }
-            }
-        }
-    }
-}
-
-/// Make fd a copy of source (closing source if close_source).
-fn dup_to(
-    source: RawFd,
-    fd: RawFd,
-    close_source: bool,
-    saved: &mut Option<&mut Saved>,
-) -> Result<(), String> {
-    if let Err(err) = save_fd(fd, saved) {
-        if close_source && source != fd {
-            unsafe { libc::close(source) };
-        }
-        return Err(err);
-    }
-    if source == fd {
-        // A file opened onto the fd itself (it was free): it must survive exec.
-        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
-        return Ok(());
-    }
-    let result = unsafe { libc::dup2(source, fd) };
-    let err = io::Error::last_os_error();
-    if close_source {
-        unsafe { libc::close(source) };
-    }
-    if result < 0 {
-        return Err(format!("{source}: {}", crate::error_reason(&err)));
-    }
-    Ok(())
-}
-
-/// Open path for `>` with set -C (noclobber): a new file, or one that isn't a regular file
-/// (/dev/null, a FIFO), but not a regular file that exists.
-fn open_new(path: &OsString) -> Result<RawFd, String> {
-    let failed =
-        |err: io::Error| format!("{}: {}", path.to_string_lossy(), crate::error_reason(&err));
-    match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(file) => Ok(file.into_raw_fd()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            // Opened without O_CREAT, so it can't make a regular file now; one there already
-            // is checked on the fd opened (not by name, which could change in between).  A
-            // symlink to nothing exists too (as bash says).
-            let exists = || format!("{}: cannot overwrite existing file", path.to_string_lossy());
-            let file = OpenOptions::new().write(true).open(path).map_err(|err| {
-                if err.kind() == io::ErrorKind::NotFound {
-                    exists()
-                } else {
-                    failed(err)
-                }
-            })?;
-            if file.metadata().map_err(failed)?.is_file() {
-                return Err(format!(
-                    "{}: cannot overwrite existing file",
-                    path.to_string_lossy()
-                ));
-            }
-            Ok(file.into_raw_fd())
-        }
-        Err(err) => Err(failed(err)),
-    }
-}
-
-/// Do the redirections in order.  If saved is given, the fds they change are saved there first
-/// (to be put back with restore_fds).
-fn apply_redirects(
-    redirects: &[Redirect],
-    jobs: &mut Jobs,
-    saved: Option<&mut Saved>,
-) -> Result<(), String> {
-    apply_redirects_with(redirects, None, jobs, saved)
-}
-
-/// The targets of redirections (the file or fd; None for a here-document), expanded.  For a
-/// program, this is done before the shell forks, so an expansion error in one ends a script
-/// (POSIX 2.8.1) as it does for the command's other words.
-fn expand_redirect_targets(
-    redirects: &[Redirect],
-    jobs: &mut Jobs,
-) -> Result<Vec<Option<OsString>>, String> {
-    redirects
-        .iter()
-        .map(|redirect| match redirect.op {
-            RedirOp::HereString | RedirOp::HereDoc | RedirOp::HereDocTabs => Ok(None),
-            _ => expand_target(&redirect.target, jobs).map(Some),
-        })
-        .collect()
-}
-
-/// apply_redirects, with the targets already expanded if targets is given (see
-/// expand_redirect_targets).
-fn apply_redirects_with(
-    redirects: &[Redirect],
-    targets: Option<&[Option<OsString>]>,
-    jobs: &mut Jobs,
-    mut saved: Option<&mut Saved>,
-) -> Result<(), String> {
-    for (i, redirect) in redirects.iter().enumerate() {
-        let expand_target = |word: &Word, jobs: &mut Jobs| match targets
-            .and_then(|targets| targets.get(i).cloned().flatten())
-        {
-            Some(target) => Ok(target),
-            None => expand_target(word, jobs),
-        };
-        let fd = redirect.fd.unwrap_or(redirect.op.default_fd());
-        // Save fd before opening anything: if it is free, the file opened could get its number.
-        save_fd(fd, &mut saved)?;
-        let open = |path: &OsString, options: &mut OpenOptions| {
-            let file = options.open(path).map_err(|err| {
-                format!("{}: {}", path.to_string_lossy(), crate::error_reason(&err))
-            })?;
-            Ok::<RawFd, String>(file.into_raw_fd())
-        };
-        let mut options = OpenOptions::new();
-        let noclobber = jobs.option(crate::options::Opt::Noclobber);
-        let source = match redirect.op {
-            RedirOp::In => open(&expand_target(&redirect.target, jobs)?, options.read(true))?,
-            RedirOp::Out | RedirOp::OutErr if noclobber => {
-                open_new(&expand_target(&redirect.target, jobs)?)?
-            }
-            RedirOp::Out | RedirOp::Clobber | RedirOp::OutErr => {
-                let path = expand_target(&redirect.target, jobs)?;
-                open(&path, options.write(true).create(true).truncate(true))?
-            }
-            RedirOp::Append | RedirOp::AppendOutErr => {
-                let path = expand_target(&redirect.target, jobs)?;
-                open(&path, options.append(true).create(true))?
-            }
-            RedirOp::InOut => {
-                let path = expand_target(&redirect.target, jobs)?;
-                open(&path, options.read(true).write(true).create(true))?
-            }
-            RedirOp::DupIn | RedirOp::DupOut => {
-                let target = expand_target(&redirect.target, jobs)?
-                    .to_string_lossy()
-                    .into_owned();
-                if target == "-" {
-                    unsafe { libc::close(fd) };
-                    continue;
-                }
-                let (number, close) = match target.strip_suffix('-') {
-                    Some(number) => (number, true),
-                    None => (target.as_str(), false),
-                };
-                match number.parse::<RawFd>() {
-                    Ok(source) => {
-                        // n>&m- closes m: put it back afterwards too.
-                        if close && source != fd {
-                            save_fd(source, &mut saved)?;
-                        }
-                        dup_to(source, fd, close, &mut saved)?;
-                        continue;
-                    }
-                    // >&file (without an fd) is &>file, as in bash.
-                    Err(_) if redirect.op == RedirOp::DupOut && redirect.fd.is_none() => {
-                        let target = OsString::from(target);
-                        let source = if noclobber {
-                            open_new(&target)?
-                        } else {
-                            open(&target, options.write(true).create(true).truncate(true))?
-                        };
-                        dup_to(source, 1, true, &mut saved)?;
-                        dup_to(1, 2, false, &mut saved)?;
-                        continue;
-                    }
-                    Err(_) => return Err(format!("{target}: ambiguous redirect")),
-                }
-            }
-            RedirOp::HereString | RedirOp::HereDoc | RedirOp::HereDocTabs => {
-                let mut body = expand_text(&redirect.target, jobs)?;
-                if redirect.op == RedirOp::HereString {
-                    body.push('\n');
-                }
-                here_fd(&body)?
-            }
-        };
-        dup_to(source, fd, true, &mut saved)?;
-        if matches!(redirect.op, RedirOp::OutErr | RedirOp::AppendOutErr) {
-            dup_to(fd, 2, false, &mut saved)?;
-        }
-    }
-    Ok(())
-}
-
-/// An fd to read a here-document from: a pipe holding it, or for a body too big for a pipe
-/// (writing it would block), an unlinked temporary file.
-fn here_fd(body: &str) -> Result<RawFd, String> {
-    let error = |err: io::Error| format!("here-document: {}", crate::error_reason(&err));
-    if body.len() <= 4096 {
-        let (read, write) = Sys::anon_pipe().map_err(error)?;
-        let mut write = unsafe { File::from_raw_fd(write.into()) };
-        write.write_all(body.as_bytes()).map_err(error)?;
-        return Ok(read.into());
-    }
-    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = env::temp_dir().join(format!("slosh-here-{}-{count}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(error)?;
-    let _ = std::fs::remove_file(&path);
-    file.write_all(body.as_bytes()).map_err(error)?;
-    file.rewind().map_err(error)?;
-    Ok(file.into_raw_fd())
 }

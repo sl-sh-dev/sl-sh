@@ -4,6 +4,7 @@ mod arith;
 pub(crate) mod ast;
 pub mod exec;
 pub mod expand;
+mod fds;
 pub mod parse;
 
 pub use parse::{ParseError, parse, parse_at};
