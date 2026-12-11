@@ -82,6 +82,10 @@ design, a limitation, or open.
   it ends a script even in a branch that doesn't run (bash and dash find it
   when the substitution runs). `$(...)` behaves the same in all three.
   **Open**: it needs backquote text kept unparsed until it runs.
+- bash's `${x//a/b}`, `${x:0:1}`, `${!x}` and arrays are not supported. A
+  `${...}` the shell doesn't know is a "bad substitution" error when it is
+  expanded (as in dash), so a script can keep them in code only bash runs.
+  **By design.**
 - `!` must be followed by a pipeline: `! ;` and `true | ! false` are syntax
   errors, as in dash (bash takes a lone `!` as false). `! ! cmd` is `cmd`,
   as in bash (dash: an error). **By design.**

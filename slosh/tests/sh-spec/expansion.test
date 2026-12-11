@@ -255,6 +255,30 @@ set -- a b; b ${#} ${##} ${#?} ${##2} ${#x}
 [0][0][][][0][0]
 [2][1][1][0]
 
+#### an unknown ${...} is an error only when it is expanded
+if false; then echo ${x//a/b} ${a[0]} ${!x} ${x:0:1} "${y/"}"/a}" ${}; fi
+echo ok
+(echo ${x!y}; echo no) 2>/dev/null
+[ $? -ne 0 ] && echo failed
+f() { echo "${a b}"; }
+(f) 2>/dev/null || echo failed
+echo ${x!y}
+echo not reached
+## status: nonzero
+## stdout:
+ok
+failed
+failed
+
+#### the message for an unknown ${...} gives its text
+(echo ${x!y}) 2>&1 | sed 's/.*: \${/${/'
+(echo "${a  b}") 2>&1 | sed 's/.*: \${/${/'
+# dash: "Bad substitution", without the text.
+## skip: dash
+## stdout:
+${x!y}: bad substitution
+${a  b}: bad substitution
+
 #### a ~ that is / does not take the / of the next word
 printf 'echo ~ /tmp\nset -- ~ /etc; echo "[$2]"\necho ${u-~}/b\n' > t.sh
 HOME=/ $SH t.sh

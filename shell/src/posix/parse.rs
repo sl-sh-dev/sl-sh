@@ -4,7 +4,7 @@
 //! aliases being substituted) is a Source: the text itself is never changed.
 
 use super::ast::*;
-use super::source::Source;
+use super::source::{Source, Spot};
 use std::fmt::{self, Display, Formatter};
 use std::rc::Rc;
 
@@ -1007,12 +1007,10 @@ impl<'a> Parser<'a> {
                 return substituted;
             };
             // 2>f: the 2 is a redirection's fd, not a word.
-            let length = name.chars().count();
-            if name.bytes().all(|b| b.is_ascii_digit())
-                && matches!(self.peek_at(length), Some('<' | '>'))
-            {
+            if self.io_number().is_some() {
                 return substituted;
             }
+            let length = name.chars().count();
             let origin = self.src.script_pos();
             let Some(value) = self.alias_value(&name) else {
                 return substituted;
@@ -1424,17 +1422,10 @@ impl<'a> Parser<'a> {
 
     /// A redirection at the current position, if there is one.
     fn redirect(&mut self) -> Result<Option<Redirect>> {
-        let digits = self.src.ahead().take_while(char::is_ascii_digit).count();
-        let fd = if digits > 0 && matches!(self.peek_at(digits), Some('<' | '>')) {
-            let fd: String = self.src.ahead().take(digits).collect();
+        let fd = self.io_number().map(|(fd, digits)| {
             self.bump_n(digits);
-            match fd.parse::<i32>() {
-                Ok(fd) => Some(fd),
-                Err(_) => return Err(ParseError::Syntax("file descriptor out of range".into())),
-            }
-        } else {
-            None
-        };
+            fd
+        });
         let ops = [
             ("<<<", RedirOp::HereString),
             ("<<-", RedirOp::HereDocTabs),
@@ -1454,7 +1445,8 @@ impl<'a> Parser<'a> {
         };
         self.bump_n(text.len());
         self.skip_blanks();
-        if self.peek().is_none_or(is_word_end) {
+        // (`2>2>f`: the second 2 is a file descriptor too, not the target.)
+        if self.peek().is_none_or(is_word_end) || self.io_number().is_some() {
             return Err(syntax_near(&self.token()));
         }
         let target = self.word(false)?;
@@ -1476,6 +1468,18 @@ impl<'a> Parser<'a> {
             target
         };
         Ok(Some(Redirect { fd, op, target }))
+    }
+
+    /// A file descriptor number before a redirection here (digits, then `<` or `>`), and how
+    /// many digits: as bash, digits that don't fit in an int are a word (dash takes only one
+    /// digit).
+    fn io_number(&self) -> Option<(i32, usize)> {
+        let digits = self.src.ahead().take_while(char::is_ascii_digit).count();
+        if digits == 0 || !matches!(self.peek_at(digits), Some('<' | '>')) {
+            return None;
+        }
+        let fd: String = self.src.ahead().take(digits).collect();
+        fd.parse().ok().map(|fd| (fd, digits))
     }
 
     /// Read a word (the caller has checked that one starts here).  assignment_place: a word that
@@ -1847,7 +1851,7 @@ impl<'a> Parser<'a> {
 
     /// ${...} after the ${.  dquoted: it is inside "...".
     fn brace_param(&mut self, dquoted: bool) -> Result<WordPart> {
-        let bad = || ParseError::Syntax("bad substitution".to_string());
+        let start = self.src.spot();
         // ${#x} is x's length, but ${#-word} ${#:+word} ${##pattern} ... are $# with an op
         // (${#-} and ${##} are lengths).
         let length = self.peek() == Some('#')
@@ -1879,7 +1883,7 @@ impl<'a> Parser<'a> {
                 name.push(ch);
                 self.bump();
             }
-            Some(_) => return Err(bad()),
+            Some(_) => return self.bad_subst(start, dquoted),
         }
         let op = if self.peek() == Some('}') {
             None
@@ -1888,13 +1892,10 @@ impl<'a> Parser<'a> {
                 ":-", ":=", ":?", ":+", "-", "=", "?", "+", "##", "#", "%%", "%",
             ];
             let Some(op) = ops.into_iter().find(|op| self.looking_at(op)) else {
-                return match self.peek() {
-                    None => Err(ParseError::Incomplete),
-                    Some(_) => Err(bad()),
-                };
+                return self.bad_subst(start, dquoted);
             };
             if length {
-                return Err(bad());
+                return self.bad_subst(start, dquoted);
             }
             self.bump_n(op.len());
             // In "${x-word}" the word follows "..." rules (in a pattern, quotes still quote).
@@ -1910,6 +1911,20 @@ impl<'a> Parser<'a> {
             op,
             length,
             braces: true,
+        }))
+    }
+
+    /// The rest of a ${...} that is not one the shell knows (${x//a/b}, ${a[0]}, ${!x}), from
+    /// start (after the `${`): read to its `}` as the word of an operator would be, and kept as
+    /// text that is an error when it is expanded.  Bash and dash say so only then: scripts keep
+    /// bash's forms in code that other shells don't run (`if [ -n "$BASH_VERSION" ]`).
+    fn bad_subst(&mut self, start: Spot, dquoted: bool) -> Result<WordPart> {
+        let word = self.brace_word(dquoted)?;
+        self.bump();
+        Ok(WordPart::BadSubst(match self.src.text_since(start) {
+            Some(text) => format!("${{{}", without_continuations(text)),
+            // (An alias's text ended in it.)
+            None => format!("${{{word}}}"),
         }))
     }
 
@@ -1977,25 +1992,32 @@ impl<'a> Parser<'a> {
     /// $'...' at the opening quote: the text with C escapes replaced.
     fn ansi_c(&mut self) -> Result<String> {
         self.src.bump_raw();
-        let mut text = String::new();
+        // Bytes: \x, octal and \c escapes give one each, and the text is UTF-8 only once they
+        // are put together ($'\xe2\x9c\x93' is one character).  Bytes that are not UTF-8 are
+        // U+FFFD (bash keeps them; a word here is a string).
+        let mut bytes = Vec::new();
+        let push = |bytes: &mut Vec<u8>, ch: char| {
+            bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        };
         loop {
-            let ch = self.peek().ok_or(ParseError::Incomplete)?;
+            let ch = self.peek().ok_or_else(|| self.in_quote('\''))?;
             if ch == '\'' {
                 self.bump();
                 // A NUL (\0, \x00) ends the string: what follows it is dropped (as bash; a C
                 // string can't hold it).
-                if let Some(end) = text.find('\0') {
-                    text.truncate(end);
+                if let Some(end) = bytes.iter().position(|&byte| byte == 0) {
+                    bytes.truncate(end);
                 }
-                return Ok(text);
+                return Ok(String::from_utf8_lossy(&bytes).into_owned());
             }
             self.src.bump_raw();
             if ch != '\\' {
-                text.push(ch);
+                push(&mut bytes, ch);
                 continue;
             }
-            let esc = self.peek().ok_or(ParseError::Incomplete)?;
+            let esc = self.peek().ok_or_else(|| self.in_quote('\''))?;
             self.src.bump_raw();
+            let byte = |value: Option<u32>| value.map(|value| value as u8);
             let value = match esc {
                 'a' => Some(7),
                 'b' => Some(8),
@@ -2005,32 +2027,42 @@ impl<'a> Parser<'a> {
                 'r' => Some(13),
                 't' => Some(9),
                 'v' => Some(0xb),
-                '0'..='7' => self.ansi_digits(8, 3, esc.to_string()),
-                'x' => self.ansi_digits(16, 2, String::new()),
-                'u' => self.ansi_digits(16, 4, String::new()),
-                'U' => self.ansi_digits(16, 8, String::new()),
+                // (\777 is 0xff, \400 a NUL, as bash.)
+                '0'..='7' => byte(self.ansi_digits(8, 3, esc.to_string())),
+                'x' => byte(self.ansi_digits(16, 2, String::new())),
+                'u' | 'U' => {
+                    let max = if esc == 'u' { 4 } else { 8 };
+                    if let Some(value) = self.ansi_digits(16, max, String::new()) {
+                        // (Not a character, a surrogate or past U+10FFFF: bash writes bytes
+                        // that are not UTF-8.)
+                        push(&mut bytes, char::from_u32(value).unwrap_or('\u{fffd}'));
+                        continue;
+                    }
+                    None
+                }
                 // A control character: its low 5 bits (\c? is DEL), as bash and ksh.
                 'c' => {
-                    let ch = self.peek().ok_or(ParseError::Incomplete)?;
+                    let ch = self.peek().ok_or_else(|| self.in_quote('\''))?;
                     self.src.bump_raw();
                     // \c\\ is control-backslash (both backslashes), as in bash.
                     if ch == '\\' && self.peek() == Some('\\') {
                         self.src.bump_raw();
                     }
-                    Some(if ch == '?' { 0x7f } else { ch as u32 & 0x1f })
+                    Some(if ch == '?' { 0x7f } else { ch as u8 & 0x1f })
                 }
-                '\\' | '\'' | '"' | '?' => Some(esc as u32),
+                '\\' | '\'' | '"' | '?' => Some(esc as u8),
                 _ => {
-                    text.push('\\');
-                    Some(esc as u32)
+                    bytes.push(b'\\');
+                    push(&mut bytes, esc);
+                    continue;
                 }
             };
-            match value.and_then(char::from_u32) {
-                Some(ch) => text.push(ch),
-                // \x with no digits: keep it as it was.
+            match value {
+                Some(byte) => bytes.push(byte),
+                // \x or \u with no digits: keep it as it was.
                 None => {
-                    text.push('\\');
-                    text.push(esc);
+                    bytes.push(b'\\');
+                    push(&mut bytes, esc);
                 }
             }
         }
@@ -2757,9 +2789,24 @@ mod tests {
         ] {
             assert_eq!(error(input), syntax_near(token), "{input:?}");
         }
-        assert!(matches!(error("echo ${a b}"), ParseError::Syntax(_)));
+        // A ${...} the shell doesn't know is an error only when expanded; it prints as it was.
+        for text in [
+            "echo ${a b}",
+            "echo ${x//a/b} \"${a[0]}\" ${!x}${x:0:1}",
+            "echo ${}",
+            "echo ${#x-y}",
+            "echo \"${y/\"}\"/a}\"",
+        ] {
+            check(text, text);
+        }
+        assert_eq!(error("echo ${x/a"), ParseError::Incomplete);
         // Messages show text without its line continuations.
+        let bad = parse("echo ${x\\\n!\\\\\\\ny'\\\n'}", &no_aliases).unwrap();
+        assert_eq!(bad.to_string(), "echo ${x!\\\\y'\\\n'}");
         assert_eq!(error("(a) b\\\n=\n"), syntax_near("b="));
+        // An fd number where a redirection's target goes is an error; one too large is a word.
+        assert_eq!(error("echo 2>2>f"), syntax_near("2"));
+        check("echo 99999999999>f", "echo 99999999999 >f");
     }
 
     #[test]

@@ -134,6 +134,12 @@ printf %s $'\cA\ca\c?' | od -An -tx1 | xargs
 a c e
 01 01 7f
 
+#### $'...': \x and octal escapes are bytes, put together as UTF-8
+printf '%s|' $'\xe2\x9c\x93' $'caf\303\251' $'é' $'a\400b' $'\1011' | od -An -tx1 | xargs
+# dash has no $'...'.
+## skip: dash
+## stdout: e2 9c 93 7c 63 61 66 c3 a9 7c c3 a9 7c 61 7c 41 31 7c
+
 #### a line continuation can split any token
 printf 'tr\\\nue &\\\n& echo 1\ni\\\nf true; th\\\nen echo 2; f\\\ni\nx=7; echo $\\\n{\\\nx\\\n:\\\n-y} $\\\n(\\\n(x+\\\n1)\\\n)\necho 3 >\\\n> o; cat o\ncase a i\\\nn a) echo 4;\\\n; esac\ncat <<\\\nE\\\nOF\n5\nEOF\nfo\\\no=6; echo $foo\n' > c.sh
 $SH c.sh

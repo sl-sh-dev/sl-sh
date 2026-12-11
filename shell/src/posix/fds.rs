@@ -327,10 +327,16 @@ pub(crate) fn apply_redirects_with(
     jobs: &mut Jobs,
     saved: Option<&Saved>,
 ) -> Result<(), ShellError> {
+    // dup2 failed: the error is about source, unless that is open (target is out of range).
+    let failed = |source: RawFd, target: RawFd, err: &io::Error| {
+        // Safety: F_GETFD only asks whether source is open.
+        let open = unsafe { libc::fcntl(source, libc::F_GETFD) } >= 0;
+        ShellError::about(if open { target } else { source }, err)
+    };
+    // (fd was just opened: if it can't be put on target, target is the trouble.)
     let put = |fd: OwnedFd, target: RawFd, saved: Option<&Saved>| {
         prepare(target, saved)?;
-        let number = fd.as_raw_fd();
-        put_on(fd, target).map_err(|err| ShellError::about(number, &err))
+        put_on(fd, target).map_err(|err| ShellError::about(target, &err))
     };
     let copy = |source: RawFd, target: RawFd, saved: Option<&Saved>| {
         prepare(target, saved)?;
@@ -340,7 +346,7 @@ pub(crate) fn apply_redirects_with(
         // Safety: dup2 onto a number this redirection changes (saved above).
         if unsafe { libc::dup2(source, target) } < 0 {
             let err = io::Error::last_os_error();
-            return Err(ShellError::about(source, &err));
+            return Err(failed(source, target, &err));
         }
         Ok(())
     };

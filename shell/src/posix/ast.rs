@@ -229,6 +229,9 @@ pub(crate) enum WordPart {
     Arith(Word),
     /// ~ or ~user at the start of a word (or after = and : in an assignment).
     Tilde(String),
+    /// A ${...} the shell doesn't know (${x//a/b}): its text, a "bad substitution" error when
+    /// it is expanded.
+    BadSubst(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -738,6 +741,7 @@ impl Display for WordPart {
                 f.write_str("))")
             }
             WordPart::Tilde(user) => write!(f, "~{user}"),
+            WordPart::BadSubst(text) => f.write_str(text),
         }
     }
 }

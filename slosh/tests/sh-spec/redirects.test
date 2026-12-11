@@ -356,6 +356,23 @@ echo "st=$?"
 a
 st=1
 
+#### digits too large for an fd before > are a word; an fd number can't be a target
+echo a 99999999999>f
+cat f
+(eval 'echo hi 2>2>g') 2>/dev/null
+echo "st=$?"
+[ -e 2 ] || [ -e g ] || echo no files
+## stdout:
+a 99999999999
+st=2
+no files
+
+#### an fd number too large to open names itself in the error
+{ echo b 2147483647>f; } 2>&1 | sed 's/.*: 2147/2147/'
+# dash: one-digit fds only, so 2147483647 is a word.
+## skip: dash
+## stdout: 2147483647: Bad file descriptor
+
 #### redirections on built-ins work with a low limit on open files
 ulimit -n 10
 echo hi > f

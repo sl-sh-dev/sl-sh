@@ -178,6 +178,7 @@ impl<'a> Fields<'a> {
                 let value = eval_arith(expr, self.jobs)?;
                 self.result(&value.to_string(), quoted);
             }
+            WordPart::BadSubst(text) => return Err(format!("{text}: bad substitution").into()),
         }
         Ok(())
     }

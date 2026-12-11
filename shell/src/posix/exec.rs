@@ -1779,9 +1779,11 @@ fn may_assign(parts: &[WordPart]) -> bool {
             .as_ref()
             .is_some_and(|(op, word)| op.ends_with('=') || may_assign(&word.0)),
         WordPart::Arith(_) => true,
-        WordPart::Lit(_) | WordPart::Quoted(_) | WordPart::CmdSubst(_) | WordPart::Tilde(_) => {
-            false
-        }
+        WordPart::Lit(_)
+        | WordPart::Quoted(_)
+        | WordPart::CmdSubst(_)
+        | WordPart::Tilde(_)
+        | WordPart::BadSubst(_) => false,
     })
 }
 
