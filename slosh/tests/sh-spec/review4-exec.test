@@ -4505,3 +4505,30 @@ src 1 q
 status 1
 opt b val
 left rest
+
+#### L37: the usual ${x#...} and ${x%...} forms, quoted patterns and multi-byte text
+v=/usr/local/lib/x.tar.gz
+echo "${v##*/} ${v#*/} ${v%.*} ${v%%.*} ${v%/*} ${v#/usr} ${v%.gz} ${v%x}"
+w='a*b*c'
+echo "${w#*\*} ${w##*"*"} ${w%\**} ${w%%"*"*} ${w#\*}"
+u='ééé/ü.ß'
+echo "${u#*é} ${u##*é} ${u%ü*} ${u%.ß}"
+## stdout:
+x.tar.gz usr/local/lib/x.tar.gz /usr/local/lib/x.tar /usr/local/lib/x /usr/local/lib /local/lib/x.tar.gz /usr/local/lib/x.tar /usr/local/lib/x.tar.gz
+b*c c a*b a a*b*c
+éé/ü.ß /ü.ß ééé/ ééé/ü
+
+#### L41: case with literal, *, X*, *X and *X* patterns, quoted or not
+for v in abc 'a*c' '' '-x' 'éa'; do
+  r=
+  for p in abc '*' 'a*' '*c' '*b*' '"*"' '\*' '*"*"*' '-*' '*é*' "''" '?'; do
+    eval "case \$v in $p) r=\$r.y;; *) r=\$r.n;; esac"
+  done
+  echo "$v $r"
+done
+## stdout:
+abc .y.y.y.y.y.n.n.n.n.n.n.n
+a*c .n.y.y.y.n.n.n.y.n.n.n.n
+ .n.y.n.n.n.n.n.n.n.n.y.n
+-x .n.y.n.n.n.n.n.n.y.n.n.n
+éa .n.y.n.n.n.n.n.n.n.y.n.n

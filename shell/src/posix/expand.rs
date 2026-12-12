@@ -77,7 +77,7 @@ impl<'a> Fields<'a> {
     fn quoted(&mut self, text: &str) {
         let field = self.current();
         field.text.push_str(text);
-        field.pattern.push_str(&crate::glob::escape(text));
+        crate::glob::escape_into(&mut field.pattern, text);
     }
 
     /// Unquoted text from the command line: globbed but not split.
@@ -219,13 +219,15 @@ impl<'a> Fields<'a> {
 
     /// $@ or $* (name), each parameter a field or joined.
     fn all_args(&mut self, name: &str, quoted: bool) {
-        let args = self.jobs.positional().to_vec();
-        self.args_as(name, args, quoted);
+        // Taken out of the shell while they are used (args_as reads no parameter), not copied.
+        let args = self.jobs.replace_positional(Vec::new());
+        self.args_as(name, &args, quoted);
+        self.jobs.replace_positional(args);
     }
 
     /// args (the positional parameters, or each changed by an operator: ${@#x}) as $name
     /// gives them (see all_args).
-    fn args_as(&mut self, name: &str, args: Vec<String>, quoted: bool) {
+    fn args_as(&mut self, name: &str, args: &[String], quoted: bool) {
         if quoted && name == "*" || self.mode != Mode::Fields {
             // "$*" (and $@ where nothing is split): one string, joined with the first IFS
             // character ($@ with a space).
@@ -324,10 +326,10 @@ impl<'a> Fields<'a> {
             // Of each parameter, as bash: "${@%/}" is each without a trailing /.
             "#" | "##" | "%" | "%%" if all_args => {
                 let pattern = expand_pattern(word, self.jobs)?;
-                let args = (self.jobs.positional().iter())
+                let args: Vec<String> = (self.jobs.positional().iter())
                     .map(|arg| remove_affix(arg, &pattern, op))
                     .collect();
-                self.args_as(name, args, quoted);
+                self.args_as(name, &args, quoted);
             }
             "#" | "##" | "%" | "%%" => {
                 let value = value.unwrap_or_default();
@@ -420,6 +422,9 @@ fn tilde(user: &str, jobs: &Jobs) -> Option<String> {
 
 /// Remove the shortest (# %) or longest (## %%) prefix (#) or suffix (%) matching pattern.
 fn remove_affix(value: &str, pattern: &str, op: &str) -> String {
+    if let Some(cut) = remove_affix_simple(value, pattern, op) {
+        return cut.to_string();
+    }
     // (The chars collected once: each cut is tried against the pattern.)
     let pattern: Vec<char> = pattern.chars().collect();
     let chars: Vec<char> = value.chars().collect();
@@ -438,29 +443,64 @@ fn remove_affix(value: &str, pattern: &str, op: &str) -> String {
         [first, ..] if !matches!(first, '*' | '?' | '[' | '\\') => Some(*first),
         _ => None,
     };
-    // Byte offsets of the char boundaries, for the result.
-    let mut bytes: Vec<usize> = value.char_indices().map(|(i, _)| i).collect();
-    bytes.push(value.len());
-    let mut cuts: Vec<usize> = (0..=chars.len()).collect();
+    // The cuts, as char indexes, in the order they are tried: from the start or the end.
+    let n = chars.len();
     let longest = op.len() == 2;
+    let from_end = op.starts_with('#') == longest;
+    let cuts = (0..=n).map(|i| if from_end { n - i } else { i });
+    // The byte offset of the char at index i, for the result.
+    let byte = |i: usize| {
+        value
+            .char_indices()
+            .nth(i)
+            .map_or(value.len(), |(at, _)| at)
+    };
     if op.starts_with('#') {
-        if longest {
-            cuts.reverse();
-        }
-        cuts.into_iter()
-            .filter(|&i| last_literal.is_none_or(|ch| i > 0 && chars[i - 1] == ch))
+        cuts.filter(|&i| last_literal.is_none_or(|ch| i > 0 && chars[i - 1] == ch))
             .find(|&i| matches(&chars[..i]))
-            .map_or(value, |i| &value[bytes[i]..])
+            .map_or(value, |i| &value[byte(i)..])
             .to_string()
     } else {
-        if !longest {
-            cuts.reverse();
-        }
-        cuts.into_iter()
-            .filter(|&i| first_literal.is_none_or(|ch| chars.get(i) == Some(&ch)))
+        cuts.filter(|&i| first_literal.is_none_or(|ch| chars.get(i) == Some(&ch)))
             .find(|&i| matches(&chars[i..]))
-            .map_or(value, |i| &value[..bytes[i]])
+            .map_or(value, |i| &value[..byte(i)])
             .to_string()
+    }
+}
+
+/// remove_affix for the patterns most scripts use, without matching: a literal (`${x%.gz}`),
+/// or `*` then a literal for # and ## (`${f##*/}`), or a literal then `*` for % and %%
+/// (`${f%.*}`).  None for any other pattern.
+fn remove_affix_simple<'a>(value: &'a str, pattern: &str, op: &str) -> Option<&'a str> {
+    let literal = |text: &str| !text.contains(['*', '?', '[', '\\']);
+    let longest = op.len() == 2;
+    if literal(pattern) {
+        return Some(if op.starts_with('#') {
+            value.strip_prefix(pattern).unwrap_or(value)
+        } else {
+            value.strip_suffix(pattern).unwrap_or(value)
+        });
+    }
+    if op.starts_with('#') {
+        let text = pattern
+            .strip_prefix('*')
+            .filter(|text| !text.is_empty() && literal(text))?;
+        let at = if longest {
+            value.rfind(text)
+        } else {
+            value.find(text)
+        };
+        Some(at.map_or(value, |at| &value[at + text.len()..]))
+    } else {
+        let text = pattern
+            .strip_suffix('*')
+            .filter(|text| !text.is_empty() && literal(text))?;
+        let at = if longest {
+            value.find(text)
+        } else {
+            value.rfind(text)
+        };
+        Some(at.map_or(value, |at| &value[..at]))
     }
 }
 

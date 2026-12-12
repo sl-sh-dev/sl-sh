@@ -8,15 +8,26 @@ use std::path::Path;
 
 /// Escape text so every character in it matches itself, in a bracket expression too (a quoted
 /// `!`, `^` or `-` there is the character, not negation or a range: `[a"-"c]`).
+#[cfg(test)]
 pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    escape_into(&mut out, text);
+    out
+}
+
+/// Escape text onto the end of out (see escape).
+pub(crate) fn escape_into(out: &mut String, text: &str) {
+    const SPECIAL: [char; 8] = ['*', '?', '[', ']', '\\', '!', '^', '-'];
+    if !text.contains(SPECIAL) {
+        out.push_str(text);
+        return;
+    }
     for ch in text.chars() {
-        if matches!(ch, '*' | '?' | '[' | ']' | '\\' | '!' | '^' | '-') {
+        if SPECIAL.contains(&ch) {
             out.push('\\');
         }
         out.push(ch);
     }
-    out
 }
 
 /// True if pattern has an unescaped `*`, `?` or `[` (so it may match more than itself: a `[`
@@ -74,9 +85,37 @@ fn unescape(pattern: &str) -> String {
 
 /// Does text match pattern?  `*` matches any characters, including `/`.
 pub(crate) fn matches(pattern: &str, text: &str) -> bool {
+    if let Some(matched) = matches_simple(pattern, text) {
+        return matched;
+    }
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     matches_chars(&pattern, &text)
+}
+
+/// matches for the patterns most `case` arms are, without collecting chars: a literal, `*`,
+/// `X*`, `*X` or `*X*` with X literal.  None for any other.
+fn matches_simple(pattern: &str, text: &str) -> Option<bool> {
+    let literal = |part: &str| !part.contains(['*', '?', '[', '\\']);
+    if literal(pattern) {
+        return Some(pattern == text);
+    }
+    let (start, rest) = match pattern.strip_prefix('*') {
+        Some(rest) => (true, rest),
+        None => (false, pattern),
+    };
+    let (end, part) = match rest.strip_suffix('*') {
+        Some(part) => (true, part),
+        None => (false, rest),
+    };
+    if !literal(part) || !(start || end) {
+        return None;
+    }
+    Some(match (start, end) {
+        (true, true) => text.contains(part),
+        (true, false) => text.ends_with(part),
+        _ => text.starts_with(part),
+    })
 }
 
 /// matches, on chars already collected (for matching one pattern many times).
