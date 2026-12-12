@@ -17,5 +17,3 @@ nix = { workspace = true, features = [
 ] }
 cfg-if = { workspace = true }
 
-[build-dependencies]
-chrono = { workspace = true }

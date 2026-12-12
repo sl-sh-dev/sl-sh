@@ -35,8 +35,6 @@ bench_utils = { path = "bench_utils" }
 compiler_test_utils = { workspace = true }
 
 
-[build-dependencies]
-chrono = { workspace = true }
 
 [[bench]]
 name = "criterion"

@@ -181,5 +181,3 @@ design, a limitation, or open.
   (`liner-modernize-2024`). Every branch of the stack passes them.
 - Cargo warns that `bridge_macros` doesn't use its `slvm` dependency (a
   cargo lint, not a CI failure).
-- The build scripts run `git`, so building a source tree without `.git`
-  (a `git archive` copy) panics.

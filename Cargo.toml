@@ -50,7 +50,6 @@ unicode-segmentation = "1.13"
 glob = "0.3.4"
 cfg-if = "1.0.5"
 nix = "0.32"
-chrono = "0.4.45"
 
 static_assertions = "1.1.0"
 rand = "0.10"

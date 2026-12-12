@@ -20,5 +20,3 @@ tempfile = { workspace = true }
 temp-env = { workspace = true }
 compiler_test_utils = { workspace = true }
 
-[build-dependencies]
-chrono = { workspace = true }

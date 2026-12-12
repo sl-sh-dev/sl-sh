@@ -192,6 +192,7 @@ pub(crate) enum ConfigExit {
 /// Read the shell's command line, as sh does.  Prints help (help, for --help), the version, or a
 /// usage error (and exits 2 for an error).  Returns None if the shell should exit with status 0.
 pub fn get_config(help: &str) -> Option<Config> {
+    crate::set_program(if help == SHELL_HELP { "shell" } else { "slosh" });
     match parse_args(env::args_os().collect(), help) {
         Ok(config) => Some(config),
         Err(ConfigExit::Done) => None,
@@ -200,7 +201,7 @@ pub fn get_config(help: &str) -> Option<Config> {
             let arg0 = crate::shell_arg0();
             let name = std::path::Path::new(&arg0)
                 .file_name()
-                .map_or("slosh".into(), |name| name.to_string_lossy());
+                .map_or(crate::shell_name().into(), |name| name.to_string_lossy());
             errln!(
                 "Usage: {name} [-ils] [-abCefhmnpuvx] [-o option] [-c command [arg...]] [script [arg...]]"
             );
@@ -245,7 +246,11 @@ pub(crate) fn parse_args(args: Vec<OsString>, help: &str) -> Result<Config, Conf
             "--posix" => config.mode = Some(ScriptMode::Posix),
             "--lisp" => config.mode = Some(ScriptMode::Lisp),
             "--version" => {
-                outln!("{VERSION_STRING}");
+                // slosh's name for slosh (the crates share the version and the build).
+                match VERSION_STRING.strip_prefix("shell ") {
+                    Some(rest) if help == SLOSH_HELP => outln!("slosh {rest}"),
+                    _ => outln!("{VERSION_STRING}"),
+                }
                 return Err(ConfigExit::Done);
             }
             "--help" => {

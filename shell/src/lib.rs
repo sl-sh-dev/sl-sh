@@ -44,17 +44,30 @@ pub mod vars;
 
 pub use error::ShellError;
 
+/// The program's name when argv is empty: "slosh", or "shell" (see config::get_config).
+static PROGRAM: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Name the program, for when argv is empty (I15).
+pub(crate) fn set_program(name: &'static str) {
+    let _ = PROGRAM.set(name);
+}
+
+fn program() -> String {
+    PROGRAM.get().copied().unwrap_or("slosh").to_string()
+}
+
 /// The shell's argv\[0\] as it was started (`$0` of `sh -c` without a name, or of a script
 /// read from stdin): `/bin/sh`, `-sh` ...
 pub fn shell_arg0() -> String {
     std::env::args_os()
         .next()
         .map(|arg0| arg0.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "slosh".to_string())
+        .unwrap_or_else(program)
 }
 
 /// The name to start error messages with, as sh and bash do ("bash: foo: command not found").
-/// This is the file name of the running program (argv\[0\]), or "slosh" if that is not available.
+/// This is the file name of the running program (argv\[0\]), or the program's name if that is
+/// not available.
 pub fn shell_name() -> String {
     std::env::args_os()
         .next()
@@ -63,7 +76,7 @@ pub fn shell_name() -> String {
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
         })
-        .unwrap_or_else(|| "slosh".to_string())
+        .unwrap_or_else(program)
 }
 
 thread_local! {
