@@ -554,3 +554,30 @@ hi $x
 END
 E1
 E
+
+#### a here-document left open in nested $( ) is warned about once (bash)
+printf 'echo $(echo $(cat <<E) )\nbody\nE\n' > s.sh
+$SH s.sh 2>&1
+## skip: dash
+## stdout:
+s.sh: line 1: warning: command substitution: 1 unterminated here-document
+body
+
+#### a delimiter that starts with - is written back so that it reads back the same
+f() {
+  cat << -E
+	E
+x
+-E
+  echo two
+}
+type f | sed 1d > g.sh
+unset -f f
+. ./g.sh
+f
+# (bash writes `<<-E`, which reads back as the other operator.)
+## skip: bash dash
+## stdout:
+	E
+x
+two

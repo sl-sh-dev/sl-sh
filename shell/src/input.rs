@@ -74,6 +74,12 @@ impl StdinInput {
 /// every line (a long command would be quadratic).
 const LINE_BLOCK: usize = 4096;
 
+/// Did reading a script fail because its input was closed (`exec <&-` in a script read from
+/// stdin)?  That is its end, as bash.
+pub fn input_closed(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(nix::libc::EBADF)
+}
+
 impl Read for StdinInput {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {

@@ -180,7 +180,8 @@ pub fn run_input(input: &mut impl ScriptInput, jobs: &mut Jobs, prompts: bool) -
         } else if eof {
             break;
         }
-        if prompts && !eof {
+        // (Not in the middle of a line: a line longer than a read takes more than one.)
+        if prompts && !eof && bytes.is_empty() && (text.is_empty() || text.ends_with('\n')) {
             let kind = if text[at..].trim().is_empty() {
                 crate::startup::PromptKind::Primary
             } else {
@@ -228,6 +229,9 @@ pub fn run_input(input: &mut impl ScriptInput, jobs: &mut Jobs, prompts: bool) -
                 }
                 continue;
             }
+            // Its input was closed (`exec <&-` in a script read from stdin): the end of it,
+            // as bash.
+            Err(err) if crate::input::input_closed(&err) => eof = true,
             Err(err) => {
                 report(format!(
                     "error reading input: {}",

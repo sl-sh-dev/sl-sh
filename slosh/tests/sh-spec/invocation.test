@@ -126,3 +126,22 @@ $SH -i -o ignoreeof </dev/null 2>&1 | grep -c 'Use "exit"'
 ## stdout:
 10
 ## skip: dash
+
+#### a script on stdin that closes stdin ends there, quietly (bash)
+printf 'echo a\nexec <&-\necho b\n' > s.sh
+$SH < s.sh; echo "status $?"
+# (dash goes on to the next line.)
+## skip: dash
+## stdout:
+a
+status 0
+
+#### -i from a file prompts once for a line longer than a read
+{ printf 'echo '; i=0; while [ $i -lt 1000 ]; do printf xxxxxxxxxx; i=$((i+1)); done; printf ' | wc -c\necho done\n'; } > s.sh
+PS1='P1> ' PS2='P2> ' $SH -i < s.sh 2>&1 >/dev/null | grep -o 'P[12]>'
+# (slosh -i reads stdin as its own REPL does.)
+## skip: slosh
+## stdout:
+P1>
+P1>
+P1>

@@ -527,9 +527,11 @@ fn program_heredoc_bodies<'a>(program: &'a Program, out: &mut Vec<&'a Redirect>)
 /// A delimiter for a here-document that no line of its body is: EOF, else EOF1, EOF2...
 fn heredoc_delimiter(redirect: &Redirect) -> Result<String, fmt::Error> {
     let text = heredoc_text(&redirect.target)?;
-    // (Plain characters only: it may be written with quotes or without.)
+    // (Plain characters only: it may be written with quotes or without.  Not a leading -:
+    // `<<-E` would be the other operator.)
     if let Some(delimiter) = &redirect.delimiter
         && !delimiter.is_empty()
+        && !delimiter.starts_with('-')
         && delimiter
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || "_-.+:/@%,=".contains(ch))

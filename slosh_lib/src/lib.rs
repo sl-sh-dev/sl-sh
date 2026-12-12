@@ -1380,6 +1380,9 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             Ok(0) => break,
             Ok(_) => eofs = 0,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            // Its input was closed (`exec <&-` in a script read from stdin): the end of it, as
+            // bash.
+            Err(err) if shell::input::input_closed(&err) => break,
             Err(err) => {
                 eprintln!(
                     "{}: error reading input: {}",

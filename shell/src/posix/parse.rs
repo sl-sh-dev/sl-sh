@@ -554,6 +554,8 @@ struct PendingHereDoc {
     quoted: bool,
     /// The line of its `<<`.
     line: usize,
+    /// An inner $(...) already moved it out (and warned).
+    moved: bool,
 }
 
 struct Parser<'a> {
@@ -1637,6 +1639,7 @@ impl<'a> Parser<'a> {
                 delimiter: text,
                 strip_tabs: op == RedirOp::HereDocTabs,
                 line: self.line(),
+                moved: false,
                 quoted: target
                     .0
                     .iter()
@@ -1914,7 +1917,11 @@ impl<'a> Parser<'a> {
         for heredoc in &mut self.pending {
             if heredoc.depth > self.depth {
                 heredoc.depth = self.depth;
-                unterminated += 1;
+                // (Once, by the innermost $(...), as bash.)
+                if !heredoc.moved {
+                    heredoc.moved = true;
+                    unterminated += 1;
+                }
             }
         }
         if unterminated > 0 {
