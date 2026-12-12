@@ -70,6 +70,15 @@ impl Traps {
         self.listing = Some(all);
     }
 
+    /// This subshell is a background list that ignores sig (SIGINT, SIGQUIT): trap - ignores
+    /// it again, whatever was saved before a trap the shell set.
+    pub(crate) fn ignored_by_list(&mut self, sig: i32) {
+        if let Some((action, kept)) = self.saved.get_mut(&sig) {
+            action.sa_sigaction = libc::SIG_IGN;
+            *kept = true;
+        }
+    }
+
     /// The status exit (return, if return) without one uses: $?, except that one that ends a
     /// trap command uses $? from before the trap ran (POSIX exit, return).
     pub(crate) fn exit_status(&self, last_status: i32, return_depth: Option<usize>) -> i32 {

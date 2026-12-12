@@ -32,14 +32,20 @@ pub struct Config {
     /// Started as `sh` (the program name, also `-sh` for a login shell): POSIX first (see
     /// posix_first).
     pub named_sh: bool,
+    /// slosh's own REPL: interactive whenever stdin is a terminal (see interactive_on_tty).
+    pub repl_on_stdin: bool,
 }
 
 impl Config {
-    /// Will the shell be interactive on a terminal: no -c text or script, and stdin is a
-    /// terminal?
+    /// Will the shell be interactive on a terminal: no -c text or script, stdin is a terminal,
+    /// and so is stderr unless -i says interactive anyway (POSIX, bash; dash looks at stdin
+    /// only, and so does slosh's own REPL, repl_on_stdin)?
     pub fn interactive_on_tty(&self) -> bool {
-        use crate::platform::{Platform, STDIN_FILENO, Sys};
-        self.command.is_none() && self.script.is_none() && Sys::is_tty(STDIN_FILENO)
+        use crate::platform::{Platform, STDERR_FILENO, STDIN_FILENO, Sys};
+        self.command.is_none()
+            && self.script.is_none()
+            && Sys::is_tty(STDIN_FILENO)
+            && (self.interactive || self.repl_on_stdin || Sys::is_tty(STDERR_FILENO))
     }
 
     /// POSIX-first mode: slosh started as `sh`, or with --posix and no script.  No init.slosh:

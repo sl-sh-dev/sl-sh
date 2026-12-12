@@ -11,7 +11,6 @@
 use shell::config::{ScriptMode, get_config};
 use shell::jobs::Jobs;
 use shell::options::Opt;
-use shell::platform::{Platform, STDERR_FILENO, STDIN_FILENO, Sys};
 use shell::posix::Completeness;
 use shell::startup::PromptKind;
 use sl_liner::{
@@ -71,7 +70,7 @@ fn main() {
         jobs.set_reading_stdin(true);
         // Interactive if stdin and stderr are terminals (POSIX, bash; dash looks at stdin
         // only): `shell 2>log` reads the terminal without prompts.
-        if Sys::is_tty(STDIN_FILENO) && Sys::is_tty(STDERR_FILENO) {
+        if config.interactive_on_tty() {
             shell::startup::interactive_tty(&mut jobs);
             shell::startup::read_startup_files(config.login, true, &mut jobs);
             interactive(&mut jobs)

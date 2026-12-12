@@ -68,10 +68,12 @@ design, a limitation, or open.
   print `./foo`). **By design.**
 - `continue 1 2` and `return` outside a function are status 2, as bash.
   **By design.**
-- An expansion error (`${x?}`, `$((1/0))`, `set -u`) or an assignment to a
-  readonly variable is status 2, and a non-interactive shell exits with
-  it, as in dash. bash `--posix` gives 127 at the top and 1 in a subshell.
-  POSIX asks for 1 to 125. **By decision.**
+- An expansion error (`${x?}`, `$((1/0))`, `set -u`) is status 2, and a
+  non-interactive shell exits with it, as in dash. So is an assignment to a
+  readonly variable with no command, before a special built-in, or as a
+  `for` variable. bash `--posix` gives 127 at the top and 1 in a subshell
+  for all of these; POSIX asks for 1 to 125. Other errors that end a
+  script stay 1, as in bash (dash: 2). **By decision.**
 - `printf` with a `*` width or precision out of int's range is an error, as
   bash (dash wraps it). `printf %d "'é"` is the first byte (195), as dash.
   **By design.**

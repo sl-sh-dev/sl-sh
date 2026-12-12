@@ -41,6 +41,9 @@ enum Mode {
     /// A pattern (${x#pattern}): nothing is split, and unquoted expansion results are part of
     /// the pattern.
     Pattern,
+    /// A redirection's target: as Pattern (an interactive shell globs it), and $@ is joined
+    /// with the first IFS character, as $* (dash).
+    Target,
 }
 
 impl<'a> Fields<'a> {
@@ -94,7 +97,7 @@ impl<'a> Fields<'a> {
         match self.mode {
             Mode::Fields => {}
             Mode::Text => return self.quoted(text),
-            Mode::Pattern => return self.unquoted(text),
+            Mode::Pattern | Mode::Target => return self.unquoted(text),
         }
         let ifs = param_value(self.jobs, "IFS").unwrap_or_else(|| " \t\n".to_string());
         if ifs.is_empty() {
@@ -227,7 +230,9 @@ impl<'a> Fields<'a> {
             // "$*" (and $@ where nothing is split): one string, joined with the first IFS
             // character ($@ with a space).
             let sep = match param_value(self.jobs, "IFS") {
-                Some(ifs) if name == "*" => ifs.chars().take(1).collect(),
+                Some(ifs) if name == "*" || self.mode == Mode::Target => {
+                    ifs.chars().take(1).collect()
+                }
                 _ => " ".to_string(),
             };
             self.result(&args.join(&sep), quoted);
@@ -943,22 +948,32 @@ pub(crate) fn expand_target(word: &Word, jobs: &mut Jobs) -> Result<OsString, Er
 
 /// The name, or None for more than one.
 fn expand_target_here(word: &Word, jobs: &mut Jobs) -> Result<Option<OsString>, Error> {
-    // Braces that make more than one word are an error, as in bash.
-    let mut words = brace_expand(word)?;
-    if words.len() != 1 {
-        return Ok(None);
-    }
     // Only an interactive shell globs a redirection's word (POSIX 2.7, as dash and bash), and
     // only to one name.
     let glob = jobs.interactive() && !jobs.option(crate::options::Opt::Noglob);
-    let mut fields = Fields::new(jobs, Mode::Pattern);
-    for piece in words.remove(0) {
-        match piece {
-            Piece::Lit(text) => fields.part(&WordPart::Lit(text), false)?,
-            Piece::Part(part) => fields.part(part, false)?,
+    let words = brace_expand(word)?;
+    let several = words.len() > 1;
+    let mut found = None;
+    for pieces in words {
+        let mut fields = Fields::new(jobs, Mode::Target);
+        for piece in pieces {
+            match piece {
+                Piece::Lit(text) => fields.part(&WordPart::Lit(text), false)?,
+                Piece::Part(part) => fields.part(part, false)?,
+            }
         }
+        // A word from braces that expands to nothing is dropped, as among a command's words
+        // (`> {a,}` is `> a`, as in bash).
+        if several && fields.current.is_none() {
+            continue;
+        }
+        // Braces that make more than one word are an error, as in bash.
+        if found.is_some() {
+            return Ok(None);
+        }
+        found = Some(fields.finish_text());
     }
-    let (text, pattern) = fields.finish_text();
+    let (text, pattern) = found.unwrap_or_default();
     if glob && crate::glob::has_special(&pattern) {
         let mut matches = crate::glob::glob_paths(&pattern);
         match matches.len() {

@@ -166,3 +166,21 @@ echo "again $?"
 ## stdout:
 first 4
 again 127
+
+#### wait looks up each operand in turn: a repeated job spec, a repeated pid (bash)
+sh -c 'exit 3' &
+wait %1 99999 %1 2>/dev/null
+echo "spec again $?"
+sh -c 'exit 4' &
+p=$!
+wait $p $p 2>/dev/null
+echo "pid again $?"
+sh -c 'exit 6' &
+p=$!
+wait %1 $p
+echo "spec then pid $?"
+## skip: dash
+## stdout:
+spec again 3
+pid again 127
+spec then pid 6

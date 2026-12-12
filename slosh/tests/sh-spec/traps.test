@@ -360,3 +360,9 @@ wait
 ## stdout:
 trapped
 alive
+
+#### trap - in a background list ignores SIGINT also after the shell's trap '' INT
+trap '' INT
+{ trap - INT; sh -c 'kill -INT $PPID'; echo "survived"; } &
+wait
+## stdout: survived

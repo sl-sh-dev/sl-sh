@@ -778,7 +778,7 @@ fn run_background(and_or: &AndOr, jobs: &mut Jobs) -> i32 {
         let job_control = job.interactive();
         let started = fork(&mut job, jobs, &and_or_text(and_or), &[], |jobs| {
             if !job_control {
-                background_child_setup(true);
+                background_child_setup(true, jobs);
             }
             // The child exits after it: its last command can replace it.
             run_and_or(and_or, jobs, true)
@@ -883,7 +883,7 @@ fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> Resul
         let keep: Vec<RawFd> = ends.iter().flatten().map(|(fd, _)| *fd).collect();
         let result = fork(job, jobs, &job_name(command), &keep, |jobs| {
             if unattached {
-                background_child_setup(i == 0 && ends[0].is_none());
+                background_child_setup(i == 0 && ends[0].is_none(), jobs);
             }
             for (fd, target) in ends.iter().flatten() {
                 let _ = fds::put_raw_on(*fd, *target, true);
@@ -900,11 +900,17 @@ fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> Resul
 /// In a child started in the background without job control: as sh does, ignore SIGINT and
 /// SIGQUIT (they are for the foreground job, which shares the process group) and (if stdin)
 /// read from /dev/null.
-fn background_child_setup(stdin: bool) {
+fn background_child_setup(stdin: bool, jobs: &mut Jobs) {
     // Kept ignored in the commands it runs too (a subshell forks again), and after `trap -`
-    // (bash and dash; a trap can still catch them, as in bash).
-    crate::signals::keep_ignored(nix::sys::signal::Signal::SIGINT);
-    crate::signals::keep_ignored(nix::sys::signal::Signal::SIGQUIT);
+    // (bash and dash; a trap can still catch them, as in bash), also when the shell had
+    // `trap '' INT` (what trap - would put back was saved before that).
+    for sig in [
+        nix::sys::signal::Signal::SIGINT,
+        nix::sys::signal::Signal::SIGQUIT,
+    ] {
+        crate::signals::keep_ignored(sig);
+        jobs.traps().ignored_by_list(sig as i32);
+    }
     if stdin {
         fds::stdin_from_null();
     }
@@ -1157,9 +1163,11 @@ fn exec_builtin(
             builtins::set_exported(jobs, assign.name.clone().into(), value.into())
         };
         if set != 0 {
-            // exec is a special built-in: an assignment error stops it (and ends a script).
+            // exec is a special built-in: an assignment error stops it (and ends a script),
+            // with status 2 (see assign_only).
             if !after_command {
                 jobs.set_jump(Some(Jump::Abort));
+                return 2;
             }
             return 1;
         }
@@ -1230,6 +1238,7 @@ fn run_in_child(command: &Command, jobs: &mut Jobs) -> i32 {
                     if !jobs.check_stack("(") {
                         return 1;
                     }
+                    jobs.enter_parens();
                     run_list_tail(program, jobs, true)
                 }
                 CommandKind::Group(program) => {
@@ -1402,7 +1411,8 @@ fn run_for(
         }
         Some(run_list(body, jobs))
     });
-    Ok(if failed { 1 } else { status })
+    // (Status 2, as assign_only's.)
+    Ok(if failed { 2 } else { status })
 }
 
 /// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
@@ -1734,7 +1744,9 @@ fn run_builtin_here(
             };
             if set != 0 {
                 assign_failed = true;
-                return Ok(1);
+                // Before a special built-in, 2, as assign_only's (dash; bash --posix 127).  A
+                // regular one's is 1, as bash (dash: 2).
+                return Ok(if special { 2 } else { 1 });
             }
         }
         // Ctrl-C in a $(...) of an assignment stops the command, as in sh.

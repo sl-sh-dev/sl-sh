@@ -2,7 +2,7 @@
 
 use super::{builtin_error, builtin_warning};
 use crate::jobs::{JobStatus, Jobs};
-use crate::platform::{Platform, Sys};
+use crate::platform::{Pid, Platform, Sys};
 use nix::libc;
 use std::ffi::OsString;
 
@@ -161,89 +161,116 @@ pub(super) fn jobs_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 pub(super) fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     jobs.update_jobs();
     let args = lossy_args(args);
-    let mut status = 0;
-    // (A job number, or a status: of a pid whose job already left the list, 127 for an unknown
-    // one, 1 for one that isn't a pid.  The last operand's is wait's, as in POSIX and bash.)
-    let mut targets: Vec<Result<u32, i32>> = Vec::new();
     if args.is_empty() {
-        targets = jobs.job_table().own_ids().into_iter().map(Ok).collect();
+        for id in jobs.job_table().own_ids() {
+            if let Err(status) = wait_for(id, jobs) {
+                return status;
+            }
+        }
+        return 0;
     }
+    // The last operand's status is wait's (POSIX, bash).  Each operand is looked up when its
+    // turn comes, after the waits before it, as in bash: a job waited for by pid is gone
+    // (`wait $p $p` is 127), one waited for by a job spec is found again, by the spec or a pid
+    // (`wait %1 %1`, `wait %1 $p`).
+    let mut status = 0;
+    let mut by_spec: Vec<(&str, Vec<Pid>, i32)> = Vec::new();
     for arg in &args {
-        let target = if arg.starts_with('%') {
-            jobs.job_table()
-                .find_own(arg)
-                .map(Ok)
-                .map_err(|err| (err, 127))
+        let id = if arg.starts_with('%') {
+            match jobs.job_table().find_own(arg) {
+                Ok(id) => id,
+                Err(err) => {
+                    status = match by_spec.iter().find(|(spec, _, _)| spec == arg) {
+                        Some(&(_, _, again)) => again,
+                        None => {
+                            builtin_error("wait", err);
+                            127
+                        }
+                    };
+                    continue;
+                }
+            }
         } else {
-            match arg.parse::<i32>() {
-                Ok(pid) => {
-                    let pid = Sys::pid_from_raw(pid);
-                    let table = jobs.job_table_mut();
-                    match table.job_for_pid(pid) {
-                        Some(id) => Ok(Ok(id)),
-                        None => table.take_finished_status(pid).map(Err).ok_or_else(|| {
-                            (format!("pid {pid} is not a child of this shell"), 127)
-                        }),
-                    }
-                }
+            let Ok(pid) = arg.parse::<i32>() else {
                 // Not a pid at all: 1, as bash (127 is for a pid it doesn't know).
-                Err(_) => Err((format!("`{arg}': not a pid or valid job spec"), 1)),
-            }
-        };
-        match target {
-            Ok(target) => targets.push(target),
-            Err((err, code)) => {
-                builtin_error("wait", err);
-                targets.push(Err(code));
-            }
-        }
-    }
-    for target in targets {
-        let id = match target {
-            Ok(id) => id,
-            Err(finished) => {
-                status = finished;
+                builtin_error("wait", format!("`{arg}': not a pid or valid job spec"));
+                status = 1;
                 continue;
-            }
-        };
-        let Some(mut job) = jobs.take_job(id) else {
-            continue;
-        };
-        if job.all_finished() {
-            status = job.exit_status();
-            continue;
-        }
-        if job.status() == JobStatus::Stopped {
-            // It would never end (until continued): don't wait, as bash.  (Its stop was
-            // already reported, so waitpid wouldn't see it again.)
-            builtin_warning("wait", format!("job {id} stopped"));
-            status = 128 + job.stop_signal();
-            jobs.push_job(job);
-            continue;
-        }
-        match Sys::wait_job_interruptible(&mut job) {
-            Some(job_status) => {
-                status = job_status;
-                if job.status() == JobStatus::Stopped {
-                    jobs.push_job(job);
-                }
-            }
-            None => {
-                jobs.push_job(job);
-                // A trapped signal: wait returns 128 plus it, and its trap runs (after wait).
-                if let Some(sig) = crate::signals::pending_trap()
-                    && sig != libc::SIGINT
+            };
+            let pid = Sys::pid_from_raw(pid);
+            let table = jobs.job_table_mut();
+            match table.job_for_pid(pid) {
+                Some(id) => id,
+                None if let Some(&(_, _, again)) =
+                    by_spec.iter().find(|(_, pids, _)| pids.contains(&pid)) =>
                 {
-                    return 128 + sig;
+                    status = again;
+                    continue;
                 }
-                // Interrupted (SIGINT); the job keeps running, and the shell stops what it
-                // is running (a loop, the rest of the line).
-                crate::signals::note_interrupt();
-                return 130;
+                None => {
+                    // A pid whose job already left the list keeps its status for one wait.
+                    status = table.take_finished_status(pid).unwrap_or_else(|| {
+                        builtin_error("wait", format!("pid {pid} is not a child of this shell"));
+                        127
+                    });
+                    continue;
+                }
             }
+        };
+        let pids: Vec<Pid> = jobs
+            .job_table()
+            .get(id)
+            .map(|job| job.pids().iter().map(|proc| proc.pid()).collect())
+            .unwrap_or_default();
+        match wait_for(id, jobs) {
+            Ok(job_status) => status = job_status,
+            Err(interrupted) => return interrupted,
+        }
+        if arg.starts_with('%') {
+            by_spec.push((arg, pids, status));
         }
     }
-    if args.is_empty() { 0 } else { status }
+    status
+}
+
+/// Wait for job id (for the wait built-in): Ok with its status, or Err with wait's status if a
+/// signal interrupted it.
+fn wait_for(id: u32, jobs: &mut Jobs) -> Result<i32, i32> {
+    let Some(mut job) = jobs.take_job(id) else {
+        return Ok(0);
+    };
+    if job.all_finished() {
+        return Ok(job.exit_status());
+    }
+    if job.status() == JobStatus::Stopped {
+        // It would never end (until continued): don't wait, as bash.  (Its stop was already
+        // reported, so waitpid wouldn't see it again.)
+        builtin_warning("wait", format!("job {id} stopped"));
+        let status = 128 + job.stop_signal();
+        jobs.push_job(job);
+        return Ok(status);
+    }
+    match Sys::wait_job_interruptible(&mut job) {
+        Some(status) => {
+            if job.status() == JobStatus::Stopped {
+                jobs.push_job(job);
+            }
+            Ok(status)
+        }
+        None => {
+            jobs.push_job(job);
+            // A trapped signal: wait returns 128 plus it, and its trap runs (after wait).
+            if let Some(sig) = crate::signals::pending_trap()
+                && sig != libc::SIGINT
+            {
+                return Err(128 + sig);
+            }
+            // Interrupted (SIGINT); the job keeps running, and the shell stops what it is
+            // running (a loop, the rest of the line).
+            crate::signals::note_interrupt();
+            Err(130)
+        }
+    }
 }
 
 /// Print the signal names for `kill -l`, as bash does (` 1) SIGHUP` in columns).

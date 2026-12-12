@@ -469,3 +469,41 @@ two
 three
 x
 four
+
+#### |& and ;& are single tokens: not | or ; then &>file (bash)
+$SH -c 'echo a |&>o cat' 2>/dev/null
+echo "pipe $?"
+$SH -c 'echo a;&>o echo b' 2>/dev/null
+echo "semi $?"
+[ -e o ] || echo "no file"
+# bash has |& (stdout and stderr into the pipe); dash has neither.
+## skip: bash dash
+## stdout:
+pipe 2
+semi 2
+no file
+
+#### a brace word that expands to nothing is dropped from a target, as in bash
+echo one > {a,}
+cat a
+e=
+echo two > {$e,b}
+cat b
+## skip: dash
+## stdout:
+one
+two
+
+#### $@ and $* in a target are joined with the first IFS character (dash, bash)
+set -- a b
+IFS=:
+echo one > $@
+echo two > "$@"
+IFS=
+echo three > $*
+cat a:b ab
+# bash joins $* with a space when IFS is empty.
+## skip: bash
+## stdout:
+two
+three

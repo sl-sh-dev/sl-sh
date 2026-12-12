@@ -125,23 +125,25 @@ pub(crate) fn shell_level(change: i64) -> i64 {
 }
 
 /// A program is about to replace the shell: it is a level lower, as bash counts it.  `tail`:
-/// the last command of the shell's text (-c, a subshell, `$(...)`), which bash counts even in
-/// a subshell; otherwise the exec built-in, which it counts only in the shell itself.  The old
-/// $SHLVL, to put back with restore_level if the exec fails.
-pub(crate) fn leave_level(jobs: &Jobs, tail: bool) -> Option<std::ffi::OsString> {
-    let name = OsStr::new("SHLVL");
-    if !tail && Sys::getpid() != jobs.shell_pid() || !vars::is_exported(name) {
+/// the last command of the shell's text (-c, a subshell, `$(...)`), which bash counts
+/// anywhere; otherwise the exec built-in, which it counts except in a `( )` subshell.  SHLVL is
+/// set and exported even if it was unset (bash).  What it was, to put back with restore_level
+/// if the exec fails.
+pub(crate) fn leave_level(jobs: &Jobs, tail: bool) -> Option<Option<vars::Var>> {
+    if !tail && jobs.in_parens() {
         return None;
     }
-    let old = vars::get(name)?;
+    let name = OsStr::new("SHLVL");
+    let old = vars::var(name);
+    // (A readonly SHLVL stays as it is.)
     let _ = vars::set(name, shell_level(-1).to_string().into(), true);
     Some(old)
 }
 
 /// The exec failed: $SHLVL as it was (see leave_level).
-pub(crate) fn restore_level(old: Option<std::ffi::OsString>) {
+pub(crate) fn restore_level(old: Option<Option<vars::Var>>) {
     if let Some(old) = old {
-        let _ = vars::set(OsStr::new("SHLVL"), old, true);
+        vars::put(OsStr::new("SHLVL"), old);
     }
 }
 

@@ -592,3 +592,29 @@ arith 2
 nounset 2
 readonly 2
 target 2
+
+#### an assignment error before a special built-in or in for is status 2 too
+$SH -c 'readonly r=1; r=2 :; echo after' 2>/dev/null
+echo "special $?"
+$SH -c 'readonly r=1; for r in 1; do :; done; echo after' 2>/dev/null
+echo "for $?"
+$SH -c 'readonly r=1; r=2 true; echo after' 2>/dev/null
+echo "regular $?"
+# bash --posix: 127, 127 and 1; dash: 2 for the regular built-in too.
+## skip: bash dash
+## stdout:
+special 2
+for 2
+regular 1
+
+#### exec lowers SHLVL except in a ( ) subshell, and sets it even if unset (bash)
+SHLVL=3 $SH -c 'exec env | grep "^SHLVL="'
+SHLVL=3 $SH -c 'x=$(exec env); echo "$x" | grep "^SHLVL="'
+SHLVL=3 $SH -c '(exec env) | grep "^SHLVL="'
+SHLVL=3 $SH -c 'unset SHLVL; exec env' | grep '^SHLVL='
+## skip: dash
+## stdout:
+SHLVL=3
+SHLVL=3
+SHLVL=4
+SHLVL=0

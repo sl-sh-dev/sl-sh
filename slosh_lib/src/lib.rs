@@ -50,7 +50,7 @@ use crate::shell_builtins::add_shell_builtins;
 use debug::*;
 use shell::builtins::expand_tilde;
 use shell::config::{ScriptMode, get_config};
-use shell::platform::{Platform, STDERR_FILENO, STDIN_FILENO, Sys};
+use shell::platform::{Platform, STDIN_FILENO, Sys};
 use sl_compiler::load_eval::{
     BUILTINS, COLORS_LISP_NAME, CORE_LISP_NAME, SLSHRC, SLSHRC_NAME, add_load_builtins,
     load_internal,
@@ -654,7 +654,10 @@ pub fn run(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
 pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
     shell::signals::save_startup_signals();
     let mut status = 0;
-    if let Some(config) = get_config(shell::config::SLOSH_HELP) {
+    if let Some(mut config) = get_config(shell::config::SLOSH_HELP) {
+        // slosh's own REPL is interactive whenever stdin is a terminal; POSIX first, stderr
+        // must be one too, as for sh (Config::interactive_on_tty).
+        config.repl_on_stdin = !config.posix_first();
         SHELL_ENV.with(|jobs| shell::startup::init(&config, &mut jobs.borrow_mut()));
         ENV.with(|renv| {
             let mut env = renv.borrow_mut();
@@ -696,9 +699,8 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             if mode != Some(ScriptMode::Posix) {
                 load_core_slosh();
             }
-            // POSIX first, interactive only if stderr is a terminal too (POSIX, bash; see the
-            // shell binary).  slosh's own REPL looks at stdin.
-            if Sys::is_tty(STDIN_FILENO) && (!posix_first || Sys::is_tty(STDERR_FILENO)) {
+            // (POSIX first, stderr must be a terminal too: see Config::interactive_on_tty.)
+            if config.interactive_on_tty() {
                 if posix_first {
                     // Interactive on the terminal before .profile and $ENV run (as sh).
                     SHELL_ENV.with(|jobs| {

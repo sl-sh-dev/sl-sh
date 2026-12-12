@@ -864,6 +864,8 @@ impl<'a> Parser<'a> {
                     true
                 }
                 Some(';') if ends.contains(&";;") && self.case_arm_end() => false,
+                // `;&` is one token in bash (a case fall-through), not `;` then `&>file`.
+                Some(';') if self.peek_at(1) == Some('&') => return Err(syntax_near(";&")),
                 Some(';') if self.peek_at(1) != Some(';') => {
                     self.bump();
                     false
@@ -925,6 +927,11 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_blanks();
             if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
+                // `|&` is one token in bash (stdout and stderr into the pipe), which this shell
+                // doesn't have: not `|` then `&>file`.
+                if self.peek_at(1) == Some('&') {
+                    return Err(syntax_near("|&"));
+                }
                 self.bump();
                 self.linebreak_aliases()?;
                 // Only a pipeline starts with `!`, not a command in one.

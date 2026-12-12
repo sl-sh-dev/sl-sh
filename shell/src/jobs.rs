@@ -65,6 +65,8 @@ pub struct Jobs {
     aborted: bool,
     /// The command about to run is the last thing this shell does (see take_exec_tail).
     exec_tail: bool,
+    /// This is a `( )` subshell, or in one (see startup::leave_level).
+    in_parens: bool,
     /// The options set (`set -e`, ...).
     options: Options,
     /// How many command substitutions this process is in (for set -x's prefix).
@@ -146,6 +148,7 @@ impl Jobs {
             getopts: (1, 0),
             aborted: false,
             exec_tail: false,
+            in_parens: false,
             options: Options::default(),
             substitutions: 0,
             errexit_ignored: 0,
@@ -378,6 +381,16 @@ impl Jobs {
     /// forked (as dash and bash).
     pub(crate) fn set_exec_tail(&mut self, tail: bool) {
         self.exec_tail = tail;
+    }
+
+    /// This child runs a `( )` subshell's list (see startup::leave_level).
+    pub(crate) fn enter_parens(&mut self) {
+        self.in_parens = true;
+    }
+
+    /// Is this a `( )` subshell, or in one?
+    pub(crate) fn in_parens(&self) -> bool {
+        self.in_parens
     }
 
     /// Was the command about to run marked the last (set_exec_tail)?  Clears it, so what that
