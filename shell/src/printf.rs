@@ -1,7 +1,6 @@
 //! The `echo` and `printf` built-ins, as dash has them (POSIX printf; XSI echo).
 
 use std::ffi::{CString, OsString};
-use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
 use nix::libc;
@@ -28,32 +27,13 @@ pub(crate) fn echo(args: &[OsString]) -> i32 {
     if newline && !stopped {
         out.push(b'\n');
     }
-    write_out("echo", &out)
+    write_out(&out)
 }
 
-/// Write bytes to standard output (fd 1 itself: Rust's stdout takes a closed fd 1 as
-/// success).  1, after saying so, if that fails (not for a closed pipe).
-fn write_out(name: &str, bytes: &[u8]) -> i32 {
-    let _ = std::io::stdout().flush();
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        // Safety: rest is a valid buffer of rest.len() bytes.
-        let written = unsafe { libc::write(1, rest.as_ptr().cast(), rest.len()) };
-        if written < 0 {
-            let err = std::io::Error::last_os_error();
-            match err.kind() {
-                std::io::ErrorKind::Interrupted => continue,
-                std::io::ErrorKind::BrokenPipe => return 1,
-                _ => {
-                    let reason = crate::error_reason(&err);
-                    crate::builtins::builtin_error(name, format!("write error: {reason}"));
-                    return 1;
-                }
-            }
-        }
-        rest = &rest[written as usize..];
-    }
-    0
+/// Write bytes to standard output (see write_stdout): 1 if that fails (run_builtin says why).
+fn write_out(bytes: &[u8]) -> i32 {
+    crate::write_stdout(bytes);
+    if crate::write_failed() { 1 } else { 0 }
 }
 
 /// Do the backslash escapes of text (echo's, or printf's %b with zero_octal; else a printf
@@ -144,7 +124,7 @@ pub(crate) fn printf(args: &[OsString]) -> i32 {
             Ok(true) => break,
             Ok(false) => {}
             Err(err) => {
-                let _ = write_out("printf", &out);
+                let _ = write_out(&out);
                 crate::builtins::builtin_error("printf", err);
                 return 2;
             }
@@ -154,7 +134,7 @@ pub(crate) fn printf(args: &[OsString]) -> i32 {
             break;
         }
     }
-    let status = write_out("printf", &out);
+    let status = write_out(&out);
     if status != 0 { status } else { operands.status }
 }
 

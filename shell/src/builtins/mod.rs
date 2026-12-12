@@ -134,7 +134,11 @@ pub(crate) fn run_builtin(argv: &[OsString], jobs: &mut Jobs) -> Option<i32> {
     // for a pipe with no reader (where SIGPIPE isn't the default, as in Lisp).
     Some(match crate::take_write_error() {
         Some(err) => {
-            if err.kind() != io::ErrorKind::BrokenPipe {
+            // (Nor for a write that waited and was given up on Ctrl-C.)
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::Interrupted
+            ) {
                 let reason = crate::error_reason(&err);
                 // (Not an error that ends a script from a special built-in, as bash.)
                 builtin_warning(&name, format!("write error: {reason}"));

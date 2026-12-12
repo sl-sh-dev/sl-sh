@@ -639,6 +639,12 @@ pub fn pending_trap() -> Option<i32> {
     (mask != 0).then(|| lowest(mask))
 }
 
+/// Has a Ctrl-C come that hasn't been acted on: SIGINT to an interactive shell, or a trapped
+/// SIGINT whose trap hasn't run?
+pub(crate) fn ctrl_c_pending() -> bool {
+    sigint_pending() || PENDING.load(Ordering::Relaxed) & bit(libc::SIGINT) != 0
+}
+
 /// pending_trap, but not sig.
 pub(crate) fn pending_trap_but(sig: i32) -> Option<i32> {
     let mask = PENDING.load(Ordering::Relaxed) & !RUNNING.load(Ordering::Relaxed) & !bit(sig);

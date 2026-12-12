@@ -119,7 +119,9 @@ pub(crate) fn write_stdout(bytes: &[u8]) {
         let written = unsafe { nix::libc::write(1, rest.as_ptr().cast(), rest.len()) };
         if written < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
+            // A write that waits (a full pipe nobody reads) gives up on Ctrl-C (L23); another
+            // signal's trap waits for it, so that no output is lost.
+            if err.kind() == std::io::ErrorKind::Interrupted && !crate::signals::ctrl_c_pending() {
                 continue;
             }
             WRITE_ERROR.with(|error| {
@@ -129,6 +131,11 @@ pub(crate) fn write_stdout(bytes: &[u8]) {
         }
         rest = &rest[written as usize..];
     }
+}
+
+/// Has a write to stdout failed since take_write_error (see write_stdout)?
+pub(crate) fn write_failed() -> bool {
+    WRITE_ERROR.with(|error| error.borrow().is_some())
 }
 
 /// The write to stdout that failed since the last call, if one did (see write_stdout).

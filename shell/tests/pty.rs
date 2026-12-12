@@ -283,6 +283,21 @@ fn the_stopped_job_is_current() {
     term.wait_exit();
 }
 
+/// L23: Ctrl-C stops a built-in that waits to write to a full pipe (a FIFO nobody reads, open
+/// for reading and writing so the open doesn't wait).
+#[test]
+fn ctrl_c_stops_a_builtin_blocked_writing() {
+    let mut term = Term::shell("l23");
+    term.send("mkfifo f; exec 7<>f\r");
+    term.sync();
+    term.send("while :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done >&7\r");
+    term.pause(Duration::from_millis(500));
+    term.send("\x03");
+    term.sync();
+    term.send("exit\r");
+    term.wait_exit();
+}
+
 /// The line editor's terminal fds are out of the way of the ones a user opens at the prompt.
 #[test]
 #[ignore = "needs sl-console 31a7bd4 or later (cargo update -p sl-console once it is pushed)"]
