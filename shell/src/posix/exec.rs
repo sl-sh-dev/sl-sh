@@ -370,6 +370,8 @@ fn parse_window_to(
             Err(ParseError::Incomplete) if end < rest.len() => want = end * 2,
             Err(ParseError::Incomplete) if !eof => return Ok(None),
             Err(ParseError::Incomplete) => return Err((ParseError::Incomplete, end)),
+            // (The text ended in a quote: nothing after it is read, as for Incomplete.)
+            Err(err) if ending.at_end() => return Err((err, end)),
             Err(err) => {
                 // parse_first noted the error's line.
                 let lines = crate::lineno().saturating_sub(line);

@@ -151,6 +151,9 @@ pub(crate) struct Redirect {
     pub(crate) fd: Option<i32>,
     pub(crate) op: RedirOp,
     pub(crate) target: Word,
+    /// A here-document's delimiter, as the script wrote it (without quotes): written back
+    /// unless a line of the body (as it is written back) is that.
+    pub(crate) delimiter: Option<Box<str>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,15 +451,10 @@ impl Display for Redirect {
             // The body is not part of the command line (see function_text).  A body that is
             // all quoted text came from a quoted delimiter.
             RedirOp::HereDoc | RedirOp::HereDocTabs if heredoc_quoted(&self.target) => {
-                write!(
-                    f,
-                    "{}'{}'",
-                    self.op.text(),
-                    heredoc_delimiter(&self.target)?
-                )
+                write!(f, "{}'{}'", self.op.text(), heredoc_delimiter(self)?)
             }
             RedirOp::HereDoc | RedirOp::HereDocTabs => {
-                write!(f, "{}{}", self.op.text(), heredoc_delimiter(&self.target)?)
+                write!(f, "{}{}", self.op.text(), heredoc_delimiter(self)?)
             }
             _ => write!(f, "{}{}", self.op.text(), self.target),
         }
@@ -513,7 +511,7 @@ impl Display for InDquotes<'_> {
 }
 
 /// The here-document bodies of a program's commands, in order (see heredoc_bodies).
-fn program_heredoc_bodies<'a>(program: &'a Program, out: &mut Vec<&'a Word>) -> fmt::Result {
+fn program_heredoc_bodies<'a>(program: &'a Program, out: &mut Vec<&'a Redirect>) -> fmt::Result {
     for item in &program.0 {
         let pipelines =
             std::iter::once(&item.and_or.first).chain(item.and_or.rest.iter().map(|(_, p)| p));
@@ -527,8 +525,18 @@ fn program_heredoc_bodies<'a>(program: &'a Program, out: &mut Vec<&'a Word>) -> 
 }
 
 /// A delimiter for a here-document that no line of its body is: EOF, else EOF1, EOF2...
-fn heredoc_delimiter(body: &Word) -> Result<String, fmt::Error> {
-    let text = heredoc_text(body)?;
+fn heredoc_delimiter(redirect: &Redirect) -> Result<String, fmt::Error> {
+    let text = heredoc_text(&redirect.target)?;
+    // (Plain characters only: it may be written with quotes or without.)
+    if let Some(delimiter) = &redirect.delimiter
+        && !delimiter.is_empty()
+        && delimiter
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_-.+:/@%,=".contains(ch))
+        && !text.lines().any(|line| line == &**delimiter)
+    {
+        return Ok(delimiter.to_string());
+    }
     let mut delimiter = "EOF".to_string();
     let mut n = 0;
     while text.lines().any(|line| line == delimiter) {
@@ -540,22 +548,22 @@ fn heredoc_delimiter(body: &Word) -> Result<String, fmt::Error> {
 
 /// The lines that follow a command line with these here-documents: each body and its
 /// delimiter (each line after a newline).
-fn heredoc_lines(bodies: &[&Word]) -> Result<String, fmt::Error> {
+fn heredoc_lines(heredocs: &[&Redirect]) -> Result<String, fmt::Error> {
     let mut text = String::new();
-    for body in bodies {
+    for heredoc in heredocs {
         text.push('\n');
-        text.push_str(&heredoc_text(body)?);
+        text.push_str(&heredoc_text(&heredoc.target)?);
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&heredoc_delimiter(body)?);
+        text.push_str(&heredoc_delimiter(heredoc)?);
     }
     Ok(text)
 }
 
 /// The here-document bodies of a command, in the order Display writes their `<<` (inner
 /// commands before the command's own redirections).  Those inside `$(...)` are left out.
-fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) -> fmt::Result {
+fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Redirect>) -> fmt::Result {
     if crate::stack::low() {
         return Err(fmt::Error);
     }
@@ -590,7 +598,7 @@ fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) -> fmt::Res
     }
     for redirect in &command.redirects {
         if matches!(redirect.op, RedirOp::HereDoc | RedirOp::HereDocTabs) {
-            out.push(&redirect.target);
+            out.push(redirect);
         }
     }
     Ok(())
@@ -839,6 +847,8 @@ mod tests {
         command.line = 0;
         for redirect in &mut command.redirects {
             normal_word(&mut redirect.target, false);
+            // (How a here-document's delimiter is written doesn't change what it does.)
+            redirect.delimiter = None;
         }
         match &mut command.kind {
             CommandKind::Simple { assigns, words } => {

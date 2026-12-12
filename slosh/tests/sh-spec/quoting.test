@@ -193,3 +193,9 @@ printf "echo \`echo 'a\\\\\nb'\`\n" > b.sh
 $SH b.sh
 ## stdout: ab
 
+
+#### $'...' strings next to each other make their bytes one string (bash)
+echo $'\xe2'$'\x9c\x93' $'a\0b'$'c'd
+# (This dash has no $'...'.)
+## skip: dash
+## stdout: ✓ acd

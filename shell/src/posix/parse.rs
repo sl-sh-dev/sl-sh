@@ -52,6 +52,8 @@ pub fn parse_ending(text: &str, aliases: Aliases) -> (Result<Program>, Ending) {
 pub struct Ending {
     wait: Option<Wait>,
     mark: Option<Mark>,
+    /// The text, all there is, ended in a quote or ${...}: the syntax error is that.
+    at_end: bool,
 }
 
 impl Ending {
@@ -59,6 +61,12 @@ impl Ending {
     /// incomplete (see Wait).
     pub fn wait(self) -> Option<Wait> {
         self.wait
+    }
+
+    /// Was the parse's syntax error that the text (all there is) ended too soon?  Nothing
+    /// after it can be read past, as for an Incomplete parse of all the text.
+    pub(crate) fn at_end(&self) -> bool {
+        self.at_end
     }
 }
 
@@ -299,7 +307,10 @@ fn parse_after_boundary(
 /// (see Wait) and where (see LineByLine).
 fn note_end<T>(parser: &Parser, result: &Result<T>) -> Ending {
     if !matches!(result, Err(ParseError::Incomplete)) {
-        return Ending::default();
+        return Ending {
+            at_end: matches!(result, Err(ParseError::Syntax(_))) && parser.eof_line.get().is_some(),
+            ..Ending::default()
+        };
     }
     let mut wait = parser.wait.take();
     if wait.is_none() && !parser.whole && !parser.arith_fell_back && parser.src.continued_at_end() {
@@ -317,7 +328,11 @@ fn note_end<T>(parser: &Parser, result: &Result<T>) -> Ending {
                 Boundary::After { nested, .. } => level == usize::from(nested),
             },
     });
-    Ending { wait, mark }
+    Ending {
+        wait,
+        mark,
+        at_end: false,
+    }
 }
 
 /// Why a parse ran out of text, when what comes next can be checked a line at a time: until a
@@ -420,11 +435,14 @@ pub fn parse_at(text: &str, aliases: Aliases, first_line: usize) -> Result<Progr
 }
 
 /// Print the warnings of a parse that is run (not one that only checks if text is complete, or
-/// is done again with more text).
-fn print_warnings(warnings: Vec<String>) {
-    for warning in warnings {
+/// is done again with more text), each with its line.
+fn print_warnings(warnings: Vec<(usize, String)>) {
+    let line = crate::lineno();
+    for (at, warning) in warnings {
+        crate::set_lineno(at);
         errln!("{}: warning: {warning}", crate::msg_prefix());
     }
+    crate::set_lineno(line);
 }
 
 /// parse_at for the first command line of text only (the and-or lists up to a newline, and the
@@ -481,7 +499,7 @@ fn parse_lines(
     aliases: Aliases,
     first_line: usize,
     whole: bool,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<(usize, String)>,
 ) -> (Result<Program>, usize, Ending) {
     let mut parser = Parser::new(text, aliases, first_line);
     parser.whole = whole;
@@ -534,6 +552,8 @@ struct PendingHereDoc {
     delimiter: String,
     strip_tabs: bool,
     quoted: bool,
+    /// The line of its `<<`.
+    line: usize,
 }
 
 struct Parser<'a> {
@@ -554,7 +574,8 @@ struct Parser<'a> {
     /// Parse only the first command line (see parse_first).
     one_line: bool,
     /// Warnings to print if what was parsed runs (see print_warnings).
-    warnings: Vec<String>,
+    /// Warnings, and their lines (see print_warnings).
+    warnings: Vec<(usize, String)>,
     /// Was the nesting limit hit?  The error then stands: reading the text another way (see
     /// try_arith) would only hit it again, once more for every level.
     too_deep: bool,
@@ -587,6 +608,9 @@ struct Parser<'a> {
     /// What the parse waits for, if it ran out of text in a way that can be checked a line at
     /// a time (see Ending).
     wait: std::cell::RefCell<Option<Wait>>,
+    /// The text (all there is) ended in a quote or ${...}: the line it opened on, where the
+    /// error is (see error_line).
+    eof_line: std::cell::Cell<Option<usize>>,
     /// How many $(...) the parser is inside.
     depth: usize,
     /// Parsing the value of an assignment (x=...): in ${x-word} there, a ~ after a : is expanded
@@ -649,6 +673,7 @@ impl<'a> Parser<'a> {
             scratch_words: Vec::new(),
             plain_at: std::cell::Cell::new(None),
             wait: std::cell::RefCell::new(None),
+            eof_line: std::cell::Cell::new(None),
             depth: 0,
             assign_value: false,
         }
@@ -764,6 +789,7 @@ impl<'a> Parser<'a> {
     fn error_line<T>(&self, result: &Result<T>) -> usize {
         match result {
             Err(ParseError::Incomplete) => self.line_at(self.src.script().len()),
+            Err(ParseError::Syntax(_)) if let Some(line) = self.eof_line.get() => line,
             _ => self.line(),
         }
     }
@@ -1599,14 +1625,18 @@ impl<'a> Parser<'a> {
             return Err(syntax_near(&self.token()));
         }
         let target = self.word(false)?;
+        let mut delimiter = None;
         let target = if matches!(op, RedirOp::HereDoc | RedirOp::HereDocTabs) {
             let id = self.bodies.len();
             self.bodies.push(None);
+            let text = literal_text(&target);
+            delimiter = Some(text.clone().into_boxed_str());
             self.pending.push(PendingHereDoc {
                 id,
                 depth: self.depth,
-                delimiter: literal_text(&target),
+                delimiter: text,
                 strip_tabs: op == RedirOp::HereDocTabs,
+                line: self.line(),
                 quoted: target
                     .0
                     .iter()
@@ -1616,7 +1646,12 @@ impl<'a> Parser<'a> {
         } else {
             target
         };
-        Ok(Some(Redirect { fd, op, target }))
+        Ok(Some(Redirect {
+            fd,
+            op,
+            target,
+            delimiter,
+        }))
     }
 
     /// A file descriptor number before a redirection here (digits, then `<` or `>`), and how
@@ -1725,11 +1760,12 @@ impl<'a> Parser<'a> {
     /// '...' at the opening quote: the text up to the closing quote (consumed), with nothing
     /// special in it.
     fn single_quoted(&mut self) -> Result<String> {
+        let line = self.line();
         self.src.bump_raw();
         let mut text = String::new();
         loop {
             match self.peek() {
-                None => return Err(self.in_quote('\'')),
+                None => return Err(self.in_quote('\'', line)),
                 Some('\'') => {
                     self.bump();
                     return Ok(text);
@@ -1767,6 +1803,7 @@ impl<'a> Parser<'a> {
     /// (heredoc) a here-document body up to the end of the text.  Inside, $ and ` are special
     /// and a backslash quotes only $ ` " \ and newline.
     fn dquoted(&mut self, heredoc: bool) -> Result<Vec<WordPart>> {
+        let line = self.line();
         let mut parts = Vec::new();
         let mut text = String::new();
         loop {
@@ -1774,7 +1811,7 @@ impl<'a> Parser<'a> {
                 if heredoc {
                     break;
                 }
-                return Err(self.in_quote('"'));
+                return Err(self.in_quote('"', line));
             };
             let part = match ch {
                 '"' if !heredoc => {
@@ -1871,6 +1908,21 @@ impl<'a> Parser<'a> {
         let program = self.program(Some(')'), &[]);
         self.depth -= 1;
         let program = program?;
+        // A here-document whose body didn't start before the `)` (`$(cat <<E)`) takes the
+        // lines after the newline that ends the command around it, as in bash (which warns).
+        let mut unterminated = 0;
+        for heredoc in &mut self.pending {
+            if heredoc.depth > self.depth {
+                heredoc.depth = self.depth;
+                unterminated += 1;
+            }
+        }
+        if unterminated > 0 {
+            self.warnings.push((
+                self.line(),
+                format!("command substitution: {unterminated} unterminated here-document"),
+            ));
+        }
         self.bump();
         Ok(WordPart::CmdSubst(program))
     }
@@ -1909,6 +1961,7 @@ impl<'a> Parser<'a> {
                 // way are taken back, and here-documents met are read again (one the text ran
                 // out in is waited for only if that reading runs out in it too).
                 *self.wait.borrow_mut() = None;
+                self.eof_line.set(None);
                 self.arith_squotes = squotes;
                 self.at_boundary = None;
                 self.arith_fell_back |=
@@ -2025,6 +2078,17 @@ impl<'a> Parser<'a> {
 
     /// ${...} after the ${.  dquoted: it is inside "...".
     fn brace_param(&mut self, dquoted: bool) -> Result<WordPart> {
+        let line = self.line();
+        match self.brace_param_rest(dquoted) {
+            Err(ParseError::Incomplete) if self.whole && self.peek().is_none() => {
+                Err(self.eof_in('}', line))
+            }
+            result => result,
+        }
+    }
+
+    /// brace_param, but an end of the text is Incomplete.
+    fn brace_param_rest(&mut self, dquoted: bool) -> Result<WordPart> {
         let start = self.src.spot();
         // ${#x} is x's length, but ${#-word} ${#:+word} ${##pattern} ... are $# with an op
         // (${#-} and ${##} are lengths).
@@ -2167,22 +2231,33 @@ impl<'a> Parser<'a> {
 
     /// $'...' at the opening quote: the text with C escapes replaced.
     fn ansi_c(&mut self) -> Result<String> {
+        let mut line = self.line();
         self.src.bump_raw();
         // Bytes: \x, octal and \c escapes give one each, and the text is UTF-8 only once they
-        // are put together ($'\xe2\x9c\x93' is one character).  Bytes that are not UTF-8 are
-        // U+FFFD (bash keeps them; a word here is a string).
+        // are put together ($'\xe2\x9c\x93' is one character), also those of $'...' strings
+        // right after it ($'\xe2'$'\x9c\x93', as bash).  Bytes that are not UTF-8 are U+FFFD
+        // (bash keeps them; a word here is a string).
         let mut bytes = Vec::new();
+        // Where this $'...' string's bytes start.
+        let mut start = 0;
         let push = |bytes: &mut Vec<u8>, ch: char| {
             bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
         };
         loop {
-            let ch = self.peek().ok_or_else(|| self.in_quote('\''))?;
+            let ch = self.peek().ok_or_else(|| self.in_quote('\'', line))?;
             if ch == '\'' {
                 self.bump();
                 // A NUL (\0, \x00) ends the string: what follows it is dropped (as bash; a C
                 // string can't hold it).
-                if let Some(end) = bytes.iter().position(|&byte| byte == 0) {
-                    bytes.truncate(end);
+                if let Some(end) = bytes[start..].iter().position(|&byte| byte == 0) {
+                    bytes.truncate(start + end);
+                }
+                if self.looking_at("$'") {
+                    line = self.line();
+                    self.bump();
+                    self.src.bump_raw();
+                    start = bytes.len();
+                    continue;
                 }
                 return Ok(String::from_utf8_lossy(&bytes).into_owned());
             }
@@ -2191,7 +2266,7 @@ impl<'a> Parser<'a> {
                 push(&mut bytes, ch);
                 continue;
             }
-            let esc = self.peek().ok_or_else(|| self.in_quote('\''))?;
+            let esc = self.peek().ok_or_else(|| self.in_quote('\'', line))?;
             self.src.bump_raw();
             let byte = |value: Option<u32>| value.map(|value| value as u8);
             let value = match esc {
@@ -2218,7 +2293,7 @@ impl<'a> Parser<'a> {
                 }
                 // A control character: its low 5 bits (\c? is DEL), as bash and ksh.
                 'c' => {
-                    let ch = self.peek().ok_or_else(|| self.in_quote('\''))?;
+                    let ch = self.peek().ok_or_else(|| self.in_quote('\'', line))?;
                     self.src.bump_raw();
                     // \c\\ is control-backslash (both backslashes), as in bash.
                     if ch == '\\' && self.peek() == Some('\\') {
@@ -2263,7 +2338,7 @@ impl<'a> Parser<'a> {
         let mut text = String::new();
         loop {
             match self.peek() {
-                None => return Err(self.in_quote('`')),
+                None => return Err(self.in_quote('`', line)),
                 Some('`') => break,
                 Some('\\') => {
                     self.bump();
@@ -2295,11 +2370,25 @@ impl<'a> Parser<'a> {
         Ok(WordPart::CmdSubst(program))
     }
 
+    /// The text, all there is, ended in what opened on line and ends with close: the error, as
+    /// bash says it, on that line.
+    fn eof_in(&self, close: char, line: usize) -> ParseError {
+        self.eof_line.set(Some(line));
+        ParseError::Syntax(format!(
+            "unexpected EOF while looking for matching `{close}'"
+        ))
+    }
+
     /// A here-document's body ended at the end of the text (see parse_at): as bash, say so.
     fn heredoc_at_end(&mut self, heredoc: &PendingHereDoc) {
-        self.warnings.push(format!(
-            "here-document delimited by end-of-file (wanted `{}')",
-            heredoc.delimiter
+        // (Said on the text's last line, as bash.)
+        let last = self.line_at(self.src.script().len().saturating_sub(1));
+        self.warnings.push((
+            last,
+            format!(
+                "here-document at line {} delimited by end-of-file (wanted `{}')",
+                heredoc.line, heredoc.delimiter
+            ),
         ));
     }
 
@@ -2321,8 +2410,12 @@ impl<'a> Parser<'a> {
         ParseError::Incomplete
     }
 
-    /// The text ran out in a quote: Incomplete, noting it (see wait_for).
-    fn in_quote(&self, quote: char) -> ParseError {
+    /// The text ran out in a quote that opened on line: Incomplete, noting it (see wait_for);
+    /// or if the text is all there is, the error (see eof_in).
+    fn in_quote(&self, quote: char, line: usize) -> ParseError {
+        if self.whole {
+            return self.eof_in(quote, line);
+        }
         if !self.arith_fell_back && !self.whole {
             *self.wait.borrow_mut() = Some(Wait::Quote(quote));
         }

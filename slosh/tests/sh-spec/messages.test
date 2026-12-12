@@ -178,13 +178,33 @@ if true; then echo a
 ## status: 2
 ## our-stderr: sh: line 1: syntax error: unexpected end of file
 
-#### an unterminated quote is an error at the end of a file
+#### an unterminated quote is an error at the end of a file, on the line it opens on (bash)
 echo 'abc
 ## skip-mode: c
 ## status: 2
-## our-stderr: sh: line 2: syntax error: unexpected end of file
+## our-stderr: sh: line 1: unexpected EOF while looking for matching `''
 
 #### ${x:?word} writes the word
 x=; echo ${x:?custom message}; echo after
 ## status: nonzero
 ## our-stderr: sh: line 1: x: custom message
+
+#### a quote or ${ that a file ends in is an error on the line it opens on (bash)
+printf 'echo a\necho "x\n' > s.sh
+$SH s.sh 2>&1; echo "status $?"
+printf 'echo a\necho ${x\n' > s.sh
+$SH s.sh 2>&1; echo "status $?"
+printf 'echo a\n\necho `x\n\n' > s.sh
+$SH s.sh 2>&1; echo "status $?"
+# dash reports other lines, in its own words.
+## skip: dash
+## stdout:
+a
+s.sh: line 2: unexpected EOF while looking for matching `"'
+status 2
+a
+s.sh: line 2: unexpected EOF while looking for matching `}'
+status 2
+a
+s.sh: line 3: unexpected EOF while looking for matching ``'
+status 2

@@ -507,3 +507,50 @@ cat a:b ab
 ## stdout:
 two
 three
+
+#### a here-document in $( ) whose body starts after the line is read after it (bash)
+echo $(cat <<E)
+body
+E
+x=$(cat <<E) y=2
+two
+E
+echo "x=$x y=$y"
+# dash reads the body differently.
+## skip: dash
+## stdout:
+body
+x=two y=2
+
+#### warnings for a here-document left open, with their lines (bash)
+printf 'echo $(cat <<E)\nb\nE\n' > s.sh
+$SH s.sh 2>&1
+printf 'echo a\ncat <<E\nbody\n' > s.sh
+$SH s.sh 2>&1
+# dash warns about neither.
+## skip: dash
+## stdout:
+s.sh: line 1: warning: command substitution: 1 unterminated here-document
+b
+a
+s.sh: line 3: warning: here-document at line 2 delimited by end-of-file (wanted `E')
+body
+
+#### a function's here-document keeps its delimiter when written back
+f() {
+  cat <<END
+hi $x
+END
+  cat <<E
+E1
+E
+}
+type f | tail -n +2
+# bash and dash write functions differently.
+## skip: bash dash
+## stdout:
+f() { cat <<END; cat <<E; }
+hi $x
+END
+E1
+E
