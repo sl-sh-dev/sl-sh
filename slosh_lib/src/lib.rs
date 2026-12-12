@@ -1126,6 +1126,13 @@ fn posix_script(
             }));
         }
     };
+    if shell::input::is_binary(&file) {
+        eprintln!(
+            "{}: {script}: cannot execute binary file",
+            shell::shell_name()
+        );
+        return Some(Err(126));
+    }
     use shell::platform::FromFileDesc;
     let fd = file.into();
     let fd = match Sys::dup_fd_high(fd) {

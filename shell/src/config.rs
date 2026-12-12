@@ -302,10 +302,27 @@ pub(crate) fn parse_args(args: Vec<OsString>, help: &str) -> Result<Config, Conf
         && let Some(script) = operands.next()
     {
         config.script = Some(lossy(script.clone()));
-        config.script_path = Some(script.into());
+        config.script_path = Some(find_script(script));
     }
     config.args = operands.map(lossy).collect();
     Ok(config)
+}
+
+/// Where a script operand is: as given, or, for a name without a '/' that isn't in the current
+/// directory, the first readable file of that name in PATH (as bash; dash doesn't look).
+fn find_script(script: OsString) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::path::PathBuf::from(script);
+    if path.as_os_str().as_bytes().contains(&b'/') || path.exists() {
+        return path;
+    }
+    env::var_os("PATH")
+        .iter()
+        .flat_map(env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(&path))
+        .find(|candidate| candidate.is_file() && std::fs::File::open(candidate).is_ok())
+        .unwrap_or(path)
 }
 
 #[cfg(test)]

@@ -147,16 +147,19 @@ pub(super) fn eval(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// exec program args, in a pipeline or a subshell.  (The shell's own exec is done before
 /// built-ins run, since it needs the redirections and assignments: see
 /// exec::exec_builtin.)
-pub(super) fn exec(args: Vec<OsString>) -> i32 {
+pub(super) fn exec(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let args: Vec<OsString> = args.into_iter().skip_while(|arg| arg == "--").collect();
     if args.is_empty() {
         return 0;
     }
-    Sys::exec_shell(
+    let level = crate::startup::leave_level(jobs, false);
+    let status = Sys::exec_shell(
         &args,
         crate::posix::exec::shell_path().as_deref(),
         &crate::vars::environment(),
-    )
+    );
+    crate::startup::restore_level(level);
+    status
 }
 
 /// builtin name args: run the built-in even if a function has its name.

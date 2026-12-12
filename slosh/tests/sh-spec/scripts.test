@@ -501,3 +501,74 @@ $SH -i typed.sh 2>/dev/null
 c1
 c2
 ## skip: bash dash slosh
+
+#### a binary file given as the script is refused, as in bash
+printf 'ec\0ho hi\n' > nul.sh
+$SH nul.sh 2>err
+echo "status $?"
+grep -c 'cannot execute binary file' err
+printf '\177ELF\1\1\1\0' > elf.sh
+$SH elf.sh 2>/dev/null
+echo "status $?"
+printf '#!/bin/sh\necho a\0\n' > bang.sh
+$SH bang.sh 2>/dev/null
+echo "status $?"
+printf 'echo text\n' > ok.sh
+$SH ok.sh
+# dash parses it as text.
+## skip: dash
+## stdout:
+status 126
+1
+status 126
+status 126
+text
+
+#### a script name that isn't in the current directory is looked for in PATH, as in bash
+mkdir p
+echo 'echo "from path $0"' > p/inpath.sh
+PATH=$PWD/p:$PATH $SH inpath.sh
+echo 'echo from here' > p/both.sh
+echo 'echo "from here $0"' > both.sh
+PATH=$PWD/p:$PATH $SH both.sh
+$SH nosuch.sh 2>/dev/null
+echo "status $?"
+# dash doesn't look in PATH.
+## skip: dash
+## stdout:
+from path inpath.sh
+from here both.sh
+status 127
+
+#### an inherited LINENO doesn't stop $LINENO counting, as in bash
+printf 'echo "$LINENO"\necho "$LINENO"\n' > l.sh
+LINENO=50 $SH l.sh
+# dash keeps the inherited value.
+## skip: dash
+## stdout:
+1
+2
+
+#### SHLVL counts nested shells, and exec doesn't, as in bash
+SHLVL=3 $SH -c 'echo "$SHLVL"; env | grep "^SHLVL="'
+SHLVL=3 $SH -c 'exec env' | grep '^SHLVL='
+SHLVL=x $SH -c 'echo "$SHLVL"'
+SHLVL=-5 $SH -c 'echo "$SHLVL"'
+env -u SHLVL $SH -c 'echo "$SHLVL"'
+SHLVL=999 $SH -c 'echo "$SHLVL"' 2>/dev/null
+# dash doesn't count.
+## skip: dash
+## stdout:
+4
+SHLVL=4
+SHLVL=3
+1
+0
+1
+1
+
+#### a PATH the shell supplies itself isn't exported (bash, dash)
+env -u PATH $SH -c 'case $PATH in */bin*) echo has-path;; esac; /usr/bin/env | /usr/bin/grep -c "^PATH="; exit 0'
+## stdout:
+has-path
+0

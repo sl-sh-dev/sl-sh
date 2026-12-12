@@ -67,6 +67,35 @@ impl Read for StdinInput {
     }
 }
 
+/// Is file a program rather than a script, as bash decides: an ELF header, or a NUL before
+/// the end of the first line (the second after a `#!` line) in its first 80 bytes.
+pub fn is_binary(file: &File) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut sample = [0u8; 80];
+    // (Read at 0: the file's position is left alone.)
+    let Ok(n) = file.read_at(&mut sample, 0) else {
+        return false;
+    };
+    let sample = &sample[..n];
+    if sample.starts_with(b"\x7fELF") {
+        return true;
+    }
+    let mut lines = if sample.starts_with(b"#!") { 2 } else { 1 };
+    for &byte in sample {
+        match byte {
+            b'\n' => {
+                lines -= 1;
+                if lines == 0 {
+                    return false;
+                }
+            }
+            0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Open a script to run, as sh does: at fd 10 or above (close-on-exec), so the script's own
 /// redirections of fds 3-9 (`exec 3>file`) don't meet it.  If it can't be opened, says why and
 /// gives the status to exit with: 127 if it doesn't exist, else 126 (a directory too).
@@ -98,6 +127,14 @@ pub fn open_script(path: &std::path::Path) -> Result<File, i32> {
             });
         }
     };
+    if is_binary(&file) {
+        errln!(
+            "{}: {}: cannot execute binary file",
+            crate::shell_name(),
+            path.display()
+        );
+        return Err(126);
+    }
     let fd = file.into();
     let fd = match Sys::dup_fd_high(fd) {
         Ok(high) => {

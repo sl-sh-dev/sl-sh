@@ -88,16 +88,61 @@ fn init_vars(privileged: bool) {
     if privileged {
         let _ = vars::unset(OsStr::new("CDPATH"));
     }
+    // A PATH of the shell's own isn't exported (bash and dash): a program gets none, as it
+    // would from the shell's parent.
     if !vars::is_set(OsStr::new("PATH")) {
-        set("PATH", DEFAULT_PATH.into(), true);
+        set("PATH", DEFAULT_PATH.into(), false);
     }
     if let Some(dir) = crate::builtins::logical_pwd() {
         set("PWD", dir.into(), true);
     }
     set("IFS", DEFAULT_IFS.into(), false);
     set("OPTIND", "1".into(), false);
+    // $LINENO counts lines (as bash): an inherited value doesn't stop it (dash keeps it).
+    let _ = vars::unset(OsStr::new("LINENO"));
+    // SHLVL counts nested shells, as bash: one more than inherited (dash doesn't count).
+    let level = shell_level(1);
+    set("SHLVL", level.to_string().into(), true);
     let ppid = std::os::unix::process::parent_id().to_string();
     set("PPID", ppid.into(), false);
+}
+
+/// $SHLVL plus change, as bash: 0 if it isn't a number, never below 0, and back to 1 (with a
+/// warning) at 1000 and up.
+pub(crate) fn shell_level(change: i64) -> i64 {
+    let old = vars::get(OsStr::new("SHLVL"))
+        .and_then(|value| value.to_str()?.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let level = old.saturating_add(change).max(0);
+    if level >= 1000 {
+        errln!(
+            "{}: warning: shell level ({level}) too high, resetting to 1",
+            crate::shell_name()
+        );
+        return 1;
+    }
+    level
+}
+
+/// A program is about to replace the shell: it is a level lower, as bash counts it.  `tail`:
+/// the last command of the shell's text (-c, a subshell, `$(...)`), which bash counts even in
+/// a subshell; otherwise the exec built-in, which it counts only in the shell itself.  The old
+/// $SHLVL, to put back with restore_level if the exec fails.
+pub(crate) fn leave_level(jobs: &Jobs, tail: bool) -> Option<std::ffi::OsString> {
+    let name = OsStr::new("SHLVL");
+    if !tail && Sys::getpid() != jobs.shell_pid() || !vars::is_exported(name) {
+        return None;
+    }
+    let old = vars::get(name)?;
+    let _ = vars::set(name, shell_level(-1).to_string().into(), true);
+    Some(old)
+}
+
+/// The exec failed: $SHLVL as it was (see leave_level).
+pub(crate) fn restore_level(old: Option<std::ffi::OsString>) {
+    if let Some(old) = old {
+        let _ = vars::set(OsStr::new("SHLVL"), old, true);
+    }
 }
 
 /// -i without a terminal: an interactive shell, as sh -i.  Errors don't end it; SIGINT,

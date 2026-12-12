@@ -68,7 +68,7 @@ const BUILTINS: &[Builtin] = &[
     special("continue", control::loop_jump),
     regular("echo", |_, args, _| crate::printf::echo(&args)),
     special("eval", |_, args, jobs| control::eval(args, jobs)),
-    special("exec", |_, args, _| control::exec(args)),
+    special("exec", |_, args, jobs| control::exec(args, jobs)),
     special("exit", |_, args, jobs| control::exit(args, jobs)),
     special("export", |_, args, jobs| variables::export(args, jobs)),
     regular("false", |_, _, _| 1),

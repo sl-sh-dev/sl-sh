@@ -1187,7 +1187,9 @@ fn exec_builtin(
         return redirect_failed(err, jobs);
     }
     let _ = io::stdout().flush();
+    let level = crate::startup::leave_level(jobs, false);
     let status = Sys::exec_shell(args, shell_path().as_deref(), &crate::vars::environment());
+    crate::startup::restore_level(level);
     if !jobs.interactive() {
         std::process::exit(status);
     }
@@ -1670,7 +1672,10 @@ fn exec_simple(
         if argv.first().is_some_and(|word| word == "--") {
             argv = &argv[1..];
         }
-        return Sys::exec_argv(argv, shell_path().as_deref(), &crate::vars::environment());
+        let level = crate::startup::leave_level(jobs, false);
+        let status = Sys::exec_argv(argv, shell_path().as_deref(), &crate::vars::environment());
+        crate::startup::restore_level(level);
+        return status;
     }
     if argv.is_empty() {
         return jobs.take_subst_status().unwrap_or(0);
@@ -1684,12 +1689,18 @@ fn exec_simple(
     if let Some(status) = run_builtin(argv, jobs) {
         return status;
     }
-    if in_shell {
+    // (A forked child's program is a command the shell runs: no level of its own.)
+    let level = in_shell
+        .then(|| crate::startup::leave_level(jobs, true))
+        .flatten();
+    let status = if in_shell {
         // The shell's own signal actions (traps, an ignored SIGINT) aren't the program's.
         Sys::exec_shell(argv, shell_path().as_deref(), &crate::vars::environment())
     } else {
         Sys::exec_argv(argv, shell_path().as_deref(), &crate::vars::environment())
-    }
+    };
+    crate::startup::restore_level(level);
+    status
 }
 
 /// Run a built-in in the shell: its redirections and (for a regular built-in) assignments last
