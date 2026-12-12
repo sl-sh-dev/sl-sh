@@ -4422,13 +4422,13 @@ v=unset
 
 #### L36: a program started by the shell gets the assignments, traps reset, ignored signals kept
 x=1 sh -c 'echo "x=$x"'; echo "after=${x-unset}"
-(trap 'echo trapped' USR1; sh -c 'kill -USR1 $$; echo alive'; echo "status $?")
+(trap 'echo trapped' USR1; sh -c 'kill -USR1 $$; echo alive'; echo "status $(kill -l $?)")
 (trap '' USR1; sh -c 'kill -USR1 $$; echo alive-ignored')
 (trap '' INT; sh -c 'kill -INT $$; echo alive-int')
 ## stdout:
 x=1
 after=unset
-status 158
+status USR1
 alive-ignored
 alive-int
 
@@ -4458,6 +4458,30 @@ second
 third
 in-group
 group-prog
+
+#### L36: a trapped signal ends an open of a FIFO that waits (the shell opens it, not a child)
+# bash opens it in the child, which goes on waiting and then prints late.  (Opening a FIFO
+# for reading and writing doesn't wait.)
+mkfifo ff
+trap 'echo trapped' USR1
+(sleep 1; kill -USR1 $$; sleep 1; echo late 1<>ff) &
+cat < ff 2>/dev/null
+echo after
+wait
+## skip: bash
+## stdout:
+trapped
+after
+
+#### L36: <&10 doesn't reach the shell's own copy of an fd (10 is closed)
+# (In a brace group with < in, bash's cat reads bash's own saved copy of stdin.)
+echo data > in
+( exec < in; cat <&10; echo "status $?" ) 2>/dev/null
+exec 10< in; cat <&10; exec 10<&-
+## skip: dash
+## stdout:
+status 1
+data
 
 #### L34: read from a file leaves the file just after its line
 printf 'a b\nc\\\nd\ne\n' > rf

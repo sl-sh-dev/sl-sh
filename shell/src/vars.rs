@@ -58,6 +58,8 @@ struct Store {
     vars: HashMap<OsString, Var>,
     /// The environment for exec (see environment), until an exported variable changes.
     environment: Option<Rc<[CString]>>,
+    /// How many times $PATH has changed (see path_changes).
+    path_changes: u64,
 }
 
 impl Store {
@@ -75,6 +77,7 @@ impl Store {
         Store {
             vars,
             environment: None,
+            path_changes: 0,
         }
     }
 
@@ -88,6 +91,9 @@ impl Store {
         if new_in_environment || old.as_ref().is_some_and(Var::in_environment) {
             self.environment = None;
         }
+        if name == "PATH" {
+            self.path_changes += 1;
+        }
         old
     }
 }
@@ -100,6 +106,12 @@ thread_local! {
 /// Run f on the store (filled from the process environment the first time).
 fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     STORE.with(|store| f(store.borrow_mut().get_or_insert_with(Store::from_process)))
+}
+
+/// How many times $PATH has been set, unset or put back: what hash found is forgotten when
+/// this changes, whoever changed it (an assignment, `local`, slosh's set-env).
+pub(crate) fn path_changes() -> u64 {
+    with(|store| store.path_changes)
 }
 
 /// The value of a variable, if it is set.

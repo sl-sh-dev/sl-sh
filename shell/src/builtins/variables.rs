@@ -647,9 +647,7 @@ pub(crate) fn set_exported(jobs: &mut Jobs, key: OsString, val: OsString) -> i32
 
 /// A variable was set or unset: forget what depended on its old value.
 fn var_changed(jobs: &mut Jobs, name: &OsStr) {
-    if name == "PATH" {
-        jobs.hashed_mut().clear();
-    }
+    // (A change to PATH empties hash itself: see Jobs::hashed.)
     if name == "OPTIND" {
         // getopts starts over (at the start of an argument).
         jobs.set_getopts_place((0, 0));
@@ -659,9 +657,6 @@ fn var_changed(jobs: &mut Jobs, name: &OsStr) {
 /// Put a variable back as save_var found it.
 pub(crate) fn restore_var(jobs: &mut Jobs, saved: SavedVar) {
     crate::vars::put(&saved.name, saved.var);
-    if saved.name == "PATH" {
-        jobs.hashed_mut().clear();
-    }
     if let Some(place) = saved.getopts {
         jobs.set_getopts_place(place);
     }

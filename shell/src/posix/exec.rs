@@ -1238,12 +1238,14 @@ fn run_program_here(
     }
     jobs.before_fork();
     let env = vars::environment();
+    // (With the assignments still set: `TMPDIR=dir cmd <<EOF` writes the text under dir.)
+    let saved = Saved::new();
+    let (redirects, targets) = here.redirects;
+    let redirected = apply_redirects_with(redirects, Some(targets), jobs, Some(&saved));
     for var in old_vars.into_iter().rev() {
         builtins::restore_var(jobs, var);
     }
-    let saved = Saved::new();
-    let (redirects, targets) = here.redirects;
-    if let Err(err) = apply_redirects_with(redirects, Some(targets), jobs, Some(&saved)) {
+    if let Err(err) = redirected {
         let status = report(err);
         saved.restore();
         return Some(status);

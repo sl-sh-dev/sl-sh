@@ -23,7 +23,7 @@ use crate::platform::{Platform, Sys};
 use nix::libc;
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
@@ -260,25 +260,57 @@ pub(crate) fn stdin_from_null() {
 fn open_new(path: &OsString) -> Result<OwnedFd, ShellError> {
     let failed = |err: io::Error| ShellError::about(path.to_string_lossy(), &err);
     let exists = || format!("{}: cannot overwrite existing file", path.to_string_lossy()).into();
-    match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(file) => Ok(file.into()),
+    match open_path(path, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) {
+        Ok(fd) => Ok(fd),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             // Opened without O_CREAT, so it can't make a regular file now; one there already
             // is checked on the fd opened (not by name, which could change in between).  A
             // symlink to nothing exists too (as bash says).
-            let file = OpenOptions::new().write(true).open(path).map_err(|err| {
+            let fd = open_path(path, libc::O_WRONLY).map_err(|err| {
                 if err.kind() == io::ErrorKind::NotFound {
                     exists()
                 } else {
                     failed(err)
                 }
             })?;
-            if file.metadata().map_err(failed)?.is_file() {
+            // SAFETY: stat is plain C data (all zeros is valid), and fstat writes only it.
+            let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+            if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } < 0 {
+                return Err(failed(io::Error::last_os_error()));
+            }
+            if stat.st_mode & libc::S_IFMT == libc::S_IFREG {
                 return Err(exists());
             }
-            Ok(file.into())
+            Ok(fd)
         }
         Err(err) => Err(failed(err)),
+    }
+}
+
+/// Open path for a redirection (close-on-exec until it is put on its fd; a new file gets mode
+/// 0666 less the umask).  An open that waits (a FIFO with no other end) is given up when a
+/// Ctrl-C or a trapped signal comes: "Interrupted system call", as in dash.  (File::open would
+/// go on waiting: it opens again after EINTR.)
+fn open_path(path: &OsString, flags: libc::c_int) -> io::Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::ENOENT))?;
+    loop {
+        // SAFETY: path is a NUL-terminated string alive across the call; open only reads it.
+        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, 0o666) };
+        if fd >= 0 {
+            // SAFETY: open just returned fd, which nothing else owns.
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        let err = io::Error::last_os_error();
+        let interrupted = err.kind() == io::ErrorKind::Interrupted;
+        if !interrupted
+            || crate::signals::sigint_pending()
+            || crate::signals::pending_trap().is_some()
+        {
+            return Err(err);
+        }
     }
 }
 
@@ -318,6 +350,14 @@ fn fd_number(word: &str) -> Option<Result<RawFd, ShellError>> {
         word.parse::<RawFd>()
             .map_err(|_| format!("{word}: Bad file descriptor").into()),
     )
+}
+
+/// Is fd one of the shell's own (a copy saved by a redirection, a pipe it waits on), not one a
+/// script opened?  Those are close-on-exec at SAVE_FLOOR or above; `<&10` doesn't reach them,
+/// as if fd 10 were closed (as in bash).  (An fd a script opens is never close-on-exec.)
+fn shells_own(fd: RawFd) -> bool {
+    // SAFETY: F_GETFD only asks for the fd's flags.
+    fd >= SAVE_FLOOR && unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC != 0
 }
 
 /// apply_redirects, with the targets already expanded if targets is given (see
@@ -360,27 +400,22 @@ pub(crate) fn apply_redirects_with(
         let fd = redirect.fd.unwrap_or(redirect.op.default_fd());
         // Save fd before opening anything: if it is free, the file opened could get its number.
         prepare(fd, saved)?;
-        let open = |path: &OsString, options: &mut OpenOptions| match options.open(path) {
-            Ok(file) => Ok(OwnedFd::from(file)),
-            Err(err) => Err(ShellError::about(path.to_string_lossy(), &err)),
+        let open = |path: &OsString, flags: libc::c_int| {
+            open_path(path, flags).map_err(|err| ShellError::about(path.to_string_lossy(), &err))
         };
-        let mut options = OpenOptions::new();
+        const WRITE: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
         let noclobber = jobs.option(crate::options::Opt::Noclobber);
         let source = match redirect.op {
-            RedirOp::In => open(&expand_target(jobs)?, options.read(true))?,
+            RedirOp::In => open(&expand_target(jobs)?, libc::O_RDONLY)?,
             RedirOp::Out | RedirOp::OutErr if noclobber => open_new(&expand_target(jobs)?)?,
             RedirOp::Out | RedirOp::Clobber | RedirOp::OutErr => {
-                let path = expand_target(jobs)?;
-                open(&path, options.write(true).create(true).truncate(true))?
+                open(&expand_target(jobs)?, WRITE)?
             }
             RedirOp::Append | RedirOp::AppendOutErr => {
                 let path = expand_target(jobs)?;
-                open(&path, options.append(true).create(true))?
+                open(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND)?
             }
-            RedirOp::InOut => {
-                let path = expand_target(jobs)?;
-                open(&path, options.read(true).write(true).create(true))?
-            }
+            RedirOp::InOut => open(&expand_target(jobs)?, libc::O_RDWR | libc::O_CREAT)?,
             RedirOp::DupIn | RedirOp::DupOut => {
                 let target = expand_target(jobs)?.to_string_lossy().into_owned();
                 if target == "-" {
@@ -395,6 +430,10 @@ pub(crate) fn apply_redirects_with(
                 match fd_number(number) {
                     Some(source) => {
                         let source = source?;
+                        if shells_own(source) {
+                            let err = io::Error::from_raw_os_error(libc::EBADF);
+                            return Err(ShellError::about(source, &err));
+                        }
                         // n>&m- closes m: put it back afterwards too.
                         if close && source != fd {
                             prepare(source, saved)?;
@@ -412,7 +451,7 @@ pub(crate) fn apply_redirects_with(
                         let file = if noclobber {
                             open_new(&target)?
                         } else {
-                            open(&target, options.write(true).create(true).truncate(true))?
+                            open(&target, WRITE)?
                         };
                         put(file, 1, saved)?;
                         copy(1, 2, saved)?;

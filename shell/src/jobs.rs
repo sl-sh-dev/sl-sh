@@ -43,6 +43,8 @@ pub struct Jobs {
     functions: HashMap<String, Rc<Command>>,
     /// The programs `hash` remembered, by name (forgotten when $PATH changes).
     hashed: BTreeMap<std::ffi::OsString, std::path::PathBuf>,
+    /// vars::path_changes when hashed was last right: it is emptied when $PATH has changed.
+    hashed_path: u64,
     /// The script each function was defined in (for its error messages), if any.
     function_files: HashMap<String, String>,
     /// One frame per function call running: the variables its `local` saved, to restore when
@@ -139,6 +141,7 @@ impl Jobs {
             jump: None,
             functions: HashMap::new(),
             hashed: BTreeMap::new(),
+            hashed_path: 0,
             function_files: HashMap::new(),
             frames: Vec::new(),
             frame_options: Vec::new(),
@@ -437,11 +440,22 @@ impl Jobs {
     }
 
     /// The programs `hash` remembered, by name.
+    /// (Nothing once $PATH has changed since they were found.)
     pub(crate) fn hashed(&self) -> &BTreeMap<std::ffi::OsString, std::path::PathBuf> {
-        &self.hashed
+        static NONE: BTreeMap<std::ffi::OsString, std::path::PathBuf> = BTreeMap::new();
+        if self.hashed_path == crate::vars::path_changes() {
+            &self.hashed
+        } else {
+            &NONE
+        }
     }
 
     pub(crate) fn hashed_mut(&mut self) -> &mut BTreeMap<std::ffi::OsString, std::path::PathBuf> {
+        let changes = crate::vars::path_changes();
+        if self.hashed_path != changes {
+            self.hashed.clear();
+            self.hashed_path = changes;
+        }
         &mut self.hashed
     }
 

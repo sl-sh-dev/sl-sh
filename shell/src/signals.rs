@@ -734,6 +734,11 @@ pub fn mask_signals() {
     }
 }
 
+/// Has SIGINT come (to an interactive shell, see sig_int_handle) and not been taken yet?
+pub(crate) fn sigint_pending() -> bool {
+    SIG_INT.load(Ordering::Relaxed)
+}
+
 pub(crate) fn test_clear_sigint() -> bool {
     SIG_INT.swap(false, Ordering::Relaxed)
 }

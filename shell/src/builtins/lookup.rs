@@ -391,3 +391,34 @@ pub fn is_command(name: &str) -> bool {
     let path = crate::posix::exec::shell_path();
     is_builtin(name) || !find_files_in(OsStr::new(name), false, path).is_empty()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A $PATH set from outside the shell's assignments (slosh's set-env) still makes hash
+    /// forget what it found: the next lookup searches the new $PATH.
+    #[test]
+    fn hash_forgets_on_any_path_change() {
+        let dir = std::env::temp_dir().join(format!("shell-hash-test-{}", std::process::id()));
+        let (d1, d2) = (dir.join("d1"), dir.join("d2"));
+        for d in [&d1, &d2] {
+            std::fs::create_dir_all(d).unwrap();
+            let file = d.join("prog");
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        let mut jobs = Jobs::new(false);
+        let name = OsStr::new("prog");
+        crate::vars::set_exported("PATH", d1.to_str().unwrap()).unwrap();
+        assert!(matches!(find_program(name, &mut jobs), Program::Found(p) if p.starts_with(&d1)));
+        assert!(jobs.hashed().contains_key(name));
+        crate::vars::set_exported("PATH", d2.to_str().unwrap()).unwrap();
+        assert!(jobs.hashed().is_empty());
+        assert!(matches!(find_program(name, &mut jobs), Program::Found(p) if p.starts_with(&d2)));
+        crate::vars::unset_exported("PATH").unwrap();
+        assert!(jobs.hashed().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
