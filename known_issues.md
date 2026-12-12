@@ -128,6 +128,12 @@ design, a limitation, or open.
   slosh can't tell, and a SIGPIPE ignored by its parent isn't kept ignored
   for its commands.
 - **Real-time signals** (`RTMIN+n`) exist only on Linux.
+- **fds 0, 1 and 2 closed when the shell starts** are opened on `/dev/null`
+  by the Rust runtime before the shell's code runs, so the shell can't tell
+  they were closed. `shell -c 'echo hi' >&-` succeeds, writing nothing
+  (bash and dash: a write error, status 1), and `read` with stdin closed
+  sees end of file, not an error. **By decision**: harmless, and changing it
+  would mean replacing the runtime's start-up.
 - **The shell's own fds are at 255 and up** (the script being read, the
   wake pipe for signals), as in bash. A script that closes or reuses them
   (`exec 256>file`) can break the shell; a high fd for `read -u` (1024 and
