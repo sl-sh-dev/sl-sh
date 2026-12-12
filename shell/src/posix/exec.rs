@@ -1409,7 +1409,9 @@ fn exec_builtin(
     let level = crate::startup::leave_level(jobs, false);
     let file = program_file(args, jobs);
     let path = shell_path();
-    let status = Sys::exec_shell(args, file.as_deref(), path.as_deref(), &vars::environment());
+    let status = crate::run::exec_in_started_group(jobs, || {
+        Sys::exec_shell(args, file.as_deref(), path.as_deref(), &vars::environment())
+    });
     crate::startup::restore_level(level);
     if !jobs.interactive() {
         std::process::exit(status);

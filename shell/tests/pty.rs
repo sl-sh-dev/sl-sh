@@ -48,6 +48,12 @@ mod tempdir {
     }
 }
 
+/// The shell to test: PTY_TEST_SHELL (another build, to see a test fail without its fix), or
+/// this crate's.
+fn shell_path() -> String {
+    std::env::var("PTY_TEST_SHELL").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shell").to_owned())
+}
+
 impl Term {
     /// Start program with args on a new pty, in a new session (the pty is its controlling
     /// terminal), with HOME a fresh empty directory and a plain prompt, and the signals in
@@ -109,10 +115,7 @@ impl Term {
 
     /// `shell -i` started with the signals in ignore ignored, at its first prompt.
     fn shell_ignoring(name: &str, ignore: &'static [i32]) -> Self {
-        // (PTY_TEST_SHELL: another build, to see a test fail without its fix.)
-        let shell = std::env::var("PTY_TEST_SHELL");
-        let shell = shell.as_deref().unwrap_or(env!("CARGO_BIN_EXE_shell"));
-        let mut term = Self::start(name, shell, &["-i"], ignore);
+        let mut term = Self::start(name, &shell_path(), &["-i"], ignore);
         term.sync();
         term
     }
@@ -308,5 +311,29 @@ fn fds_3_and_4_are_the_users() {
         "three\r\nfour\r\n",
     );
     term.send("exit\r");
+    term.wait_exit();
+}
+
+/// L25: `exec cmd` at the prompt of a shell started by another program gives the terminal back
+/// to that program's process group first: when cmd ends, the program can read the terminal
+/// (it stopped, SIGTTIN, as a background process).  If the exec fails, the shell takes the
+/// terminal again.
+#[test]
+fn exec_at_the_prompt_gives_the_terminal_back() {
+    let script = format!("'{}' -i; echo back; read x; echo got-$x", shell_path());
+    let mut term = Term::start("l25", "/bin/sh", &["-c", &script], &[]);
+    term.sync();
+    // An exec that fails leaves the shell with the terminal, reading and running jobs.
+    term.send("exec /nonexistent/x\r");
+    term.sync();
+    term.run(
+        "[ $(ps -o pgid= -p $$) = $$ ] && echo own-$((2+2))",
+        "own-4\r\n",
+    );
+    term.send("exec true\r");
+    term.expect("back\r\n");
+    term.pause(Duration::from_millis(300));
+    term.send("yes\r");
+    term.expect("got-yes");
     term.wait_exit();
 }

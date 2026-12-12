@@ -61,18 +61,40 @@ static SHELL_PID: AtomicI32 = AtomicI32::new(0);
 
 /// At exit: the terminal and the shell back to the process group the shell started in.
 extern "C" fn give_back_terminal() {
+    give_back();
+}
+
+/// The terminal and the shell back to the process group the shell started in, if it moved
+/// (see setup_shell_tty).  True if they were.
+fn give_back() -> bool {
     let pgrp = STARTED_PGRP.load(Ordering::Relaxed);
     // Safety: plain libc calls on the kept terminal fd.
     unsafe {
         if pgrp == 0 || nix::libc::getpid() != SHELL_PID.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let terminal = std::os::fd::RawFd::from(Sys::terminal());
         if nix::libc::tcgetpgrp(terminal) == nix::libc::getpgrp() {
             nix::libc::tcsetpgrp(terminal, pgrp);
         }
-        nix::libc::setpgid(0, pgrp);
+        nix::libc::setpgid(0, pgrp) == 0
     }
+}
+
+/// Run exec (which replaces the shell if it works) with the terminal and the shell back in
+/// the process group the shell started in, as bash does: the program is then where the shell
+/// was, and whoever started the shell has the terminal when it ends (L25).  If exec fails,
+/// the shell takes them again.
+pub(crate) fn exec_in_started_group(jobs: &Jobs, exec: impl FnOnce() -> i32) -> i32 {
+    let moved = jobs.job_control() && give_back();
+    let status = exec();
+    if moved {
+        if let Err(err) = Sys::set_self_pgroup() {
+            errln!("Couldn't put the shell in its own process group: {}", err);
+        }
+        let _ = Sys::grab_terminal(Sys::terminal());
+    }
+    status
 }
 
 /// Finish a job run.
