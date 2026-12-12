@@ -4379,3 +4379,82 @@ echo ${!x}; echo "after $?"
 # An expansion error is status 2, as dash (bash: 1).
 ## skip: bash
 ## status: 2
+
+#### L36/I7: a program run is remembered by hash, as in bash and dash
+hash -r
+ls / >/dev/null
+hash | grep -c '/ls'
+## stdout: 1
+
+#### L36: a remembered program that is gone is looked for again
+mkdir -p d1 d2
+printf '#!/bin/sh\necho one\n' > d1/prog; chmod +x d1/prog
+printf '#!/bin/sh\necho two\n' > d2/prog; chmod +x d2/prog
+PATH=$PWD/d1:$PWD/d2:$PATH
+prog
+rm d1/prog
+prog
+# (bash without checkhash and dash run the remembered file and fail.)
+## skip: bash dash
+## stdout:
+one
+two
+
+#### L6: the PATH search passes over a file this user may not run
+mkdir -p d1 d2
+printf '#!/bin/sh\necho d1\n' > d1/p; chmod 601 d1/p
+printf '#!/bin/sh\necho d2\n' > d2/p; chmod 755 d2/p
+(PATH=$PWD/d1:$PWD/d2:$PATH; p)
+(PATH=$PWD/d1:$PATH; p 2>/dev/null; echo "status $?")
+## stdout:
+d2
+status 126
+
+#### L36: a command that isn't there is said with its redirections, not forked
+nosuch_cmd_x 2>/dev/null; echo "status $?"
+nosuch_cmd_x 2>err; echo "status $?"; grep -c nosuch_cmd_x err
+v=1 nosuch_cmd_x; echo "v=${v-unset}"
+## stdout:
+status 127
+status 127
+1
+v=unset
+
+#### L36: a program started by the shell gets the assignments, traps reset, ignored signals kept
+x=1 sh -c 'echo "x=$x"'; echo "after=${x-unset}"
+(trap 'echo trapped' USR1; sh -c 'kill -USR1 $$; echo alive'; echo "status $?")
+(trap '' USR1; sh -c 'kill -USR1 $$; echo alive-ignored')
+(trap '' INT; sh -c 'kill -INT $$; echo alive-int')
+## stdout:
+x=1
+after=unset
+status 158
+alive-ignored
+alive-int
+
+#### L36: a program without #! is run by sh; a directory and an unrunnable file are 126
+printf 'echo plain "$@"\n' > ns; chmod +x ns
+./ns a b
+/ 2>/dev/null; echo "status $?"
+printf 'echo x\n' > nx
+./nx 2>/dev/null; echo "status $?"
+## stdout:
+plain a b
+status 126
+status 126
+
+#### L36: a started program gets here-documents, the script's fds, and output in order
+cat <<E
+body
+E
+exec 3>f3; sh -c 'echo three >&3'; exec 3>&-; cat f3
+echo first; sh -c 'echo second'; echo third
+{ echo in-group; sh -c 'echo group-prog'; } > g; cat g
+## stdout:
+body
+three
+first
+second
+third
+in-group
+group-prog

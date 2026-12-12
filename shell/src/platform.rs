@@ -4,6 +4,7 @@ use crate::jobs::{Job, Jobs};
 pub use crate::platform::unix::*;
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
+use std::path::Path;
 
 /// Abstraction for a "platform" (for instance Unix or Windows).
 pub trait Platform {
@@ -55,15 +56,36 @@ pub trait Platform {
         keep: &[i32],
         child: &mut dyn FnMut(&mut Jobs) -> i32,
     ) -> Result<(), io::Error>;
-    /// Replace this (forked) process with the program argv\[0\] (found on path, the shell's
-    /// $PATH, which needn't be exported), with env (`NAME=value` entries) as its environment.
-    /// Only returns if that fails, after printing the error as sh does, with the status to
-    /// exit with: 127 if it was not found, 126 if it could not be run.
-    fn exec_argv(argv: &[OsString], path: Option<&OsStr>, env: &[CString]) -> i32;
+    /// Replace this (forked) process with the program argv\[0\]: file if the caller found it,
+    /// else looked for on path (the shell's $PATH, which needn't be exported).  env
+    /// (`NAME=value` entries) is its environment.  Only returns if that fails, after printing
+    /// the error as sh does, with the status to exit with: 127 if it was not found, 126 if it
+    /// could not be run.
+    fn exec_argv(
+        argv: &[OsString],
+        file: Option<&Path>,
+        path: Option<&OsStr>,
+        env: &[CString],
+    ) -> i32;
     /// The exec built-in: replace the shell itself with argv\[0\], with the signals its
     /// children get.  Only returns if that fails (as exec_argv), with the shell's signals as
     /// they were.
-    fn exec_shell(argv: &[OsString], path: Option<&OsStr>, env: &[CString]) -> i32;
+    fn exec_shell(
+        argv: &[OsString],
+        file: Option<&Path>,
+        path: Option<&OsStr>,
+        env: &[CString],
+    ) -> i32;
+    /// Start the program file (named argv\[0\]) without forking the shell (posix_spawn): in
+    /// the shell's process group, with its fds and signal mask, the signals in defaults set to
+    /// their default action and the others as the shell has them (ignored stays ignored).
+    /// Err if it couldn't be started, after printing why as exec_argv does, with the status
+    /// for it.
+    fn spawn(file: &Path, argv: &[OsString], env: &[CString], defaults: &[i32])
+    -> Result<Pid, i32>;
+    /// The error for a program that isn't on $PATH (the shell knows it without exec): printed
+    /// as exec_argv does, with its status, 127.
+    fn not_found(program: &OsStr) -> i32;
     /// The lowest address of the calling thread's stack (it grows down to there), or 0 if
     /// unknown (see crate::stack).
     fn stack_lowest_address() -> usize;

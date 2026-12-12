@@ -20,8 +20,8 @@ mod variables;
 pub(crate) use dirs::logical_pwd;
 pub use dirs::{cd, compress_tilde, expand_tilde};
 pub(crate) use job_control::print_signal_names;
-pub(crate) use lookup::find_standard;
 pub use lookup::is_command;
+pub(crate) use lookup::{Program, find_program, find_standard, search_path};
 pub use set::print_options;
 pub(crate) use variables::{
     keep_new_local, restore_var, save_var, set_exported, set_var, writable,

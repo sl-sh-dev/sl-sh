@@ -127,13 +127,76 @@ fn find_files(name: &OsStr, all: bool) -> Vec<PathBuf> {
     find_files_in(name, all, crate::posix::exec::shell_path())
 }
 
+/// Is path a file this user may run (checked with the effective ids, as bash and dash: a file
+/// with an execute bit only for others isn't one)?
+pub(crate) fn executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: path is a NUL-terminated string that outlives the call, which only reads it.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
+/// The files a $PATH value (path) has for name (no `/`), in its order: an empty entry is the
+/// current directory.
+fn path_files<'a>(name: &'a OsStr, path: Option<&'a OsStr>) -> impl Iterator<Item = PathBuf> + 'a {
+    path.into_iter().flat_map(env::split_paths).map(move |dir| {
+        if dir.as_os_str().is_empty() {
+            Path::new(".").join(name)
+        } else {
+            dir.join(name)
+        }
+    })
+}
+
+/// Where the program name (no `/`) is.
+pub(crate) enum Program {
+    /// The first file on $PATH this user may run.
+    Found(PathBuf),
+    /// No such file, but a file of that name that can't be run (exec says why: 126).
+    NotRunnable(PathBuf),
+    NotFound,
+}
+
+/// Look for the program name (no `/`) on path (a $PATH value) as sh does: the first file this
+/// user may run, else the first file (as execvp: its exec fails, Permission denied).
+pub(crate) fn search_path(name: &OsStr, path: Option<&OsStr>) -> Program {
+    let mut first = None;
+    for file in path_files(name, path) {
+        if executable(&file) {
+            return Program::Found(file);
+        }
+        if first.is_none() && file.is_file() {
+            first = Some(file);
+        }
+    }
+    first.map_or(Program::NotFound, Program::NotRunnable)
+}
+
+/// The program name (no `/`) runs: where hash remembered it (if it is still there), else
+/// looked for on the shell's $PATH and remembered, as bash and dash do (not one found through
+/// a relative $PATH entry, which depends on the current directory).
+pub(crate) fn find_program(name: &OsStr, jobs: &mut Jobs) -> Program {
+    if let Some(path) = jobs.hashed().get(name) {
+        if executable(path) {
+            return Program::Found(path.clone());
+        }
+        jobs.hashed_mut().remove(name);
+    }
+    let program = search_path(name, crate::posix::exec::shell_path().as_deref());
+    if let Program::Found(path) = &program
+        && path.is_absolute()
+    {
+        jobs.hashed_mut().insert(name.to_owned(), path.clone());
+    }
+    program
+}
+
 /// find_files on path (a $PATH value).
 pub(crate) fn find_files_in(name: &OsStr, all: bool, path: Option<OsString>) -> Vec<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |path: &Path| {
-        path.metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    };
     if name.is_empty() {
         return Vec::new();
     }
@@ -145,19 +208,7 @@ pub(crate) fn find_files_in(name: &OsStr, all: bool, path: Option<OsString>) -> 
             Vec::new()
         };
     }
-    let mut files = path
-        .iter()
-        .flat_map(env::split_paths)
-        .map(|dir| {
-            // An empty $PATH entry is the current directory.
-            let dir = if dir.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                dir
-            };
-            dir.join(name)
-        })
-        .filter(|path| executable(path));
+    let mut files = path_files(name, path.as_deref()).filter(|path| executable(path));
     if all {
         files.collect()
     } else {

@@ -12,12 +12,14 @@ use crate::jobs::{Job, Jobs, Jump};
 use crate::options::Opt;
 use crate::platform::{Platform, Sys};
 use crate::run::finish_run;
+use crate::vars;
 use nix::libc;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 
 /// Parse text (substituting aliases) and run it.  Returns the exit status, or the syntax error
@@ -565,6 +567,20 @@ pub(crate) fn shell_path() -> Option<OsString> {
     crate::vars::get(OsStr::new("PATH"))
 }
 
+/// The file the program argv\[0\] (no `/`) is, if it can be run: where hash remembers it, or
+/// found on $PATH and remembered (see builtins::find_program).  None for a name with a `/`,
+/// or one not found (exec says why).
+pub(crate) fn program_file(argv: &[OsString], jobs: &mut Jobs) -> Option<std::path::PathBuf> {
+    let name = argv.first()?;
+    if name.as_bytes().contains(&b'/') {
+        return None;
+    }
+    match builtins::find_program(name, jobs) {
+        builtins::Program::Found(file) => Some(file),
+        _ => None,
+    }
+}
+
 /// `. file [args]`: run a file's commands in this shell.  A name without a `/` is looked for
 /// in $PATH only (POSIX, dash and bash --posix; Lisp's sh-source too): never in the current
 /// directory, where a file could have been planted.  args, if any, are the positional
@@ -1037,12 +1053,9 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         return 128 + libc::SIGINT;
     }
     // command is a regular built-in: a function can replace it.
-    let (skip, no_functions) = match argv.first() {
-        Some(name) if name == "command" && jobs.function("command").is_some() => (0, false),
-        _ => {
-            let (skip, no_functions, _) = command_prefix(&argv);
-            (skip, no_functions)
-        }
+    let (skip, no_functions, standard) = match argv.first() {
+        Some(name) if name == "command" && jobs.function("command").is_some() => (0, false, false),
+        _ => command_prefix(&argv),
     };
     let words = &argv[..];
     let argv = &argv[skip..];
@@ -1118,6 +1131,30 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         if interrupted(jobs) {
             return 128 + libc::SIGINT;
         }
+        // The program is looked for here, not in the child (a `PATH=dir cmd` or `command -p`
+        // one is looked for there): hash remembers where it is, one that isn't there is said
+        // without forking, and without job control it is started without forking the shell.
+        if !tail && !standard && !assigns.iter().any(|assign| assign.name == "PATH") {
+            let file = if argv[0].as_bytes().contains(&b'/') {
+                Some(std::path::PathBuf::from(&argv[0]))
+            } else {
+                match builtins::find_program(&argv[0], jobs) {
+                    builtins::Program::Found(file) | builtins::Program::NotRunnable(file) => {
+                        Some(file)
+                    }
+                    builtins::Program::NotFound => None,
+                }
+            };
+            let here = Here {
+                words,
+                argv,
+                assigns: (assigns, &values),
+                redirects: (&command.redirects, &targets),
+            };
+            if let Some(status) = run_program_here(command, file, &here, jobs) {
+                return status;
+            }
+        }
         let redirects = (&command.redirects[..], Some(&targets[..]));
         let assigns = (&assigns[..], Some(&values[..]));
         // All the words: exec_simple takes off a `command` prefix itself (for -p).
@@ -1131,6 +1168,75 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
             })
         }
     }
+}
+
+/// A simple command that runs a program, its words, assignments and redirections expanded (see
+/// run_program_here).
+struct Here<'a> {
+    /// All its words, with a `command` prefix (for set -x).
+    words: &'a [OsString],
+    /// The program and its arguments.
+    argv: &'a [OsString],
+    assigns: (&'a [Assign], &'a [String]),
+    redirects: (&'a [Redirect], &'a [Option<OsString>]),
+}
+
+/// Run the program of a simple command (file, or None if it isn't on $PATH) from the shell
+/// itself, without forking it: one that isn't there is said as the child would; without job
+/// control one is started with Platform::spawn, its redirections done (and undone) here as a
+/// built-in's are.  None if the shell must fork for it (job control; a signal the child keeps
+/// ignored that the shell doesn't).
+fn run_program_here(
+    command: &Command,
+    file: Option<std::path::PathBuf>,
+    here: &Here,
+    jobs: &mut Jobs,
+) -> Option<i32> {
+    let defaults = match &file {
+        Some(_) if jobs.job_control() => return None,
+        Some(_) => Some(crate::signals::spawn_defaults()?),
+        None => None,
+    };
+    let (assigns, values) = here.assigns;
+    // As the child would: trace, set the assignments (for its environment only), redirect.
+    for (assign, value) in assigns.iter().zip(values) {
+        trace_assign(&assign.name, value, jobs);
+    }
+    trace(here.words, jobs);
+    let mut old_vars = Vec::new();
+    for (assign, value) in assigns.iter().zip(values) {
+        old_vars.push(builtins::save_var(jobs, &assign.name));
+        // (Checked before: it can be set.)
+        builtins::set_exported(jobs, assign.name.clone().into(), value.clone().into());
+    }
+    jobs.before_fork();
+    let env = vars::environment();
+    for var in old_vars.into_iter().rev() {
+        builtins::restore_var(jobs, var);
+    }
+    let saved = Saved::new();
+    let (redirects, targets) = here.redirects;
+    if let Err(err) = apply_redirects_with(redirects, Some(targets), jobs, Some(&saved)) {
+        let status = report(err);
+        saved.restore();
+        return Some(status);
+    }
+    let (Some(file), Some(defaults)) = (file, defaults) else {
+        let status = Sys::not_found(&here.argv[0]);
+        saved.restore();
+        return Some(status);
+    };
+    let _ = io::stdout().flush();
+    let started = Sys::spawn(&file, here.argv, &env, &defaults);
+    saved.restore();
+    Some(match started {
+        Ok(pid) => {
+            let mut job = jobs.new_job();
+            job.add_process(pid, job_name(command));
+            finish_run(false, job, jobs)
+        }
+        Err(status) => status,
+    })
 }
 
 /// A simple command's words expanded into its arguments.  After a declaration utility (export,
@@ -1271,7 +1377,9 @@ fn exec_builtin(
     }
     let _ = io::stdout().flush();
     let level = crate::startup::leave_level(jobs, false);
-    let status = Sys::exec_shell(args, shell_path().as_deref(), &crate::vars::environment());
+    let file = program_file(args, jobs);
+    let path = shell_path();
+    let status = Sys::exec_shell(args, file.as_deref(), path.as_deref(), &vars::environment());
     crate::startup::restore_level(level);
     if !jobs.interactive() {
         std::process::exit(status);
@@ -1755,7 +1863,9 @@ fn exec_simple(
             argv = &argv[1..];
         }
         let level = crate::startup::leave_level(jobs, false);
-        let status = Sys::exec_argv(argv, shell_path().as_deref(), &crate::vars::environment());
+        let file = program_file(argv, jobs);
+        let path = shell_path();
+        let status = Sys::exec_argv(argv, file.as_deref(), path.as_deref(), &vars::environment());
         crate::startup::restore_level(level);
         return status;
     }
@@ -1775,11 +1885,13 @@ fn exec_simple(
     let level = in_shell
         .then(|| crate::startup::leave_level(jobs, true))
         .flatten();
+    let file = program_file(argv, jobs);
+    let (file, path) = (file.as_deref(), shell_path());
     let status = if in_shell {
         // The shell's own signal actions (traps, an ignored SIGINT) aren't the program's.
-        Sys::exec_shell(argv, shell_path().as_deref(), &crate::vars::environment())
+        Sys::exec_shell(argv, file, path.as_deref(), &vars::environment())
     } else {
-        Sys::exec_argv(argv, shell_path().as_deref(), &crate::vars::environment())
+        Sys::exec_argv(argv, file, path.as_deref(), &vars::environment())
     };
     crate::startup::restore_level(level);
     status

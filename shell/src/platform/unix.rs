@@ -4,11 +4,12 @@ use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::os::fd::{BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use crate::builtins::Program;
 use crate::jobs::{Job, JobStatus, Jobs};
 pub(crate) use crate::platform::unix::umask::mode_t;
 use crate::platform::{FromFileDesc, Platform, RLimit, RLimitVals};
@@ -256,7 +257,12 @@ impl Platform for Sys {
         Ok(())
     }
 
-    fn exec_argv(argv: &[OsString], path: Option<&OsStr>, env: &[CString]) -> i32 {
+    fn exec_argv(
+        argv: &[OsString],
+        file: Option<&Path>,
+        path: Option<&OsStr>,
+        env: &[CString],
+    ) -> i32 {
         let Some(program) = argv.first() else {
             return 0;
         };
@@ -270,47 +276,20 @@ impl Platform for Sys {
             );
             return 126;
         }
-        // (The arrays point into args, env and file, which outlive them.)
-        fn pointers<'a>(strings: impl Iterator<Item = &'a CStr>) -> Vec<*const c_char> {
-            let mut pointers: Vec<*const c_char> = strings.map(CStr::as_ptr).collect();
-            pointers.push(ptr::null());
-            pointers
-        }
         let argp = pointers(args.iter().map(CString::as_c_str));
         let envp = pointers(env.iter().map(CString::as_c_str));
         // The program is looked for on the shell's PATH (path), which can differ from the
         // environment's that execvp would search (not exported, or unset: then only a name
-        // with a `/` runs, as sh).  As execvp: the first executable file, else the first file
-        // (which then fails, Permission denied).
-        let name = program.to_string_lossy();
-        let not_found = || {
-            let err = io::Error::from_raw_os_error(libc::ENOENT);
-            exec_error_status(program, &err, None)
-        };
-        let tried = if name.contains('/') {
+        // with a `/` runs, as sh).  As execvp: the first file this user may run, else the
+        // first file (which then fails, Permission denied).
+        let tried = if let Some(file) = file {
+            file.to_path_buf()
+        } else if program.as_bytes().contains(&b'/') {
             std::path::PathBuf::from(program)
         } else {
-            let Some(search) = path else {
-                return not_found();
-            };
-            let files: Vec<std::path::PathBuf> = std::env::split_paths(search)
-                .map(|dir| {
-                    // An empty entry is the current directory.
-                    let dir = if dir.as_os_str().is_empty() {
-                        ".".into()
-                    } else {
-                        dir
-                    };
-                    dir.join(program)
-                })
-                .filter(|file| file.is_file())
-                .collect();
-            let executable = files.iter().find(|file| {
-                std::fs::metadata(file).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
-            });
-            match executable.or(files.first()) {
-                Some(file) => file.clone(),
-                None => return not_found(),
+            match crate::builtins::search_path(program, path) {
+                Program::Found(file) | Program::NotRunnable(file) => file,
+                Program::NotFound => return Self::not_found(program),
             }
         };
         let file = os2c(tried.as_os_str(), &mut saw_nul);
@@ -355,7 +334,12 @@ impl Platform for Sys {
         stack::lowest_address()
     }
 
-    fn exec_shell(argv: &[OsString], path: Option<&OsStr>, env: &[CString]) -> i32 {
+    fn exec_shell(
+        argv: &[OsString],
+        file: Option<&Path>,
+        path: Option<&OsStr>,
+        env: &[CString],
+    ) -> i32 {
         let mut old = Vec::new();
         let sigs = crate::signals::CHILD_SIGNALS
             .iter()
@@ -369,7 +353,7 @@ impl Platform for Sys {
             }
         }
         reset_child_signals();
-        let status = Self::exec_argv(argv, path, env);
+        let status = Self::exec_argv(argv, file, path, env);
         for (sig, action) in old {
             // SAFETY: action is what sigaction reported for sig above, so this puts back what was
             // installed before.
@@ -380,6 +364,83 @@ impl Platform for Sys {
 
     fn close_cloexec_fds(keep: &[i32]) {
         close_cloexec_fds(keep);
+    }
+
+    fn spawn(
+        file: &Path,
+        argv: &[OsString],
+        env: &[CString],
+        defaults: &[i32],
+    ) -> Result<UnixPid, i32> {
+        let program = argv.first().map_or(file.as_os_str(), OsString::as_os_str);
+        let mut saw_nul = false;
+        let args: Vec<CString> = argv.iter().map(|arg| os2c(arg, &mut saw_nul)).collect();
+        let file_c = os2c(file.as_os_str(), &mut saw_nul);
+        if saw_nul {
+            errln!(
+                "{}: {}: an argument contains a NUL byte",
+                crate::msg_prefix(),
+                program.to_string_lossy()
+            );
+            return Err(126);
+        }
+        let argp = pointers(args.iter().map(CString::as_c_str));
+        let envp = pointers(env.iter().map(CString::as_c_str));
+        let mut attr = std::mem::MaybeUninit::<libc::posix_spawnattr_t>::uninit();
+        // SAFETY: init initializes the attributes at attr (destroyed below); sigemptyset and
+        // sigaddset fill in set, which is plain C data; the setters only read their arguments.
+        let mut attr = unsafe {
+            let failed = libc::posix_spawnattr_init(attr.as_mut_ptr());
+            if failed != 0 {
+                let err = io::Error::from_raw_os_error(failed);
+                return Err(exec_error_status(program, &err, Some(file)));
+            }
+            let mut attr = attr.assume_init();
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut set);
+            for &sig in defaults {
+                libc::sigaddset(&mut set, sig);
+            }
+            libc::posix_spawnattr_setsigdefault(&mut attr, &set);
+            libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_SETSIGDEF as _);
+            attr
+        };
+        let spawn = |path: &CStr, argp: &[*const c_char]| {
+            let mut pid: libc::pid_t = 0;
+            // SAFETY: path is a C string, and argp and envp are null-terminated arrays of
+            // pointers into args, env and file, all alive across the call; attr was initialized
+            // above.  posix_spawn only reads them, and writes pid.
+            let failed = unsafe {
+                libc::posix_spawn(
+                    &mut pid,
+                    path.as_ptr(),
+                    ptr::null(),
+                    &attr,
+                    argp.as_ptr().cast(),
+                    envp.as_ptr().cast(),
+                )
+            };
+            if failed == 0 { Ok(pid) } else { Err(failed) }
+        };
+        let mut result = spawn(&file_c, &argp);
+        if result == Err(libc::ENOEXEC) {
+            // Not a binary or a #! script: sh runs it (as exec_argv).
+            let shell_args = [c"sh", file_c.as_c_str()]
+                .into_iter()
+                .chain(args.iter().skip(1).map(CString::as_c_str));
+            result = spawn(c"/bin/sh", &pointers(shell_args));
+        }
+        // SAFETY: attr was initialized above and isn't used after this.
+        unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+        result.map(UnixPid).map_err(|failed| {
+            let err = io::Error::from_raw_os_error(failed);
+            exec_error_status(program, &err, Some(file))
+        })
+    }
+
+    fn not_found(program: &OsStr) -> i32 {
+        let err = io::Error::from_raw_os_error(libc::ENOENT);
+        exec_error_status(program, &err, None)
     }
 
     fn try_wait_pid(pid: UnixPid, job: &mut Job) -> (bool, Option<i32>) {
@@ -896,6 +957,14 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
         Ok(WaitStatus::PtraceSyscall(_pid)) => (false, None),
         Ok(WaitStatus::StillAlive) => (false, None),
     }
+}
+
+/// A null-terminated array of pointers to strings, for exec and posix_spawn.  (It points into
+/// the strings, which must outlive it.)
+fn pointers<'a>(strings: impl Iterator<Item = &'a CStr>) -> Vec<*const c_char> {
+    let mut pointers: Vec<*const c_char> = strings.map(CStr::as_ptr).collect();
+    pointers.push(ptr::null());
+    pointers
 }
 
 /// Print the error for a failed exec the way sh does, and return the exit status for it: 127

@@ -340,6 +340,26 @@ pub(crate) const CHILD_SIGNALS: [Signal; 9] = [
     Signal::SIGPIPE,
 ];
 
+/// The signals a program started with Platform::spawn gets the default action for: what
+/// reset_child_signals gives a forked child.  None if spawn can't give it that: a signal kept
+/// ignored in children that the shell doesn't ignore itself (spawn can only leave it as it
+/// is), or SIGCHLD kept ignored (ignored only in the program, see exec_argv).
+pub(crate) fn spawn_defaults() -> Option<Vec<i32>> {
+    let keep = KEEP_IGNORED.load(Ordering::Relaxed);
+    let mut defaults = Vec::with_capacity(CHILD_SIGNALS.len());
+    for sig in CHILD_SIGNALS {
+        let sig = sig as i32;
+        if keep & bit(sig) == 0 {
+            defaults.push(sig);
+        } else if sig == libc::SIGCHLD || signal_action(sig).sa_sigaction != libc::SIG_IGN {
+            return None;
+        }
+    }
+    defaults
+        .extend(trapped().filter(|sig| !CHILD_SIGNALS.iter().any(|child| *child as i32 == *sig)));
+    Some(defaults)
+}
+
 /// Record which signals were ignored when the shell started, so its commands keep them ignored
 /// (as sh does).  Call first thing, before the shell sets up its own signals.  SIGPIPE, which
 /// the Rust runtime ignores before main, is as record_sigpipe found it.  Only the first call
