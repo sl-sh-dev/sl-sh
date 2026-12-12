@@ -17,7 +17,7 @@ pub(super) fn dot(name: &str, args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         if let Some(file) = file {
             // The file's name as given: it need not be UTF-8.
             let args = args.map(|arg| arg.to_string_lossy().into_owned());
-            return crate::posix::exec::source_file(name, &file, false, args.collect(), jobs);
+            return crate::posix::exec::source_file(name, &file, args.collect(), jobs);
         }
     }
     builtin_error(name, "filename argument required");

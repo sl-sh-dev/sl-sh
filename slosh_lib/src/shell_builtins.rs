@@ -273,8 +273,8 @@ Example:
 
 Runs a POSIX shell file in this shell, as the shell's . (source) does: its variables,
 functions, aliases and cd stay.  The args, if any, are its positional parameters ($1 ...)
-while it runs.  A file name without a / is looked for in $PATH, then the current directory.
-Returns the status of its last command.
+while it runs.  A file name without a / is looked for in $PATH only, as . does (not in the
+current directory, which may hold a file planted there: write ./file for that).  Returns the status of its last command.
 
 Section: shell
 

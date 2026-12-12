@@ -222,6 +222,21 @@ st3
 f_in a 2
 args=0
 
+#### sh-source looks for a name without a / in PATH only, as .
+mkdir -p d
+printf 'echo from-path\n' > d/inpath.sh
+printf 'echo from-here\n' > here.sh
+printf '(prn "st" (sh-source "here.sh"))\n(sh "PATH=$PWD/d:$PATH")\n(prn "st" (sh-source "inpath.sh"))\n(prn "st" (sh-source "./here.sh"))\n' > l
+$SH l 2>&1 | sed 's/^[^:]*: //'
+## skip: bash dash shell
+## stdout:
+.: here.sh: file not found
+st1
+from-path
+st0
+from-here
+st0
+
 #### an error that ends a script ends only the sh-source file
 printf 'echo in\necho ${x?}\necho not reached\n' > src.sh
 printf '(prn "st" (sh-source "./src.sh"))\n(prn "after")\n' > l
