@@ -342,8 +342,14 @@ pub(crate) const CHILD_SIGNALS: [Signal; 9] = [
 
 /// Record which signals were ignored when the shell started, so its commands keep them ignored
 /// (as sh does).  Call first thing, before the shell sets up its own signals.  SIGPIPE, which
-/// the Rust runtime ignores before main, is as record_sigpipe found it.
+/// the Rust runtime ignores before main, is as record_sigpipe found it.  Only the first call
+/// does anything: a second would take the shell's own fault handler for the runtime's (see
+/// forward_sent_faults), and a fault would then call it until the stack ran out.
 pub fn save_startup_signals() {
+    static SAVED: AtomicBool = AtomicBool::new(false);
+    if SAVED.swap(true, Ordering::Relaxed) {
+        return;
+    }
     // (Using the initializer keeps it in the program on every platform's linker.)
     let pipe_ignored = std::hint::black_box(RECORD_SIGPIPE) as usize != 0
         && SIGPIPE_IGNORED.load(Ordering::Relaxed);
