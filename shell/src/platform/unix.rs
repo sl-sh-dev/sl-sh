@@ -959,11 +959,59 @@ fn close_cloexec_fds(keep: &[RawFd]) {
     };
     match fds {
         Some(fds) => fds.into_iter().for_each(close),
-        None => {
-            // SAFETY: sysconf only takes an integer and changes no memory.
-            let fd_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(0, 65536) as RawFd;
-            (3..fd_max).for_each(close);
+        None => each_open_fd(close),
+    }
+}
+
+/// Call f with each open descriptor from 3 up to the limit on open files, found with poll (a
+/// closed one comes back POLLNVAL), 1,024 to a call, on Linux: for when the open ones can't be
+/// listed (no /proc).  Trying each possible descriptor would take a call for each, for
+/// every fork, and stopped at 65,536.  No allocation: it runs in a forked child.
+fn each_open_fd(mut f: impl FnMut(RawFd)) {
+    const BATCH: usize = 1024;
+    // SAFETY: rlimit is plain C data (all zeros is a valid value), and getrlimit writes only
+    // the struct it is given.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    let max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        // No limit (some systems say so): as far as Linux's own maximum goes by default.
+        let max = if limit.rlim_cur == libc::RLIM_INFINITY {
+            1 << 20
+        } else {
+            limit.rlim_cur
+        };
+        RawFd::try_from(max).unwrap_or(RawFd::MAX)
+    } else {
+        1 << 16
+    };
+    let mut fds = [libc::pollfd {
+        fd: 0,
+        events: 0,
+        revents: 0,
+    }; BATCH];
+    let mut first: RawFd = 3;
+    while first < max {
+        let n = usize::try_from(max - first).map_or(BATCH, |left| left.min(BATCH));
+        // (POLLIN: macOS reports no POLLNVAL for an entry asking for nothing.)
+        for (fd, entry) in (first..).zip(fds[..n].iter_mut()) {
+            *entry = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
         }
+        // Only Linux's poll is trusted with this: macOS's says POLLNVAL for an open device
+        // (/dev/null) too.  Elsewhere each descriptor is tried (f checks).
+        // SAFETY: fds holds n initialized entries, and poll writes only their revents.  A
+        // timeout of 0 doesn't wait.
+        let polled = cfg!(any(target_os = "linux", target_os = "android"))
+            && unsafe { libc::poll(fds.as_mut_ptr(), n as libc::nfds_t, 0) } >= 0;
+        for entry in &fds[..n] {
+            // (If poll failed, each is tried.)
+            if !polled || entry.revents & libc::POLLNVAL == 0 {
+                f(entry.fd);
+            }
+        }
+        first = first.saturating_add(n as RawFd);
     }
 }
 
@@ -1113,5 +1161,33 @@ fn rlimit_to_c(rlimit: RLimit) -> Result<RlimitResource, io::Error> {
         RLimit::MaxThreads => Ok(libc::RLIMIT_NPROC),
         #[cfg(not(any(target_os = "linux")))]
         RLimit::MaxThreads => Err(Error::new(ErrorKind::Unsupported, "not on platform")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn each_open_fd_finds_the_open_ones() {
+        // An open descriptor, and one high up (other tests' threads open and close low ones).
+        let file = File::open("/dev/null").unwrap();
+        // SAFETY: fcntl F_DUPFD_CLOEXEC only takes integers; the copy is closed below.
+        let high = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 200) };
+        assert!(high >= 200);
+        let mut open = Vec::new();
+        each_open_fd(|fd| open.push(fd));
+        assert!(open.contains(&file.as_raw_fd()));
+        assert!(open.contains(&high));
+        assert!(open.iter().all(|&fd| fd > 2));
+        // SAFETY: high is this test's own descriptor, not used after.
+        unsafe { libc::close(high) };
+        // (Elsewhere every descriptor is given, open or not.)
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            let mut open = Vec::new();
+            each_open_fd(|fd| open.push(fd));
+            assert!(!open.contains(&high));
+        }
     }
 }
