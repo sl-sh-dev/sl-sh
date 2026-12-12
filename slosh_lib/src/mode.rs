@@ -254,9 +254,15 @@ fn first_word(text: &str) -> &str {
 
 /// posix::completeness, with the shell's aliases.
 pub fn shell_completeness(text: &str) -> Completeness {
+    shell_completeness_ending(text).0
+}
+
+/// shell_completeness, and how the parse ended if it needs more (see
+/// shell::posix::parse::Ending).
+pub fn shell_completeness_ending(text: &str) -> (Completeness, posix::parse::Ending) {
     crate::SHELL_ENV.with(|jobs| match jobs.try_borrow() {
-        Ok(jobs) => posix::completeness_with(text, &|name| jobs.get_alias(name)),
-        Err(_) => posix::completeness(text),
+        Ok(jobs) => posix::completeness_ending(text, &|name| jobs.get_alias(name)),
+        Err(_) => posix::completeness_ending(text, &|_| None),
     })
 }
 

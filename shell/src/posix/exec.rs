@@ -4,7 +4,7 @@
 use super::ast::*;
 use super::expand::{arith_status, expand_arith, expand_pattern, expand_text, expand_words};
 use super::fds::{self, Saved, apply_redirects, apply_redirects_with, expand_redirect_targets};
-use super::parse::{ParseError, parse_at, parse_first};
+use super::parse::{ParseError, parse_at, parse_first_ending};
 use crate::builtins::{self, run_builtin};
 use crate::error::{Doing, ShellError};
 use crate::input::ScriptInput;
@@ -75,7 +75,7 @@ pub fn run_input(input: &mut impl ScriptInput, jobs: &mut Jobs, prompts: bool) -
     // End-of-file in a row that set -o ignoreeof ignored (see crate::startup::ignore_eof).
     let mut eofs = 0;
     // While the last parse waits for a line that may complete it (see
-    // crate::posix::parse::wait): what it waits for, and where in text the lines not looked at
+    // crate::posix::parse::Ending): what it waits for, and where in text the lines not looked at
     // yet start.
     let mut waiting: Option<crate::posix::parse::Wait> = None;
     let mut scanned = 0;
@@ -111,12 +111,20 @@ pub fn run_input(input: &mut impl ScriptInput, jobs: &mut Jobs, prompts: bool) -
         };
         if !rest.is_empty() && (waiting.is_none() || eof) {
             waiting = None;
-            let result = if !eof && lines.still_incomplete(rest, &|name| jobs.get_alias(name)) {
+            // How the parse ended, if it needs more.
+            let mut ending = Default::default();
+            let quick = if eof {
+                None
+            } else {
+                lines.still_incomplete(rest, &|name| jobs.get_alias(name))
+            };
+            let result = if let Some(quick) = quick {
                 known = rest.len();
+                ending = quick;
                 Ok(None)
             } else {
-                let result = parse_window_to(rest, line, eof, jobs, &mut known);
-                lines.parsed(rest, matches!(result, Ok(None)));
+                let result = parse_window_to(rest, line, eof, jobs, &mut known, &mut ending);
+                lines.parsed(rest, &ending);
                 result
             };
             if !matches!(result, Ok(None)) {
@@ -153,7 +161,7 @@ pub fn run_input(input: &mut impl ScriptInput, jobs: &mut Jobs, prompts: bool) -
                 }
                 // The line goes on in text not read yet.
                 Ok(None) => {
-                    waiting = crate::posix::parse::wait();
+                    waiting = ending.wait();
                     scanned = text.rfind('\n').map_or(at, |end| end + 1).max(at);
                 }
                 Err((err, end)) => {
@@ -242,7 +250,7 @@ pub fn run_typed(text: &str, first_line: usize, jobs: &mut Jobs) -> i32 {
     let mut line = first_line;
     let mut status = jobs.last_status();
     while !rest.is_empty() {
-        match parse_window_to(rest, line, true, jobs, &mut 0) {
+        match parse_window_to(rest, line, true, jobs, &mut 0, &mut Default::default()) {
             Ok(Some((_, 0))) | Ok(None) => break,
             Ok(Some((program, used))) => {
                 if jobs.option(Opt::Verbose) {
@@ -318,20 +326,21 @@ fn parse_window(
     eof: bool,
     jobs: &Jobs,
 ) -> Result<Option<(Program, usize)>, ParseError> {
-    parse_window_to(rest, line, eof, jobs, &mut 0).map_err(|(err, _)| err)
+    parse_window_to(rest, line, eof, jobs, &mut 0, &mut Default::default()).map_err(|(err, _)| err)
 }
 
 /// parse_window, with an error also giving how much of rest to skip: an interactive shell goes
 /// on after the line the error was found on, as bash (the rest of that line is dropped, the
 /// lines after it are read again), or after all of rest if it ended too soon.  known: how much
 /// of rest an earlier call found incomplete (it goes on from there; it is set when this one
-/// finds more).
+/// finds more).  ending: how the last parse ended, when it needs more (Ok(None)).
 fn parse_window_to(
     rest: &str,
     line: usize,
     eof: bool,
     jobs: &Jobs,
     known: &mut usize,
+    ending: &mut crate::posix::parse::Ending,
 ) -> Result<Option<(Program, usize)>, (ParseError, usize)> {
     let mut want = known.saturating_mul(2).clamp(1, rest.len().max(1));
     // The end of the text the last parse looked at.
@@ -340,7 +349,7 @@ fn parse_window_to(
         // Up to the first newline at or after want bytes (a char boundary: UTF-8 has no '\n'
         // byte inside a char).  If there is none, all the lines there are, if that is more
         // than was looked at: the caller then waits for what may end a here-document in them
-        // (see crate::posix::parse::wait), so they must all be read.
+        // (see crate::posix::parse::Ending), so they must all be read.
         let end = match rest.as_bytes()[want - 1..].iter().position(|&b| b == b'\n') {
             Some(at) => want + at,
             None if eof => rest.len(),
@@ -351,7 +360,9 @@ fn parse_window_to(
         };
         tried = end;
         let whole = eof && end == rest.len();
-        let result = parse_first(&rest[..end], &|name| jobs.get_alias(name), line, whole);
+        let result;
+        (result, *ending) =
+            parse_first_ending(&rest[..end], &|name| jobs.get_alias(name), line, whole);
         if matches!(result, Err(ParseError::Incomplete)) {
             *known = end;
         }

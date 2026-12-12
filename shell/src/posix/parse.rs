@@ -36,15 +36,30 @@ pub(crate) type Aliases<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// Parse text as a complete shell program.  aliases gives the text of an alias (pass
 /// `&|_| None` for none).
 pub fn parse(text: &str, aliases: Aliases) -> Result<Program> {
-    parse_lines(text, aliases, 1, false, &mut Vec::new()).0
+    parse_ending(text, aliases).0
 }
 
-thread_local! {
-    /// What the last parse that ran out of text stopped in (see wait).
-    static WAIT: std::cell::RefCell<Option<Wait>> = const { std::cell::RefCell::new(None) };
-    /// The last parse_first or parse_lines ran out of text at a command boundary (see
-    /// Parser::at_boundary).
-    static AT_BOUNDARY: std::cell::Cell<Option<Mark>> = const { std::cell::Cell::new(None) };
+/// parse, and how it ended if it ran out of text.
+pub fn parse_ending(text: &str, aliases: Aliases) -> (Result<Program>, Ending) {
+    let (result, _, ending) = parse_lines(text, aliases, 1, false, &mut Vec::new());
+    (result, ending)
+}
+
+/// How a parse that ran out of text (Incomplete) ended: what more text it waits for, if a line
+/// at a time can tell (see Wait), and the command boundary it ran out at, if any (see
+/// LineByLine).  Empty for a parse that didn't run out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ending {
+    wait: Option<Wait>,
+    mark: Option<Mark>,
+}
+
+impl Ending {
+    /// What the parse waits for: until a line that may end it comes, more text leaves it
+    /// incomplete (see Wait).
+    pub fn wait(self) -> Option<Wait> {
+        self.wait
+    }
 }
 
 /// A place where a parse ran out of text where a command could start (after a whole line,
@@ -140,12 +155,6 @@ impl Boundary {
     }
 }
 
-/// Did the last parse (parse_first, parse, parse_lines) that was Incomplete run out of text at a
-/// command boundary (see LineByLine)?
-pub(crate) fn incomplete_at_boundary() -> Option<Mark> {
-    AT_BOUNDARY.get()
-}
-
 /// Where plain_word looked (Source::here), and the length of the plain word there, if any.
 type PlainAt = ((u32, usize), Option<usize>);
 
@@ -191,12 +200,13 @@ pub struct LineByLine {
 const MAX_MARKS: usize = 100;
 
 impl LineByLine {
-    /// True if text (the text checked before, with more lines after it) certainly still needs
-    /// more, found without parsing all of it.  If false, parse it all and tell parsed.
-    pub fn still_incomplete(&mut self, text: &str, aliases: Aliases) -> bool {
+    /// Some (how the parse that found it ended) if text (the text checked before, with more
+    /// lines after it) certainly still needs more, found without parsing all of it.  If None,
+    /// parse it all and tell parsed.
+    pub fn still_incomplete(&mut self, text: &str, aliases: Aliases) -> Option<Ending> {
         if !text.ends_with('\n') {
             self.marks.clear();
-            return false;
+            return None;
         }
         while let Some(&(at, mark)) = self.marks.last() {
             match parse_after_boundary(&text[at..], aliases, mark) {
@@ -207,45 +217,45 @@ impl LineByLine {
                     self.marks.pop();
                     let boundary = Boundary::Parens;
                     self.marks.push((text.len(), Mark { boundary, ..mark }));
-                    return true;
+                    return Some(Ending::default());
                 }
                 // The compound command or command line is complete.
                 Some(Ok(())) => {
                     self.marks.pop();
                 }
-                Some(Err(Some(new))) if self.marks.len() < MAX_MARKS => {
-                    // A boundary in the list or compound command the text was parsed in: the
-                    // text from there says as much, and ends when it does.
-                    let same = match mark.boundary {
-                        Boundary::Parens | Boundary::ParensAfter(_) => false,
-                        Boundary::After { nested, .. } => new.level == usize::from(nested),
-                    };
-                    if same {
-                        self.marks.pop();
+                Some(Err(ending)) => match ending.mark {
+                    Some(new) if self.marks.len() < MAX_MARKS => {
+                        // A boundary in the list or compound command the text was parsed in:
+                        // the text from there says as much, and ends when it does.
+                        let same = match mark.boundary {
+                            Boundary::Parens | Boundary::ParensAfter(_) => false,
+                            Boundary::After { nested, .. } => new.level == usize::from(nested),
+                        };
+                        if same {
+                            self.marks.pop();
+                        }
+                        self.marks.push((text.len(), new));
+                        return Some(ending);
                     }
-                    self.marks.push((text.len(), new));
-                    return true;
-                }
-                Some(Err(Some(_))) => {
-                    self.marks.clear();
-                    return false;
-                }
-                Some(Err(None)) => return true,
+                    Some(_) => {
+                        self.marks.clear();
+                        return None;
+                    }
+                    None => return Some(ending),
+                },
                 // An error by itself: it may end something from before the mark.
                 None => {
                     self.marks.pop();
                 }
             }
         }
-        false
+        None
     }
 
-    /// After a parse of all of text: incomplete if it needed more (and then
-    /// incomplete_at_boundary says where it stopped).
-    pub fn parsed(&mut self, text: &str, incomplete: bool) {
+    /// After a parse of all of text, that ended so (where it stopped, if it needed more).
+    pub fn parsed(&mut self, text: &str, ending: &Ending) {
         self.marks.clear();
-        if incomplete
-            && let Some(mark) = incomplete_at_boundary()
+        if let Some(mark) = ending.mark
             && text.ends_with('\n')
         {
             self.marks.push((text.len(), mark));
@@ -259,14 +269,13 @@ impl LineByLine {
 }
 
 /// Parse text that follows a command boundary (see LineByLine), as LineByLine says: Some(Ok)
-/// if it is complete, Some(Err(the boundary it ran out at and the lists it was in, if any)) if
-/// it needs more, None if it is an error.
+/// if it is complete, Some(Err(how it ended: the boundary it ran out at and the lists it was
+/// in, if any)) if it needs more, None if it is an error.
 fn parse_after_boundary(
     text: &str,
     aliases: Aliases,
     after: Mark,
-) -> Option<std::result::Result<(), Option<Mark>>> {
-    set_wait(None);
+) -> Option<std::result::Result<(), Ending>> {
     let text = match after.boundary {
         Boundary::After { start, .. } | Boundary::ParensAfter(start) => &format!("{start}{text}"),
         Boundary::Parens => text,
@@ -277,43 +286,38 @@ fn parse_after_boundary(
     let result = parser
         .incomplete(result)
         .and_then(|mut program| parser.finish(&mut program));
-    note_end(&parser, &result);
+    let ending = note_end(&parser, &result);
     match result {
         Ok(()) => Some(Ok(())),
         // (What it ran out in is waited for as after any parse.)
-        Err(ParseError::Incomplete) => Some(Err(incomplete_at_boundary())),
+        Err(ParseError::Incomplete) => Some(Err(ending)),
         Err(ParseError::Syntax(_)) => None,
     }
 }
 
-/// After a parse of text that is not all there is: what it waits for, if it ran out of text
-/// (see wait), and where (see incomplete_at_boundary).
-fn note_end<T>(parser: &Parser, result: &Result<T>) {
-    let incomplete = matches!(result, Err(ParseError::Incomplete));
-    if !incomplete {
-        set_wait(None);
-    } else if wait().is_none()
-        && !parser.whole
-        && !parser.arith_fell_back
-        && parser.src.continued_at_end()
-    {
+/// After a parse of text that is not all there is: if it ran out of text, what it waits for
+/// (see Wait) and where (see LineByLine).
+fn note_end<T>(parser: &Parser, result: &Result<T>) -> Ending {
+    if !matches!(result, Err(ParseError::Incomplete)) {
+        return Ending::default();
+    }
+    let mut wait = parser.wait.take();
+    if wait.is_none() && !parser.whole && !parser.arith_fell_back && parser.src.continued_at_end() {
         // (A line that makes the text an error is found once a line that may end this
         // comes: the error, and where it is, are the same.)
-        set_wait(Some(Wait::Continued));
+        wait = Some(Wait::Continued);
     }
-    AT_BOUNDARY.set(match parser.at_boundary {
-        Some((boundary, level)) if incomplete => Some(Mark {
-            boundary,
-            level,
-            top: parser.one_line
-                && match boundary {
-                    // (In (...) the text after the boundary is parsed by itself: no line ends.)
-                    Boundary::Parens | Boundary::ParensAfter(_) => false,
-                    Boundary::After { nested, .. } => level == usize::from(nested),
-                },
-        }),
-        _ => None,
+    let mark = parser.at_boundary.map(|(boundary, level)| Mark {
+        boundary,
+        level,
+        top: parser.one_line
+            && match boundary {
+                // (In (...) the text after the boundary is parsed by itself: no line ends.)
+                Boundary::Parens | Boundary::ParensAfter(_) => false,
+                Boundary::After { nested, .. } => level == usize::from(nested),
+            },
     });
+    Ending { wait, mark }
 }
 
 /// Why a parse ran out of text, when what comes next can be checked a line at a time: until a
@@ -399,16 +403,6 @@ impl HereDocWait {
     }
 }
 
-/// If the last parse (parse, parse_at, parse_first) was incomplete in a way that can be
-/// checked a line at a time, what it waits for (see Wait).
-pub fn wait() -> Option<Wait> {
-    WAIT.with(|wait| wait.borrow().clone())
-}
-
-fn set_wait(wait: Option<Wait>) {
-    WAIT.with(|cell| *cell.borrow_mut() = wait);
-}
-
 /// parse, for text that starts on line first_line of its script, to run: each command gets its
 /// line (Command::line) counted from there, and an error makes its line the current one
 /// (crate::lineno), so the message says where it is (for an unexpected end, where the text
@@ -416,7 +410,7 @@ fn set_wait(wait: Option<Wait>) {
 /// at the end is itself.
 pub fn parse_at(text: &str, aliases: Aliases, first_line: usize) -> Result<Program> {
     let mut warnings = Vec::new();
-    let (result, line) = parse_lines(text, aliases, first_line, true, &mut warnings);
+    let (result, line, _) = parse_lines(text, aliases, first_line, true, &mut warnings);
     if result.is_err() {
         crate::set_lineno(line);
     } else {
@@ -437,13 +431,23 @@ fn print_warnings(warnings: Vec<String>) {
 /// bodies of its here-documents after it), as sh reads a script: returns it and how many bytes
 /// of text it took.  Unless whole (the text is all there is), a line that may go on in more
 /// text is Incomplete.  Blank lines and comments alone are an empty program.
+#[cfg(test)]
 pub(crate) fn parse_first(
     text: &str,
     aliases: Aliases,
     first_line: usize,
     whole: bool,
 ) -> Result<(Program, usize)> {
-    set_wait(None);
+    parse_first_ending(text, aliases, first_line, whole).0
+}
+
+/// parse_first, and how it ended if it ran out of text.
+pub(crate) fn parse_first_ending(
+    text: &str,
+    aliases: Aliases,
+    first_line: usize,
+    whole: bool,
+) -> (Result<(Program, usize)>, Ending) {
     let mut parser = Parser::new(text, aliases, first_line);
     parser.whole = whole;
     parser.one_line = true;
@@ -452,13 +456,13 @@ pub(crate) fn parse_first(
         parser.finish(&mut program)?;
         Ok((program, parser.src.script_read()))
     });
-    note_end(&parser, &result);
+    let ending = note_end(&parser, &result);
     if result.is_err() {
         crate::set_lineno(parser.error_line(&result));
     } else {
         print_warnings(parser.warnings);
     }
-    result
+    (result, ending)
 }
 
 /// Text to be expanded as a here-document body is (parameters, `$(...)`, `$((...))` and
@@ -467,22 +471,18 @@ pub(crate) fn parse_expandable(text: &str) -> Result<Word> {
     let mut parser = Parser::new(text, &|_| None, crate::lineno());
     let parts = parser.dquoted(true)?;
     let mut word = Word(vec![WordPart::DQuoted(parts)]);
-    let result = parser.fill_heredocs_word(&mut word);
-    // Not a reader's parse: nothing waits.
-    set_wait(None);
-    result.map(|()| word)
+    parser.fill_heredocs_word(&mut word).map(|()| word)
 }
 
 /// parse_at, without making the line of an error the current one (it is returned) or printing
-/// warnings (they are added to warnings).
+/// warnings (they are added to warnings); and how it ended if it ran out of text.
 fn parse_lines(
     text: &str,
     aliases: Aliases,
     first_line: usize,
     whole: bool,
     warnings: &mut Vec<String>,
-) -> (Result<Program>, usize) {
-    set_wait(None);
+) -> (Result<Program>, usize, Ending) {
     let mut parser = Parser::new(text, aliases, first_line);
     parser.whole = whole;
     let result = parser.program(None, &[]);
@@ -490,10 +490,10 @@ fn parse_lines(
         parser.finish(&mut program)?;
         Ok(program)
     });
-    note_end(&parser, &result);
+    let ending = note_end(&parser, &result);
     let line = parser.error_line(&result);
     warnings.append(&mut parser.warnings);
-    (result, line)
+    (result, line, ending)
 }
 
 /// Text as written, without its line continuations (as a message shows it).
@@ -584,6 +584,9 @@ struct Parser<'a> {
     /// the frame, or None if the word isn't plain.  (Where a command starts, it is asked
     /// several times: for a reserved word, an alias, a function's name.)
     plain_at: std::cell::Cell<Option<PlainAt>>,
+    /// What the parse waits for, if it ran out of text in a way that can be checked a line at
+    /// a time (see Ending).
+    wait: std::cell::RefCell<Option<Wait>>,
     /// How many $(...) the parser is inside.
     depth: usize,
     /// Parsing the value of an assignment (x=...): in ${x-word} there, a ~ after a : is expanded
@@ -645,6 +648,7 @@ impl<'a> Parser<'a> {
             arith_fell_back: false,
             scratch_words: Vec::new(),
             plain_at: std::cell::Cell::new(None),
+            wait: std::cell::RefCell::new(None),
             depth: 0,
             assign_value: false,
         }
@@ -1904,7 +1908,7 @@ impl<'a> Parser<'a> {
                 // Read it again as commands, from where it started: aliases substituted on the
                 // way are taken back, and here-documents met are read again (one the text ran
                 // out in is waited for only if that reading runs out in it too).
-                set_wait(None);
+                *self.wait.borrow_mut() = None;
                 self.arith_squotes = squotes;
                 self.at_boundary = None;
                 self.arith_fell_back |=
@@ -1919,8 +1923,12 @@ impl<'a> Parser<'a> {
             Err(ParseError::Incomplete) => {
                 // Only a line that may end or break the arithmetic changes that (a long
                 // `((...) &&` on a pipe isn't parsed again for every line).
-                if wait().is_none() && !self.arith_fell_back && !self.whole && !self.too_deep {
-                    set_wait(Some(Wait::Arith));
+                if self.wait.borrow().is_none()
+                    && !self.arith_fell_back
+                    && !self.whole
+                    && !self.too_deep
+                {
+                    *self.wait.borrow_mut() = Some(Wait::Arith);
                 }
                 Err(ParseError::Incomplete)
             }
@@ -2279,7 +2287,7 @@ impl<'a> Parser<'a> {
         }
         self.bump();
         // Its text is all there (the closing ` was found).
-        let (program, _) = parse_lines(&text, self.aliases, line, true, &mut self.warnings);
+        let (program, _, _) = parse_lines(&text, self.aliases, line, true, &mut self.warnings);
         let program = program.map_err(|err| match err {
             ParseError::Incomplete => ParseError::Syntax("unexpected end of file in `...`".into()),
             err => err,
@@ -2304,19 +2312,19 @@ impl<'a> Parser<'a> {
             // The lines may make a `((` before it arithmetic, without this here-document.
             return ParseError::Incomplete;
         }
-        set_wait(Some(Wait::HereDoc(HereDocWait {
+        *self.wait.borrow_mut() = Some(Wait::HereDoc(HereDocWait {
             delimiter: heredoc.delimiter.clone(),
             strip_tabs: heredoc.strip_tabs,
             quoted: heredoc.quoted,
             joined: joined.to_string(),
-        })));
+        }));
         ParseError::Incomplete
     }
 
     /// The text ran out in a quote: Incomplete, noting it (see wait_for).
     fn in_quote(&self, quote: char) -> ParseError {
         if !self.arith_fell_back && !self.whole {
-            set_wait(Some(Wait::Quote(quote)));
+            *self.wait.borrow_mut() = Some(Wait::Quote(quote));
         }
         ParseError::Incomplete
     }
@@ -2412,8 +2420,6 @@ impl<'a> Parser<'a> {
                 Ok(word)
             })
         };
-        // The body is all there: nothing in it waits for more.
-        set_wait(None);
         word.map_err(|err| match err {
             ParseError::Incomplete => {
                 ParseError::Syntax("unexpected end of file in a here-document".into())
@@ -3112,7 +3118,7 @@ mod tests {
     }
 
     thread_local! {
-        /// How many times line_by_line_with found a Wait (see wait) said a line needs more.
+        /// How many times line_by_line_with found a Wait said a line needs more.
         static WAITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// How many lines line_by_line_with adds at a time.
         static LINES_AT_A_TIME: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
@@ -3120,8 +3126,9 @@ mod tests {
         static WHOLE_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    /// line_by_line, with aliases.  It checks the waits (see wait) the same way: when one says
-    /// a line can't end it, a parse of all the text must say it needs more.
+    /// line_by_line, with aliases.  It checks the waits (see Ending) the same way: when one
+    /// says a line can't end it, a parse of all the text must say it needs more.  As the
+    /// readers do, it waits for what LineByLine's own parse ran out in when that answered.
     fn line_by_line_with(script: &str, aliases: Aliases) -> usize {
         let mut lines = LineByLine::default();
         let mut text = String::new();
@@ -3140,12 +3147,12 @@ mod tests {
                 let more = lines.still_incomplete(&text, aliases);
                 // A parse of the first command line (as the shell's reader), or of the whole
                 // text (as slosh's), which is taken whole once complete.
-                let full = if WHOLE_TEXT.get() {
-                    parse_lines(&text, aliases, 1, false, &mut Vec::new())
-                        .0
-                        .map(|_| (Program::default(), text.len()))
+                let (full, ending) = if WHOLE_TEXT.get() {
+                    let (result, _, ending) =
+                        parse_lines(&text, aliases, 1, false, &mut Vec::new());
+                    (result.map(|_| (Program::default(), text.len())), ending)
                 } else {
-                    parse_first(&text, aliases, 1, false)
+                    parse_first_ending(&text, aliases, 1, false)
                 };
                 let incomplete = matches!(full, Err(ParseError::Incomplete));
                 if std::mem::take(&mut waits) {
@@ -3156,8 +3163,12 @@ mod tests {
                     );
                     WAITED.set(WAITED.get() + 1);
                 }
-                waiting = if incomplete { wait() } else { None };
-                if more {
+                waiting = match &more {
+                    Some(quick) => quick.clone().wait(),
+                    None if incomplete => ending.clone().wait(),
+                    None => None,
+                };
+                if more.is_some() {
                     assert!(
                         matches!(full, Err(ParseError::Incomplete)),
                         "{script:?}: LineByLine said {text:?} needs more, the parse: {full:?}"
@@ -3165,7 +3176,7 @@ mod tests {
                     quick += 1;
                     break;
                 }
-                lines.parsed(&text, matches!(full, Err(ParseError::Incomplete)));
+                lines.parsed(&text, &ending);
                 match full {
                     Ok((_, used)) if used > 0 => {
                         text.drain(..used);
@@ -3362,11 +3373,9 @@ mod tests {
         }
         // Nor does it wait for a here-document after such a `((`: the next line may end it as
         // arithmetic.
-        assert!(matches!(
-            parse_first("(( <<'E' \n", &|_| None, 1, false),
-            Err(ParseError::Incomplete)
-        ));
-        assert_eq!(wait(), None);
+        let (result, ending) = parse_first_ending("(( <<'E' \n", &|_| None, 1, false);
+        assert!(matches!(result, Err(ParseError::Incomplete)));
+        assert_eq!(ending.wait(), None);
         assert!(parse_first("(( <<'E' \nx )) ; echo hi\n", &|_| None, 1, false).is_ok());
     }
 

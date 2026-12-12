@@ -96,11 +96,19 @@ pub fn completeness(text: &str) -> Completeness {
 
 /// completeness, with aliases (an alias's text can need more: alias a=''; `echo | a`).
 pub fn completeness_with(text: &str, aliases: parse::Aliases) -> Completeness {
-    match parse(text, aliases) {
+    completeness_ending(text, aliases).0
+}
+
+/// completeness_with, and how the parse ended if it needs more (for a reader that checks a
+/// command a line at a time: see parse::LineByLine and parse::Ending).
+pub fn completeness_ending(text: &str, aliases: parse::Aliases) -> (Completeness, parse::Ending) {
+    let (result, ending) = parse::parse_ending(text, aliases);
+    let completeness = match result {
         Ok(_) => Completeness::Complete,
         Err(ParseError::Incomplete) => Completeness::Incomplete,
         Err(ParseError::Syntax(msg)) => Completeness::Error(msg),
-    }
+    };
+    (completeness, ending)
 }
 
 #[cfg(test)]

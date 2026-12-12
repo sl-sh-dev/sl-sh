@@ -1341,7 +1341,7 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
     let mut unit_line = 1;
     let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
     let prompts = interactive && POSIX_FIRST.get() && input.prompts();
-    // What a shell command that needs more lines waits for (see shell::posix::parse::wait).
+    // What a shell command that needs more lines waits for (see shell::posix::parse::Ending).
     let mut waiting: Option<shell::posix::parse::Wait> = None;
     // A shell command read a line at a time (see shell::posix::parse::LineByLine).
     let mut lines = shell::posix::parse::LineByLine::default();
@@ -1416,10 +1416,9 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             }
             waiting = None;
         }
-        if !unit_complete_by_line(&unit, mode, &mut lines) {
-            waiting = shell_unit(&unit, mode)
-                .then(shell::posix::parse::wait)
-                .flatten();
+        let (complete, wait) = unit_complete_by_line(&unit, mode, &mut lines);
+        if !complete {
+            waiting = wait.filter(|_| shell_unit(&unit, mode));
             // With the rest of the text there, take the rest of the command at once.
             let Some(extra) = input
                 .rest()
@@ -1483,40 +1482,39 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
 
 /// unit_complete, for a unit read a line at a time: a shell command is checked with lines
 /// (shell::posix::parse::LineByLine), so a long one isn't parsed again in full for each line.
+/// If it isn't complete, also what the shell text waits for (see shell::posix::parse::Ending).
 fn unit_complete_by_line(
     unit: &str,
     mode: Option<ScriptMode>,
     lines: &mut shell::posix::parse::LineByLine,
-) -> bool {
+) -> (bool, Option<shell::posix::parse::Wait>) {
     let either = mode.is_none() && !shell_unit(unit, mode);
     if either {
         // A `(` line, Lisp or shell (see mode::input_complete): balanced Lisp ends it, else
         // the shell text as below, so a long shell command isn't parsed again for every line.
         if mode::lisp_balanced(unit.trim()) {
             lines.reset();
-            return true;
+            return (true, None);
         }
     } else if !shell_unit(unit, mode) {
-        return unit_complete(unit, mode);
+        return (unit_complete(unit, mode), None);
     }
-    // (The text shell_completeness checks.)
+    // (The text shell_completeness checks; for a shell unit, unit_complete is that it is not
+    // Incomplete.)
     let text = unit.trim_start();
     let more = SHELL_ENV.with(|jobs| match jobs.try_borrow() {
         Ok(jobs) => lines.still_incomplete(text, &|name| jobs.get_alias(name)),
         Err(_) => lines.still_incomplete(text, &|_| None),
     });
-    if more {
-        return false;
+    if let Some(ending) = more {
+        return (false, ending.wait());
     }
-    if either {
-        let incomplete = mode::shell_completeness(text) == shell::posix::Completeness::Incomplete;
-        lines.parsed(text, incomplete);
-        // (Shell text that needs more isn't a whole `((...))` either.)
-        return !incomplete && unit_complete(unit, mode);
-    }
-    let complete = unit_complete(unit, mode);
-    lines.parsed(text, !complete);
-    complete
+    let (completeness, ending) = mode::shell_completeness_ending(text);
+    lines.parsed(text, &ending);
+    let incomplete = completeness == shell::posix::Completeness::Incomplete;
+    // (Shell text that needs more isn't a whole `((...))` either.)
+    let complete = !incomplete && (!either || unit_complete(unit, mode));
+    (complete, ending.wait())
 }
 
 /// Is a unit of script text complete (see run_units)?
