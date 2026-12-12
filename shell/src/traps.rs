@@ -248,11 +248,8 @@ fn set(sig: i32, action: &Action, jobs: &mut Jobs) -> Result<(), nix::errno::Err
         // gives the default for a signal ignored when the shell started, not the ignoring
         // (POSIX lets an interactive shell change that); except the interactive shell's own
         // (SIGINT, SIGTERM ...), which stay as it set them.
-        // An asynchronous list's ignored SIGINT and SIGQUIT are the shell's doing too: trap -
-        // gives the default (POSIX 2.11).
-        if signals::async_ignored(sig) && action.sa_sigaction == libc::SIG_IGN {
-            return (signals::default_action(), false);
-        }
+        // An asynchronous list's ignored SIGINT and SIGQUIT stay ignored after trap -, as in
+        // bash and dash (the else below: they are kept ignored).
         if signals::ignored_at_startup(sig) && !signals::ignored_on_entry(sig) {
             if action.sa_sigaction == libc::SIG_IGN && !(interactive && interactive_own(sig)) {
                 (signals::default_action(), false)

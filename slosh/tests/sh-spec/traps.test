@@ -334,3 +334,28 @@ E
 $SH -i m.sh 2>/dev/null
 ## stdout:
 blocked=0 ignored=0
+
+#### trap - in a background list leaves SIGINT ignored (bash, dash)
+{ trap - INT; sh -c 'kill -INT $PPID'; echo "int alive"; } &
+wait
+{ trap - INT; sh -c 'kill -INT $$'; echo "child alive"; } &
+wait
+## stdout:
+int alive
+child alive
+
+#### trap - in a background list leaves SIGQUIT ignored (bash, dash)
+{ trap - QUIT; sh -c 'kill -QUIT $PPID'; echo "quit alive"; } &
+wait
+# bash --posix gives SIGQUIT (only) its default action.
+## skip: bash
+## stdout: quit alive
+
+#### a background list can still trap SIGINT, and trap - ignores it again (bash)
+{ trap 'echo trapped' INT; sh -c 'kill -INT $PPID'; trap - INT; sh -c 'kill -INT $PPID'; echo alive; } &
+wait
+# dash doesn't let the list trap it.
+## skip: dash
+## stdout:
+trapped
+alive

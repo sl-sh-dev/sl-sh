@@ -901,9 +901,10 @@ fn start_pipeline(commands: &[Command], job: &mut Job, jobs: &mut Jobs) -> Resul
 /// SIGQUIT (they are for the foreground job, which shares the process group) and (if stdin)
 /// read from /dev/null.
 fn background_child_setup(stdin: bool) {
-    // Kept ignored in the commands it runs too (a subshell forks again).
-    crate::signals::async_ignore(nix::sys::signal::Signal::SIGINT);
-    crate::signals::async_ignore(nix::sys::signal::Signal::SIGQUIT);
+    // Kept ignored in the commands it runs too (a subshell forks again), and after `trap -`
+    // (bash and dash; a trap can still catch them, as in bash).
+    crate::signals::keep_ignored(nix::sys::signal::Signal::SIGINT);
+    crate::signals::keep_ignored(nix::sys::signal::Signal::SIGQUIT);
     if stdin {
         fds::stdin_from_null();
     }

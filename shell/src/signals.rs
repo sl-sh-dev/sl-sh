@@ -660,21 +660,6 @@ pub(crate) fn keep_ignored(sig: Signal) {
     KEEP_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
 }
 
-/// Signals (a bit per number) the shell ignores because it is an asynchronous list without job
-/// control (SIGINT and SIGQUIT): trap - there gives the default action (POSIX 2.11).
-static ASYNC_IGNORED: AtomicU64 = AtomicU64::new(0);
-
-/// Ignore sig, and keep it ignored in children, for an asynchronous list (see ASYNC_IGNORED).
-pub(crate) fn async_ignore(sig: Signal) {
-    keep_ignored(sig);
-    ASYNC_IGNORED.fetch_or(bit(sig as i32), Ordering::Relaxed);
-}
-
-/// Is sig ignored because this is an asynchronous list (see async_ignore)?
-pub(crate) fn async_ignored(sig: i32) -> bool {
-    ASYNC_IGNORED.load(Ordering::Relaxed) & bit(sig) != 0
-}
-
 /// Should sig stay ignored in a child (see keep_ignored)?
 pub(crate) fn kept_ignored(sig: Signal) -> bool {
     KEEP_IGNORED.load(Ordering::Relaxed) & bit(sig as i32) != 0
