@@ -17,7 +17,6 @@ use crate::signals::{note_interrupt, test_clear_sigint};
 use nix::libc;
 use nix::sys::signal::{self, SigHandler, Signal, kill};
 use nix::sys::termios;
-use nix::sys::wait::{self, WaitPidFlag, WaitStatus};
 use nix::unistd::{self, Gid, Uid};
 
 mod stack;
@@ -233,6 +232,8 @@ impl Platform for Sys {
                 }
             }
             reset_child_signals();
+            // A Ctrl-C the shell noted is the shell's to act on, not the child's (I6).
+            let _ = crate::signals::take_interrupt();
             crate::signals::forget_wake();
             // A trapped signal that came since the fork now gets its default action here.
             crate::signals::block_trapped(false);
@@ -911,51 +912,55 @@ fn wait_pid(pid: UnixPid, job: &mut Job, block: bool) -> (bool, Option<i32>) {
     // Only a job under job control stops (and goes back to the shell): without job control a
     // stopped process is waited for until it ends, as in sh.
     let mut opts = if job.interactive() {
-        WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED
+        libc::WUNTRACED | libc::WCONTINUED
     } else {
-        WaitPidFlag::empty()
+        0
     };
     if !block {
-        opts.insert(WaitPidFlag::WNOHANG);
+        opts |= libc::WNOHANG;
     }
-    match wait::waitpid(unistd::Pid::from_raw(pid.0), Some(opts)) {
-        Err(nix::errno::Errno::EINTR) => (false, None),
-        Err(nix::errno::Errno::ECHILD) => {
+    // (libc's waitpid, not nix's: nix fails with EINVAL for a status with a signal it has no
+    // name for, such as Linux's real-time signals, and the status is lost.)
+    let mut status = 0;
+    // SAFETY: status is an int for waitpid to write.
+    let waited = unsafe { libc::waitpid(pid.0, &mut status, opts) };
+    if waited < 0 {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => return (false, None),
             // Already reaped, the status is lost.
-            job.process_error(pid);
-            (true, None)
-        }
-        Err(err) => {
-            errln!(
+            Some(libc::ECHILD) => {}
+            _ => errln!(
                 "{}: cannot wait for {pid}: {}",
                 crate::msg_prefix(),
-                err.desc()
-            );
-            job.process_error(pid);
-            (true, None)
+                crate::error_reason(&err)
+            ),
         }
-        Ok(WaitStatus::Exited(_, status)) => {
-            job.process_done(pid, status);
-            (true, Some(status))
-        }
-        Ok(WaitStatus::Stopped(_, signal)) => {
-            job.mark_stopped(signal as i32);
-            (true, Some(128 + signal as i32))
-        }
-        Ok(WaitStatus::Signaled(pid, signal, _core_dumped)) => {
-            job.process_signaled(UnixPid(pid.into()), signal as i32);
-            (true, Some(128 + signal as i32))
-        }
-        Ok(WaitStatus::Continued(_)) => {
-            // Continued by someone else (kill -CONT).
-            job.mark_running();
-            (false, None)
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        Ok(WaitStatus::PtraceEvent(_pid, _signal, _)) => (false, None),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        Ok(WaitStatus::PtraceSyscall(_pid)) => (false, None),
-        Ok(WaitStatus::StillAlive) => (false, None),
+        job.process_error(pid);
+        return (true, None);
+    }
+    if waited == 0 {
+        // Still running (WNOHANG).
+        return (false, None);
+    }
+    if libc::WIFEXITED(status) {
+        let status = libc::WEXITSTATUS(status);
+        job.process_done(pid, status);
+        (true, Some(status))
+    } else if libc::WIFSIGNALED(status) {
+        let signal = libc::WTERMSIG(status);
+        job.process_signaled(pid, signal);
+        (true, Some(128 + signal))
+    } else if libc::WIFSTOPPED(status) {
+        let signal = libc::WSTOPSIG(status);
+        job.mark_stopped(signal);
+        (true, Some(128 + signal))
+    } else if libc::WIFCONTINUED(status) {
+        // Continued by someone else (kill -CONT).
+        job.mark_running();
+        (false, None)
+    } else {
+        (false, None)
     }
 }
 

@@ -184,3 +184,10 @@ echo "spec then pid $?"
 spec again 3
 pid again 127
 spec then pid 6
+
+#### M20: a child killed by a real-time signal (Linux) gives 128 plus its number
+# Signal 34 is SIGRTMIN on Linux; elsewhere it doesn't exist and kill fails (1).
+sh -c 'kill -34 $$' 2>/dev/null; s=$?
+case $s in 162|1) echo ok ;; *) echo "status $s" ;; esac
+## stdout:
+ok
