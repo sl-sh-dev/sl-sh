@@ -50,7 +50,7 @@ use crate::shell_builtins::add_shell_builtins;
 use debug::*;
 use shell::builtins::expand_tilde;
 use shell::config::{ScriptMode, get_config};
-use shell::platform::{Platform, STDIN_FILENO, Sys};
+use shell::platform::{Platform, STDERR_FILENO, STDIN_FILENO, Sys};
 use sl_compiler::load_eval::{
     BUILTINS, COLORS_LISP_NAME, CORE_LISP_NAME, SLSHRC, SLSHRC_NAME, add_load_builtins,
     load_internal,
@@ -696,7 +696,9 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             if mode != Some(ScriptMode::Posix) {
                 load_core_slosh();
             }
-            if Sys::is_tty(STDIN_FILENO) {
+            // POSIX first, interactive only if stderr is a terminal too (POSIX, bash; see the
+            // shell binary).  slosh's own REPL looks at stdin.
+            if Sys::is_tty(STDIN_FILENO) && (!posix_first || Sys::is_tty(STDERR_FILENO)) {
                 if posix_first {
                     // Interactive on the terminal before .profile and $ENV run (as sh).
                     SHELL_ENV.with(|jobs| {

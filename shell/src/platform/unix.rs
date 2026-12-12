@@ -670,6 +670,7 @@ pub struct UnixTermSettings(termios::Termios);
 pub(crate) const RLIM_INFINITY: u64 = libc::RLIM_INFINITY as u64;
 
 pub const STDIN_FILENO: UnixFileDesc = UnixFileDesc(0);
+pub const STDERR_FILENO: UnixFileDesc = UnixFileDesc(2);
 
 trait IsMinusOne {
     fn is_minus_one(&self) -> bool;
