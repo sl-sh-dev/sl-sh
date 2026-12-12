@@ -70,10 +70,11 @@ pub(super) fn lowest_address() -> usize {
 }
 
 /// Linux's main thread: its stack grows on demand up to the stack size limit.  glibc's
-/// attributes count that, but with no limit they go down to the next mapping: keep above the
-/// guard gap the kernel leaves there (256 pages: up to 16 MB with 64 KB pages).  musl's give
-/// only what is mapped so far: use the top less the limit (unknown, 0, with no limit).  None
-/// for other threads (their attributes are right).
+/// attributes count that, but when the limit reaches past the next mapping down (no limit, or
+/// one raised at run time) they go down to that mapping: keep above the guard gap the kernel
+/// leaves there (see above_guard_gap; if unknown, 16 MB with no limit: 256 pages of 64 KB).
+/// musl's give only what is mapped so far: use the top less the limit (unknown, 0, with no
+/// limit).  None for other threads (their attributes are right).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn main_thread_low(low: usize, top: usize) -> Option<usize> {
     const GUARD_GAP: usize = 16 << 20;
@@ -94,12 +95,42 @@ fn main_thread_low(low: usize, top: usize) -> Option<usize> {
             } else {
                 top.saturating_sub(limit.rlim_cur as usize)
             }
-        } else if unlimited {
-            low + GUARD_GAP
         } else {
-            low
+            match above_guard_gap(top) {
+                Some(gap_end) => low.max(gap_end),
+                None if unlimited => low + GUARD_GAP,
+                None => low,
+            }
         })
     }
+}
+
+/// glibc's main thread: where the kernel stops the stack growing above the mapping below it.
+/// glibc's attributes stop at that mapping when the limit would reach past it (no limit, or
+/// a limit raised at run time), but the kernel keeps a gap above it too (stack_guard_gap: 256
+/// pages, 1 MB with 4 KB pages, more than RESERVE).  From /proc/self/maps, which glibc reads
+/// for the attributes too; None if it can't be read (or isn't needed: musl).  top is the attributes' top, in the
+/// stack's mapping.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn above_guard_gap(top: usize) -> Option<usize> {
+    const GAP_PAGES: usize = 256;
+    if cfg!(target_env = "musl") {
+        return None;
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut below = 0;
+    for line in maps.lines() {
+        let (from, to) = line.split_whitespace().next()?.split_once('-')?;
+        let from = usize::from_str_radix(from, 16).ok()?;
+        let to = usize::from_str_radix(to, 16).ok()?;
+        if from < top && top <= to {
+            // SAFETY: sysconf only takes an integer.
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+            return Some(below + GAP_PAGES * page);
+        }
+        below = to;
+    }
+    None
 }
 
 /// Fill attr in for the calling thread (true if done: destroy it after).

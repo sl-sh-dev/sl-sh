@@ -254,6 +254,29 @@ echo st=$?
 ## stdout: st=2
 ## stderr: nonempty
 
+#### deep nesting is an error, not a crash, after the stack limit is raised at run time
+# Linux without address randomization: the mapping below the stack is 128 MB down.  With a
+# larger limit glibc says the stack ends there, but the kernel keeps 1 MB free above it, more
+# than the shell's reserve.  Where setarch -R or the larger limit isn't allowed, nothing is
+# tested.
+cat > deep.sh <<'END'
+ulimit -s 2000000 2>/dev/null || exit 3
+x=$(awk 'BEGIN { for (i = 0; i < 100000; i++) printf "{ "; printf "true"; for (i = 0; i < 100000; i++) printf "; }" }')
+eval "$x"
+END
+if command -v setarch >/dev/null 2>&1 && setarch -R true 2>/dev/null; then
+    setarch -R $SH deep.sh >/dev/null 2>&1
+    st=$?
+    case $st in
+        0 | 2 | 3) echo "no crash" ;;
+        *) echo "status $st" ;;
+    esac
+else
+    echo "no crash"
+fi
+## skip: bash dash
+## stdout: no crash
+
 #### recursion that fails deep down doesn't loop forever
 f() { while true; do x=$((1 + 2)); f; break; done; }
 (f)
