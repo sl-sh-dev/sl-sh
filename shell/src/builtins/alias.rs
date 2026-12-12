@@ -47,11 +47,15 @@ pub(super) fn alias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// unalias [-a] NAME..., as in sh.
 pub(super) fn unalias(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut args = args.into_iter().peekable();
-    // Options (-a), up to the first operand or --.
-    while let Some(arg) = args.next_if(|arg| arg.len() > 1 && arg.as_bytes()[0] == b'-') {
+    // The option (-a) or --, before the first operand.
+    if let Some(arg) = args.next_if(|arg| arg.len() > 1 && arg.as_bytes()[0] == b'-') {
         match arg.to_string_lossy().as_ref() {
-            "--" => break,
-            "-a" => jobs.clear_aliases(),
+            "--" => {}
+            // Every alias: names after it are ignored, as in bash and dash (L18).
+            "-a" => {
+                jobs.clear_aliases();
+                return 0;
+            }
             arg => {
                 builtin_error("unalias", format!("{arg}: invalid option"));
                 errln!("unalias: usage: unalias [-a] name [name ...]");

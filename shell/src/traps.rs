@@ -99,7 +99,8 @@ enum Action {
 
 /// The condition named by spec: EXIT or 0, or a signal (INT, SIGINT, int, 2).
 fn condition(spec: &str) -> Option<i32> {
-    if spec.eq_ignore_ascii_case("EXIT") || spec == "0" {
+    // (0, 00 ...: as bash and dash, L20.)
+    if spec.eq_ignore_ascii_case("EXIT") || (!spec.is_empty() && spec.bytes().all(|b| b == b'0')) {
         return Some(0);
     }
     Sys::signal_number(spec).filter(|sig| *sig > 0)
@@ -136,7 +137,7 @@ pub(crate) fn trap(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             }
             "-p" => print = true,
             "-l" => {
-                crate::builtins::print_signal_names();
+                crate::builtins::print_signal_table();
                 return 0;
             }
             opt if opt.len() > 1 && opt.starts_with('-') => {
@@ -228,10 +229,6 @@ fn list(conditions: &[String], all: bool, jobs: &mut Jobs) -> i32 {
 
 /// Set what happens for condition sig.
 fn set(sig: i32, action: &Action, jobs: &mut Jobs) -> Result<(), nix::errno::Errno> {
-    // KILL and STOP can't be caught or ignored; as sh, that is not an error.
-    if sig == libc::SIGKILL || sig == libc::SIGSTOP {
-        return Ok(());
-    }
     let interactive = jobs.interactive();
     let traps = jobs.traps();
     traps.listing = None;
@@ -243,11 +240,13 @@ fn set(sig: i32, action: &Action, jobs: &mut Jobs) -> Result<(), nix::errno::Err
         }
         return Ok(());
     }
-    if sig == 0 {
+    // KILL and STOP can't be caught or ignored; as sh, that is not an error, and as bash the
+    // trap is kept and listed (L20).  Like EXIT, they have no handler.
+    if sig == 0 || sig == libc::SIGKILL || sig == libc::SIGSTOP {
         match action {
-            Action::Reset => traps.actions.remove(&0),
-            Action::Ignore => traps.actions.insert(0, String::new()),
-            Action::Run(command) => traps.actions.insert(0, command.clone()),
+            Action::Reset => traps.actions.remove(&sig),
+            Action::Ignore => traps.actions.insert(sig, String::new()),
+            Action::Run(command) => traps.actions.insert(sig, command.clone()),
         };
         return Ok(());
     }

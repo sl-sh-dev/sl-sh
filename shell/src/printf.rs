@@ -368,17 +368,17 @@ fn format_once(format: &[u8], operands: &mut Operands, out: &mut Vec<u8>) -> Res
             b'c' => {
                 // An empty argument is a NUL byte (as C's %c of '\0').
                 let first = vec![operands.text().first().copied().unwrap_or(0)];
-                out.extend(pad(&spec, &first));
+                out.extend(pad(&spec, &first, true));
             }
             b's' => {
                 let text = operands.text().to_vec();
-                out.extend(pad(&spec, &text));
+                out.extend(pad(&spec, &text, true));
             }
             b'b' => {
                 let text = operands.text().to_vec();
                 let mut expanded = Vec::new();
                 let stop = escapes(&text, true, &mut expanded);
-                out.extend(pad(&spec, &expanded));
+                out.extend(pad(&spec, &expanded, false));
                 if stop {
                     return Ok(true);
                 }
@@ -438,11 +438,13 @@ fn c_format(spec: &str, arg: Arg) -> Result<Vec<u8>, String> {
 }
 
 /// Text in a field as %s does it: cut to the precision, then padded to the width (on the left,
-/// or on the right with the - flag).  Counted in bytes, as C does.
-fn pad(spec: &str, text: &[u8]) -> Vec<u8> {
+/// or on the right with the - flag).  Counted in bytes, as C does.  With zeros, the 0 flag pads
+/// with zeros, as bash and dash do for %s and %c (C leaves it undefined; L20).
+fn pad(spec: &str, text: &[u8], zeros: bool) -> Vec<u8> {
     let body = &spec[1..];
-    let left = body.contains('-');
     let digits = body.trim_start_matches(['-', '+', ' ', '#', '0']);
+    let flags = &body[..body.len() - digits.len()];
+    let left = flags.contains('-');
     let (width, precision) = match digits.split_once('.') {
         Some((width, precision)) => (width, Some(precision)),
         None => (digits, None),
@@ -458,7 +460,12 @@ fn pad(spec: &str, text: &[u8]) -> Vec<u8> {
     let fill = width.saturating_sub(text.len());
     let mut field = Vec::with_capacity(text.len() + fill);
     if !left {
-        field.extend(std::iter::repeat_n(b' ', fill));
+        let with = if zeros && flags.contains('0') {
+            b'0'
+        } else {
+            b' '
+        };
+        field.extend(std::iter::repeat_n(with, fill));
     }
     field.extend_from_slice(text);
     if left {

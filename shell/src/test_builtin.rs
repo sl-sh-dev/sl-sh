@@ -8,9 +8,12 @@ use std::fs::{self, Metadata};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
+use crate::options::{Opt, Options};
+
 /// Run test (name "test") or `[` (name "[", whose last argument must be `]`): status 0 if the
 /// expression is true, 1 if false, 2 (after an error message) if it is malformed.
-pub(crate) fn test(name: &str, args: &[OsString]) -> i32 {
+/// options: the shell's, for `-o name`.
+pub(crate) fn test(name: &str, args: &[OsString], options: Options) -> i32 {
     let mut args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     if name == "[" {
         if args.last().map(|arg| arg.as_bytes()) != Some(b"]") {
@@ -19,7 +22,7 @@ pub(crate) fn test(name: &str, args: &[OsString]) -> i32 {
         }
         args.pop();
     }
-    match eval(&args) {
+    match eval(&args, options) {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(err) => {
@@ -53,28 +56,30 @@ fn binary_op(arg: &OsStr) -> bool {
 }
 
 /// POSIX's rules by argument count, then (five or more) the general grammar.
-fn eval(args: &[&OsStr]) -> Result<bool> {
+fn eval(args: &[&OsStr], options: Options) -> Result<bool> {
     match args {
         [] => Ok(false),
         [arg] => Ok(!arg.is_empty()),
         [bang, arg] if is(bang, "!") => Ok(arg.is_empty()),
         [op, arg] if unary_op(op) => unary(op, arg),
-        // bash: -o option is set (there are none yet).
-        [op, _] if is(op, "-o") => Ok(false),
+        // bash: is the option (set -o's name) on?  False for one there isn't (L20).
+        [op, name] if is(op, "-o") => {
+            Ok(Opt::from_name(&name.to_string_lossy()).is_some_and(|opt| options.get(opt)))
+        }
         [op, _] => Err(format!("{}: unary operator expected", op.to_string_lossy())),
         [a, op, b] if binary_op(op) => binary(a, op, b),
         [a, op, b] if is(op, "-a") => Ok(!a.is_empty() && !b.is_empty()),
         [a, op, b] if is(op, "-o") => Ok(!a.is_empty() || !b.is_empty()),
         // Three and four arguments: a leading ! negates the rest (POSIX); five or more go to
         // the parser, where ! binds only to the next term.
-        [bang, a, b] if is(bang, "!") => eval(&[a, b]).map(|value| !value),
+        [bang, a, b] if is(bang, "!") => eval(&[a, b], options).map(|value| !value),
         [open, arg, close] if is(open, "(") && is(close, ")") => Ok(!arg.is_empty()),
         [_, op, _] => Err(format!(
             "{}: binary operator expected",
             op.to_string_lossy()
         )),
-        [bang, a, b, c] if is(bang, "!") => eval(&[a, b, c]).map(|value| !value),
-        [open, a, b, close] if is(open, "(") && is(close, ")") => eval(&[a, b]),
+        [bang, a, b, c] if is(bang, "!") => eval(&[a, b, c], options).map(|value| !value),
+        [open, a, b, close] if is(open, "(") && is(close, ")") => eval(&[a, b], options),
         _ => {
             let mut parser = Parser { args, pos: 0 };
             let value = parser.or()?;
@@ -267,7 +272,7 @@ mod tests {
 
     fn run(args: &[&str]) -> i32 {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        test("test", &args)
+        test("test", &args, Options::default())
     }
 
     #[test]
@@ -332,8 +337,11 @@ mod tests {
     #[test]
     fn brackets() {
         let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
-        assert_eq!(test("[", &args(&["a", "=", "a", "]"])), 0);
-        assert_eq!(test("[", &args(&["a", "=", "a"])), 2);
-        assert_eq!(test("[", &args(&["]"])), 1);
+        assert_eq!(
+            test("[", &args(&["a", "=", "a", "]"]), Options::default()),
+            0
+        );
+        assert_eq!(test("[", &args(&["a", "=", "a"]), Options::default()), 2);
+        assert_eq!(test("[", &args(&["]"]), Options::default()), 1);
     }
 }

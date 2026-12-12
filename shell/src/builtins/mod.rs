@@ -19,7 +19,7 @@ mod variables;
 
 pub(crate) use dirs::logical_pwd;
 pub use dirs::{cd, compress_tilde, expand_tilde};
-pub(crate) use job_control::print_signal_names;
+pub(crate) use job_control::print_signal_table;
 pub use lookup::is_command;
 pub(crate) use lookup::{Program, find_program, find_standard, search_path};
 pub use set::print_options;
@@ -58,7 +58,9 @@ const fn regular(name: &'static str, run: fn(&str, Vec<OsString>, &mut Jobs) -> 
 const BUILTINS: &[Builtin] = &[
     special(".", control::dot),
     special(":", |_, _, _| 0),
-    regular("[", |name, args, _| crate::test_builtin::test(name, &args)),
+    regular("[", |name, args, jobs| {
+        crate::test_builtin::test(name, &args, jobs.options())
+    }),
     regular("alias", |_, args, jobs| alias::alias(args, jobs)),
     regular("bg", |_, args, jobs| job_control::bg(args, jobs)),
     special("break", control::loop_jump),
@@ -91,8 +93,8 @@ const BUILTINS: &[Builtin] = &[
     special("shift", |_, args, jobs| set::shift(args, jobs)),
     // Special in bash --posix too: it is `.` under another name.
     special("source", control::dot),
-    regular("test", |name, args, _| {
-        crate::test_builtin::test(name, &args)
+    regular("test", |name, args, jobs| {
+        crate::test_builtin::test(name, &args, jobs.options())
     }),
     special("times", |_, _, _| resources::times()),
     special("trap", |_, args, jobs| crate::traps::trap(args, jobs)),

@@ -126,7 +126,9 @@ pub(super) fn cd_in(args: Vec<OsString>, mut jobs: Option<&mut Jobs>, lisp: bool
     };
     let mut print_dir = false;
     let target: PathBuf = match dir {
-        None => match cd_var("HOME") {
+        None => match crate::vars::get(OsStr::new("HOME")) {
+            // An empty HOME: nothing to do, as bash and dash (L20).
+            Some(home) if home.is_empty() => return 0,
             Some(home) => home.into(),
             None => {
                 builtin_error("cd", "HOME not set");

@@ -264,16 +264,13 @@ pub(super) fn umask(args: Vec<OsString>) -> i32 {
             }
             0
         }
-        [mode] => match Sys::merge_and_set_umask(current, mode) {
+        // (Words after the mode are ignored, as in bash and dash: L18.)
+        [mode, ..] => match Sys::merge_and_set_umask(current, mode) {
             Ok(_) => 0,
             Err(err) => {
                 builtin_error("umask", crate::error_reason(&err));
                 1
             }
         },
-        _ => {
-            builtin_error("umask", "too many arguments");
-            2
-        }
     }
 }

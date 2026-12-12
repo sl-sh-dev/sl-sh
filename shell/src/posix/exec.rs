@@ -1302,16 +1302,25 @@ fn command_prefix(argv: &[OsString]) -> (usize, bool, bool) {
     loop {
         match argv.get(skip) {
             Some(word) if word == "command" => {
+                // Options as getopts reads them: -p, -pp, -p -p; `--` ends them, and the word
+                // after it is the command even if it starts with - (L7).  -v and -V are left
+                // to the built-in.
                 let mut at = skip + 1;
-                while argv.get(at).is_some_and(|word| word == "-p") {
+                let mut ended = false;
+                while let Some(word) = argv.get(at).map(|word| word.as_bytes()) {
+                    if word == b"--" {
+                        at += 1;
+                        ended = true;
+                        break;
+                    }
+                    if word.len() < 2 || word[0] != b'-' || word[1..].iter().any(|&c| c != b'p') {
+                        break;
+                    }
                     standard = true;
                     at += 1;
                 }
-                if argv.get(at).is_some_and(|word| word == "--") {
-                    at += 1;
-                }
                 match argv.get(at) {
-                    Some(word) if !word.to_string_lossy().starts_with('-') || word == "-" => {
+                    Some(word) if ended || !word.as_bytes().starts_with(b"-") || word == "-" => {
                         skip = at
                     }
                     _ => break,

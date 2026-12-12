@@ -116,9 +116,12 @@ pub(super) fn jobs_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut long = false;
     let mut pids_only = false;
     let mut specs = Vec::new();
+    let mut options = true;
     for arg in lossy_args(args) {
         match arg.strip_prefix('-') {
-            Some(opts) if !opts.is_empty() && specs.is_empty() => {
+            // `--` ends the options (L18).
+            Some("-") if options && specs.is_empty() => options = false,
+            Some(opts) if !opts.is_empty() && options && specs.is_empty() => {
                 for opt in opts.chars() {
                     match opt {
                         'l' => long = true,
@@ -160,7 +163,19 @@ pub(super) fn jobs_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 /// that isn't a pid, 130 if interrupted.
 pub(super) fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     jobs.update_jobs();
-    let args = lossy_args(args);
+    let mut args = lossy_args(args);
+    // No options; `--` ends them (L18), as in bash and dash.
+    match args.first().map(String::as_str) {
+        Some("--") => {
+            args.remove(0);
+        }
+        Some(arg) if arg.len() > 1 && arg.starts_with('-') => {
+            builtin_error("wait", format!("{arg}: invalid option"));
+            errln!("wait: usage: wait [id ...]");
+            return 2;
+        }
+        _ => {}
+    }
     if args.is_empty() {
         for id in jobs.job_table().own_ids() {
             if let Err(status) = wait_for(id, jobs) {
@@ -273,8 +288,18 @@ fn wait_for(id: u32, jobs: &mut Jobs) -> Result<i32, i32> {
     }
 }
 
-/// Print the signal names for `kill -l`, as bash does (` 1) SIGHUP` in columns).
-pub(crate) fn print_signal_names() {
+/// Print the signal names for `kill -l`: the bare names, as POSIX asks, on one line as in
+/// `bash --posix` (L19; bash's table is for `trap -l`, see print_signal_table).
+fn print_signal_names() {
+    let names: Vec<String> = Sys::signal_names()
+        .iter()
+        .map(|(_, name)| name.clone())
+        .collect();
+    outln!("{}", names.join(" "));
+}
+
+/// Print the signals for `trap -l`, as bash does (` 1) SIGHUP` in columns).
+pub(crate) fn print_signal_table() {
     let names = Sys::signal_names();
     for row in names.chunks(5) {
         let line: Vec<String> = row
@@ -341,6 +366,15 @@ pub(super) fn kill(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             rest = more;
         }
         [opt, more @ ..] if opt == "--" => rest = more,
+        // -sKILL, -n9: the operand in the same word (L18), if it is a signal (-sys isn't).
+        [opt, more @ ..]
+            if (opt.starts_with("-s") || opt.starts_with("-n"))
+                && opt.len() > 2
+                && Sys::signal_number(&opt[2..]).is_some() =>
+        {
+            signal = Sys::signal_number(&opt[2..]).unwrap_or(signal);
+            rest = more;
+        }
         // -9 and -KILL are signals (a negative pid, a process group, needs -- first).
         [opt, more @ ..] if opt.len() > 1 && opt.starts_with('-') => {
             match Sys::signal_number(&opt[1..]) {

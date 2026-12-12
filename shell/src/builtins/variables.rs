@@ -341,7 +341,9 @@ pub(super) fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
         if escaped {
             escaped = false;
-            if byte != b'\n' {
+            // A backslash-newline goes; so does an escaped NUL (read -d ''), as every NUL in
+            // the input does (L20).
+            if byte != b'\n' && byte != 0 {
                 line.push((byte, true));
             }
             continue;
@@ -437,8 +439,8 @@ impl Drop for ReadInput {
 }
 
 /// Split read's line into count fields on ifs (POSIX 2.6.5, with read's rule for the last
-/// field: the rest of the line, less trailing IFS white space and one trailing delimiter if
-/// nothing else in it would split).
+/// field, as bash: the rest of the line; if that is one field and its delimiter, the field,
+/// else the rest less trailing IFS white space, escaped or not).
 fn split_read(line: &[(u8, bool)], ifs: &[u8], count: usize) -> Vec<Vec<u8>> {
     let white = |&(byte, quoted): &(u8, bool)| {
         !quoted && matches!(byte, b' ' | b'\t' | b'\n') && ifs.contains(&byte)
@@ -466,18 +468,23 @@ fn split_read(line: &[(u8, bool)], ifs: &[u8], count: usize) -> Vec<Vec<u8>> {
         }
     }
     let mut rest = &line[at.min(line.len())..];
-    while rest.last().is_some_and(white) {
-        rest = &rest[..rest.len() - 1];
+    let end = rest.iter().position(delim).unwrap_or(rest.len());
+    let mut after = end;
+    while rest.get(after).is_some_and(white) {
+        after += 1;
     }
-    if let Some((last, before)) = rest.split_last()
-        && delim(last)
-    {
-        let mut before = before;
-        while before.last().is_some_and(white) {
-            before = &before[..before.len() - 1];
+    if rest.get(after).is_some_and(|c| delim(c) && !white(c)) {
+        after += 1;
+        while rest.get(after).is_some_and(white) {
+            after += 1;
         }
-        if !before.iter().any(delim) {
-            rest = before;
+    }
+    if after == rest.len() {
+        rest = &rest[..end];
+    } else {
+        // (`a b \ ` is `b`, as bash: the trailing blanks go even if escaped; L20.)
+        while rest.last().is_some_and(|&(byte, _)| white(&(byte, false))) {
+            rest = &rest[..rest.len() - 1];
         }
     }
     fields.push(bytes(rest));
@@ -547,6 +554,11 @@ fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<
     let word: Vec<char> = word_at(jobs, optind - 1)
         .map(|word| word.chars().collect())
         .unwrap_or_default();
+    // The words changed under us (`set --` in the middle of -ab) and the place is past the end
+    // of this one: it is read from its start, as bash (L20).
+    if char_at >= word.len() {
+        char_at = 0;
+    }
     if char_at == 0 {
         if word.len() < 2 || word[0] != '-' {
             set(jobs, name, "?");
@@ -560,11 +572,7 @@ fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<
         }
         char_at = 1;
     }
-    let Some(&opt) = word.get(char_at) else {
-        // OPTIND was changed under us: start the next argument.
-        finish(jobs, optind + 1, 0);
-        return getopts_inner(args.iter().map(OsString::from).collect(), jobs, failed);
-    };
+    let opt = word[char_at];
     char_at += 1;
     if char_at >= word.len() {
         optind += 1;

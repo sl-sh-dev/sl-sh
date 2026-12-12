@@ -5278,3 +5278,115 @@ set -e; f() { false; echo in-f; }; f || echo "f failed"; echo end
 ## stdout:
 in-f
 end
+
+#### L7: command's options as getopts reads them (-pp), and -- before a name with a dash
+command -pp echo hi; echo "st $?"
+command -p -p echo hi2
+command -- -p 2>/dev/null; echo "st $?"
+## stdout:
+hi
+st 0
+hi2
+st 127
+
+#### L18: wait and jobs take --; wait has no options
+sleep 0 & wait --; echo "wait $?"
+jobs -- >/dev/null; echo "jobs $?"
+wait -x 2>/dev/null; echo "wait -x $?"
+## stdout:
+wait 0
+jobs 0
+wait -x 2
+
+#### L18: kill -sKILL, the signal in the option's word
+sleep 5 & p=$!
+kill -sKILL $p; echo "kill $?"
+wait $p 2>/dev/null; echo "wait $?"
+## stdout:
+kill 0
+wait 137
+
+#### L18: umask ignores words after the mode; unalias -a ignores names after it
+umask 027 extra; echo "umask $?"; umask
+alias a=b; unalias -a name; echo "unalias $?"
+alias a 2>/dev/null; echo "alias $?"
+## stdout:
+umask 0
+0027
+unalias 0
+alias 1
+
+#### L19: kill -l lists the bare signal names
+kill -l | tr ' ' '\n' | grep -c 'SIG\|)'
+kill -l | tr ' ' '\n' | grep -x KILL
+## stdout:
+0
+KILL
+
+#### L20: the 0 flag pads %s and %c with zeros, as bash and dash
+printf '%05s|%-05s|%05c|% 5s|\n' ab cd e f
+## stdout:
+000ab|cd   |0000e|    f|
+
+#### L20: test -o is true for an option that is on
+set -e; test -o errexit; echo "e $?"; set +e
+test -o errexit; echo "+e $?"
+set -C; [ -o noclobber ]; echo "C $?"
+test -o nosuchoption; echo "bogus $?"
+## skip: dash
+## stdout:
+e 0
++e 1
+C 0
+bogus 1
+
+#### L20: cd with HOME empty does nothing, successfully
+HOME=; cd; echo "cd $?"
+## stdout:
+cd 0
+
+#### L20: trap takes 00 for EXIT, and lists a trap on KILL
+trap 'echo x' 00; echo "trap $?"
+trap 'echo k' KILL
+trap
+## stdout:
+trap 0
+trap -- 'echo x' EXIT
+trap -- 'echo k' KILL
+x
+
+#### L20: getopts after set -- in the middle of a cluster starts the new word over
+set -- -ab; getopts ab o; set -- -c; getopts abc o; echo "$? $o $OPTIND"
+## stdout:
+0 c 2
+
+#### L20: getopts after set -- in the middle of a cluster keeps its place in a long word
+# (dash starts it over: x.)
+set -- -ab; getopts ab o; set -- -xy; getopts xy o; echo "$? $o $OPTIND"
+## skip: dash
+## stdout:
+0 y 2
+
+#### L20: read -d '' drops an escaped NUL, as every NUL
+printf 'a\\\0b\0' | { read -d '' x; echo "[$x] $?"; }
+## skip: dash
+## stdout:
+[ab] 0
+
+#### L20: read's last field: one field and its delimiter, or the rest less trailing blanks
+printf 'a b \\ \n' | { read x y; echo "[$x][$y]"; }
+printf 'a b\\ \n' | { read x y; echo "[$x][$y]"; }
+printf 'a b \\  \n' | { read x; echo "[$x]"; }
+printf 'a b,\n' | { IFS=' ,' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b]
+[a][b ]
+[a b]
+[a][b]
+
+#### L20: read's last field keeps an escaped character after a blank
+# (dash loses it: [b].)
+printf 'a b \\x\n' | { read x y; echo "[$x][$y]"; }
+## skip: dash
+## stdout:
+[a][b x]
