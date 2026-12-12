@@ -314,7 +314,6 @@ fn ctrl_c_stops_a_builtin_blocked_writing() {
 /// The line editor's terminal fds are out of the way of the ones a user opens at the prompt
 /// (3 and up; bash's user, 10 and up).
 #[test]
-#[ignore = "needs sl-console f2600fd or later (cargo update -p sl-console once it is pushed)"]
 fn low_fds_are_the_users() {
     let mut term = Term::shell("fd34");
     term.run(

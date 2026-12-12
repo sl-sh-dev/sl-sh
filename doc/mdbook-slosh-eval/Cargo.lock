@@ -1302,7 +1302,7 @@ dependencies = [
 [[package]]
 name = "sl-console"
 version = "0.11.0"
-source = "git+https://github.com/sl-sh-dev/sl-console.git?branch=modernize-2024#9b19dda5335e7ffcb8f15ce82ec3a815b5610a12"
+source = "git+https://github.com/sl-sh-dev/sl-console.git?branch=modernize-2024#f2600fdac561ce911bddbeaeef7c262a575287dc"
 dependencies = [
  "libc",
  "log",
