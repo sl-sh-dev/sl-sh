@@ -919,7 +919,7 @@ fn run_shell_tty() -> i32 {
                 jobs.set_option(shell::options::Opt::Xtrace, true);
             }
         });
-        let res = match con.read_line(Prompt::from(prompt), color) {
+        let res = match shell::run::editing(|| con.read_line(Prompt::from(prompt), color)) {
             Ok(input) => {
                 input_errors = 0;
                 eofs = 0;

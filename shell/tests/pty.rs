@@ -337,3 +337,26 @@ fn exec_at_the_prompt_gives_the_terminal_back() {
     term.expect("got-yes");
     term.wait_exit();
 }
+
+/// L26: a signal that ends the shell while it waits at its prompt (the line editor has the
+/// terminal raw) puts the terminal's settings back first: the program that started the shell
+/// finds it as it was.
+#[test]
+fn a_signal_at_the_prompt_leaves_the_terminal_as_it_was() {
+    let script = format!(
+        "'{}' -i; if stty -a | grep -q -- -icanon; then echo RAW; else echo COOKED; fi",
+        shell_path()
+    );
+    let mut term = Term::start("l26", "/bin/sh", &["-c", &script], &[]);
+    let out = term.output_of("echo pid-$$-");
+    let pid: i32 = out
+        .split("pid-")
+        .filter_map(|rest| rest.split('-').next()?.parse().ok())
+        .next()
+        .expect("the shell's pid");
+    term.pause(Duration::from_millis(200));
+    // SAFETY: kill only takes integers.
+    unsafe { libc::kill(pid, libc::SIGHUP) };
+    term.expect("COOKED");
+    term.wait_exit();
+}

@@ -125,7 +125,7 @@ fn history_file(jobs: &Jobs) -> Option<String> {
 fn read_line(con: &mut Context, prompt: String, jobs: &mut Jobs) -> Option<Option<String>> {
     let mut errors = 0;
     loop {
-        match con.read_line(Prompt::from(prompt.clone()), None) {
+        match shell::run::editing(|| con.read_line(Prompt::from(prompt.clone()), None)) {
             Ok(line) => return Some(Some(line)),
             Err(err) => match err.kind() {
                 ErrorKind::UnexpectedEof => return None,

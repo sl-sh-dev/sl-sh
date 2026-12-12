@@ -81,6 +81,91 @@ fn give_back() -> bool {
     }
 }
 
+/// The signals whose default action ends the shell, and that can come while it waits at its
+/// prompt (SIGTERM and SIGQUIT are ignored by an interactive shell; SIGINT is a key then).
+const ENDING: [i32; 9] = [
+    nix::libc::SIGHUP,
+    nix::libc::SIGTERM,
+    nix::libc::SIGALRM,
+    nix::libc::SIGUSR1,
+    nix::libc::SIGUSR2,
+    nix::libc::SIGVTALRM,
+    nix::libc::SIGPROF,
+    nix::libc::SIGXCPU,
+    nix::libc::SIGPIPE,
+];
+
+/// The terminal's settings from before the line editor changed them (see editing), and the
+/// fd they are for: for ending_signal, which can't take a lock.
+static EDIT_SETTINGS: std::sync::atomic::AtomicPtr<nix::libc::termios> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static EDIT_TERMINAL: AtomicI32 = AtomicI32::new(-1);
+
+/// Run edit (the line editor reading a line, with the terminal in raw mode).  A signal that
+/// ends the shell meanwhile (SIGHUP when the terminal closes, a kill) first puts the
+/// terminal's settings back and gives it back to the process group the shell started in, as
+/// bash does (L26): else whatever uses the terminal next finds it raw, without echo.  Signals
+/// the shell ignores or traps are left as they are.
+pub fn editing<R>(edit: impl FnOnce() -> R) -> R {
+    use nix::libc;
+    let terminal = std::os::fd::RawFd::from(Sys::terminal());
+    // SAFETY: termios is plain C data (all zeros is valid); tcgetattr writes only it.
+    let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+    if terminal < 0 || unsafe { libc::tcgetattr(terminal, &mut settings) } != 0 {
+        return edit();
+    }
+    let mut kept = EDIT_SETTINGS.load(Ordering::Relaxed);
+    if kept.is_null() {
+        kept = Box::into_raw(Box::new(settings));
+        EDIT_SETTINGS.store(kept, Ordering::Relaxed);
+    } else {
+        // SAFETY: kept is the Box leaked above, alive for good; ending_signal (which only
+        // reads it) is not installed now.
+        unsafe { *kept = settings };
+    }
+    EDIT_TERMINAL.store(terminal, Ordering::Relaxed);
+    let mut caught = Vec::new();
+    for sig in ENDING {
+        // SAFETY: sigaction with a null new action only reads the current one into old.
+        let mut old = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } != 0
+            || old.sa_sigaction != libc::SIG_DFL
+        {
+            continue;
+        }
+        // SAFETY: ending_signal only makes async-signal-safe calls (tcsetattr, tcsetpgrp,
+        // setpgid, raise) and reads atomics.
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        action.sa_sigaction = ending_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // Back to the default as it runs, and not blocked in it: raise then ends the shell.
+        action.sa_flags = libc::SA_RESETHAND | libc::SA_NODEFER;
+        if unsafe { libc::sigaction(sig, &action, std::ptr::null_mut()) } == 0 {
+            caught.push((sig, old));
+        }
+    }
+    let result = edit();
+    for (sig, old) in caught {
+        // SAFETY: putting back the action read above.
+        unsafe { libc::sigaction(sig, &old, std::ptr::null_mut()) };
+    }
+    result
+}
+
+/// A signal that ends the shell came while the line editor had the terminal (see editing).
+extern "C" fn ending_signal(sig: nix::libc::c_int) {
+    let settings = EDIT_SETTINGS.load(Ordering::Relaxed);
+    let terminal = EDIT_TERMINAL.load(Ordering::Relaxed);
+    // SAFETY: settings is the leaked Box editing filled before installing this handler.
+    unsafe {
+        if !settings.is_null() && terminal >= 0 {
+            nix::libc::tcsetattr(terminal, nix::libc::TCSANOW, settings);
+        }
+    }
+    give_back();
+    // SAFETY: raise only takes the signal number; its action is the default again.
+    unsafe { nix::libc::raise(sig) };
+}
+
 /// Run exec (which replaces the shell if it works) with the terminal and the shell back in
 /// the process group the shell started in, as bash does: the program is then where the shell
 /// was, and whoever started the shell has the terminal when it ends (L25).  If exec fails,
