@@ -855,6 +855,7 @@ pub fn run_piped(
 }
 
 /// Start an and-or list in the background (`&` applies to the whole list).
+#[inline(never)]
 fn run_background(and_or: &AndOr, jobs: &mut Jobs) -> i32 {
     // Collect the background jobs that have finished, so a script that starts many does not
     // pile up zombies (an interactive shell does this at each prompt, where it reports them).
@@ -919,19 +920,7 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
         jobs.set_exec_tail(tail && !pipeline.bang);
         run_command(&pipeline.commands[0], jobs)
     } else {
-        let mut job = jobs.new_job();
-        job.set_background(background);
-        match start_pipeline(&pipeline.commands, &mut job, jobs) {
-            Ok(()) => finish_run(background, job, jobs),
-            Err(err) => {
-                // Don't leave the processes that did start behind.
-                if !job.is_empty() {
-                    Sys::wait_job(&mut job);
-                }
-                jobs.restore_terminal();
-                report(err)
-            }
-        }
+        run_job(&pipeline.commands, background, jobs)
     };
     // Ctrl-C (the shell got SIGINT, or a foreground command was killed by it) stops everything
     // in an interactive shell: the rest of the line, and any loop.  A command that only exits
@@ -954,6 +943,25 @@ fn run_pipeline(pipeline: &Pipeline, jobs: &mut Jobs, background: bool) -> i32 {
         crate::traps::run_pending(jobs);
     }
     status
+}
+
+/// Run a pipeline of several commands, or one in the background, as a job.  (Not inlined into
+/// run_pipeline, which is on the path of every function call: L39.)
+#[inline(never)]
+fn run_job(commands: &[Command], background: bool, jobs: &mut Jobs) -> i32 {
+    let mut job = jobs.new_job();
+    job.set_background(background);
+    match start_pipeline(commands, &mut job, jobs) {
+        Ok(()) => finish_run(background, job, jobs),
+        Err(err) => {
+            // Don't leave the processes that did start behind.
+            if !job.is_empty() {
+                Sys::wait_job(&mut job);
+            }
+            jobs.restore_terminal();
+            report(err)
+        }
+    }
 }
 
 /// Fork every command of a pipeline, each reading the one before it.
@@ -1070,103 +1078,122 @@ fn run_command(command: &Command, jobs: &mut Jobs) -> i32 {
         call_function(&function, argv, assigns, &command.redirects, jobs)
     } else if builtins::is_builtin(&name) {
         run_builtin_here(argv, assigns, &command.redirects, jobs, no_functions)
-    } else if !assigns_writable(assigns) {
+    } else {
+        run_program_command(
+            command,
+            assigns,
+            words,
+            argv,
+            (no_functions, standard, tail),
+            jobs,
+        )
+    }
+}
+
+/// The rest of run_command for a program (not a built-in or function): its assignments and
+/// redirections expanded here, then run from the shell (see run_program_here), forked, or
+/// (tail) exec'd.  Not inlined: its frame is large, and run_command is on the path of every
+/// function call and compound command (L39).
+#[inline(never)]
+fn run_program_command(
+    command: &Command,
+    assigns: &[Assign],
+    words: &[OsString],
+    argv: &[OsString],
+    (no_functions, standard, tail): (bool, bool, bool),
+    jobs: &mut Jobs,
+) -> i32 {
+    if !assigns_writable(assigns) {
         // Checked here, not in the child, so the error can end the script.
         assign_error(jobs);
-        1
-    } else {
-        let targets = match expand_redirect_targets(&command.redirects, jobs) {
-            Ok(targets) => targets,
-            Err(err) => return expansion_failed(err, jobs),
-        };
-        // The assignments' values too, here: an error in one ends a script, and what it
-        // sets (`${y=5}`, `$((z=3))`) stays in the shell, as in sh.  Each is set while the
-        // next ones expand (`f=1 x=$f cmd`), then put back.
-        let mut values = Vec::new();
-        let mut old_vars = Vec::new();
-        let mut failed = None;
-        let mut set_failed = false;
-        for assign in assigns {
-            match expand_text(&assign.value, jobs) {
-                Ok(value) => {
-                    old_vars.push(builtins::save_var(jobs, &assign.name));
-                    // (Says why if it can't be set.)
-                    let status = builtins::set_exported(
-                        jobs,
-                        assign.name.clone().into(),
-                        value.clone().into(),
-                    );
-                    if status != 0 {
-                        set_failed = true;
-                        break;
-                    }
-                    values.push(value);
-                }
-                Err(err) => {
-                    failed = Some(err);
+        return 1;
+    }
+    let targets = match expand_redirect_targets(&command.redirects, jobs) {
+        Ok(targets) => targets,
+        Err(err) => return expansion_failed(err, jobs),
+    };
+    // The assignments' values too, here: an error in one ends a script, and what it
+    // sets (`${y=5}`, `$((z=3))`) stays in the shell, as in sh.  Each is set while the
+    // next ones expand (`f=1 x=$f cmd`), then put back.
+    let mut values = Vec::new();
+    let mut old_vars = Vec::new();
+    let mut failed = None;
+    let mut set_failed = false;
+    for assign in assigns {
+        match expand_text(&assign.value, jobs) {
+            Ok(value) => {
+                old_vars.push(builtins::save_var(jobs, &assign.name));
+                // (Says why if it can't be set.)
+                let status =
+                    builtins::set_exported(jobs, assign.name.clone().into(), value.clone().into());
+                if status != 0 {
+                    set_failed = true;
                     break;
                 }
+                values.push(value);
+            }
+            Err(err) => {
+                failed = Some(err);
+                break;
             }
         }
-        // What each variable holds now (a later one's expansion can change an earlier one:
-        // `x=1 y=$((x=5)) cmd` gives cmd x=5, as in sh).
-        if failed.is_none() {
-            for (assign, value) in assigns.iter().zip(values.iter_mut()) {
-                if let Some(now) = crate::vars::get(OsStr::new(&assign.name)) {
-                    *value = now.to_string_lossy().into_owned();
-                }
+    }
+    // What each variable holds now (a later one's expansion can change an earlier one:
+    // `x=1 y=$((x=5)) cmd` gives cmd x=5, as in sh).
+    if failed.is_none() {
+        for (assign, value) in assigns.iter().zip(values.iter_mut()) {
+            if let Some(now) = crate::vars::get(OsStr::new(&assign.name)) {
+                *value = now.to_string_lossy().into_owned();
             }
         }
-        for var in old_vars.into_iter().rev() {
-            builtins::restore_var(jobs, var);
-        }
-        if set_failed {
-            assign_error(jobs);
-            return 1;
-        }
-        if let Some(err) = failed {
-            return expansion_failed(err, jobs);
-        }
-        // Ctrl-C in a $(...) of an assignment stops the command, as in sh.
-        if interrupted(jobs) {
-            return 128 + libc::SIGINT;
-        }
-        // The program is looked for here, not in the child (a `PATH=dir cmd` or `command -p`
-        // one is looked for there): hash remembers where it is, one that isn't there is said
-        // without forking, and without job control it is started without forking the shell.
-        if !tail && !standard && !assigns.iter().any(|assign| assign.name == "PATH") {
-            let file = if argv[0].as_bytes().contains(&b'/') {
-                Some(std::path::PathBuf::from(&argv[0]))
-            } else {
-                match builtins::find_program(&argv[0], jobs) {
-                    builtins::Program::Found(file) | builtins::Program::NotRunnable(file) => {
-                        Some(file)
-                    }
-                    builtins::Program::NotFound => None,
-                }
-            };
-            let here = Here {
-                words,
-                argv,
-                assigns: (assigns, &values),
-                redirects: (&command.redirects, &targets),
-            };
-            if let Some(status) = run_program_here(command, file, &here, jobs) {
-                return status;
-            }
-        }
-        let redirects = (&command.redirects[..], Some(&targets[..]));
-        let assigns = (&assigns[..], Some(&values[..]));
-        // All the words: exec_simple takes off a `command` prefix itself (for -p).
-        if tail {
-            // Output still buffered would be lost.
-            let _ = io::stdout().flush();
-            exec_simple(words, assigns, redirects, jobs, no_functions, true)
+    }
+    for var in old_vars.into_iter().rev() {
+        builtins::restore_var(jobs, var);
+    }
+    if set_failed {
+        assign_error(jobs);
+        return 1;
+    }
+    if let Some(err) = failed {
+        return expansion_failed(err, jobs);
+    }
+    // Ctrl-C in a $(...) of an assignment stops the command, as in sh.
+    if interrupted(jobs) {
+        return 128 + libc::SIGINT;
+    }
+    // The program is looked for here, not in the child (a `PATH=dir cmd` or `command -p`
+    // one is looked for there): hash remembers where it is, one that isn't there is said
+    // without forking, and without job control it is started without forking the shell.
+    if !tail && !standard && !assigns.iter().any(|assign| assign.name == "PATH") {
+        let file = if argv[0].as_bytes().contains(&b'/') {
+            Some(std::path::PathBuf::from(&argv[0]))
         } else {
-            fork_and_wait(command, jobs, |jobs| {
-                exec_simple(words, assigns, redirects, jobs, no_functions, false)
-            })
+            match builtins::find_program(&argv[0], jobs) {
+                builtins::Program::Found(file) | builtins::Program::NotRunnable(file) => Some(file),
+                builtins::Program::NotFound => None,
+            }
+        };
+        let here = Here {
+            words,
+            argv,
+            assigns: (assigns, &values),
+            redirects: (&command.redirects, &targets),
+        };
+        if let Some(status) = run_program_here(command, file, &here, jobs) {
+            return status;
         }
+    }
+    let redirects = (&command.redirects[..], Some(&targets[..]));
+    let assigns = (assigns, Some(&values[..]));
+    // All the words: exec_simple takes off a `command` prefix itself (for -p).
+    if tail {
+        // Output still buffered would be lost.
+        let _ = io::stdout().flush();
+        exec_simple(words, assigns, redirects, jobs, no_functions, true)
+    } else {
+        fork_and_wait(command, jobs, |jobs| {
+            exec_simple(words, assigns, redirects, jobs, no_functions, false)
+        })
     }
 }
 
@@ -1305,6 +1332,7 @@ fn command_prefix(argv: &[OsString]) -> (usize, bool, bool) {
 /// exec [command args]: with a command, replace the shell with it (the assignments are
 /// exported to it); a non-interactive shell exits if that fails.  Without one, the
 /// redirections stay for the rest of the shell (and the assignments set shell variables).
+#[inline(never)]
 fn exec_builtin(
     args: &[OsString],
     words: &[OsString],
@@ -1388,6 +1416,7 @@ fn exec_builtin(
     status
 }
 
+#[inline(never)]
 fn fork_and_wait(command: &Command, jobs: &mut Jobs, child: impl FnMut(&mut Jobs) -> i32) -> i32 {
     let mut job = jobs.new_job();
     match fork(&mut job, jobs, &job_name(command), &[], child) {
@@ -1493,20 +1522,23 @@ fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
         CommandKind::For { name, words, body } => run_for(name, words.as_deref(), body, jobs),
         CommandKind::Case { word, arms } => run_case(word, arms, jobs),
         CommandKind::FuncDef { name, body } => define_function(name, body, jobs),
-        // ((expr)): 0 if the value is not 0, else 1.
-        CommandKind::Arith(expr) => {
-            if jobs.option(Opt::Xtrace)
-                && let Some(text) = super::ast::try_text(expr)
-            {
-                trace_line(&format!("(( {text} ))"), jobs);
-            }
-            arith_command(expr, jobs).map(|value| value.map_or(130, |value| i32::from(value == 0)))
-        }
+        CommandKind::Arith(expr) => run_arith(expr, jobs),
         CommandKind::ArithFor(arith) => {
             run_arith_for(&arith.init, &arith.cond, &arith.step, &arith.body, jobs)
         }
     };
     result.unwrap_or_else(|err| expansion_failed(err, jobs))
+}
+
+/// ((expr)): 0 if the value is not 0, else 1.
+#[inline(never)]
+fn run_arith(expr: &Word, jobs: &mut Jobs) -> Result<i32, ShellError> {
+    if jobs.option(Opt::Xtrace)
+        && let Some(text) = super::ast::try_text(expr)
+    {
+        trace_line(&format!("(( {text} ))"), jobs);
+    }
+    arith_command(expr, jobs).map(|value| value.map_or(130, |value| i32::from(value == 0)))
 }
 
 /// if: the body of the first branch whose condition succeeds, else the else body.  The status is
@@ -1552,6 +1584,7 @@ fn run_loop(jobs: &mut Jobs, mut pass: impl FnMut(&mut Jobs) -> Option<i32>) -> 
 
 /// for name in words: the words are expanded (split and globbed) first; without `in`, the
 /// positional parameters.
+#[inline(never)]
 fn run_for(
     name: &str,
     words: Option<&[Word]>,
@@ -1597,6 +1630,7 @@ fn run_for(
 
 /// name() body: define a function.  As in bash's POSIX mode, a special built-in can't be
 /// redefined, and trying ends a script.
+#[inline(never)]
 fn define_function(name: &str, body: &Rc<Command>, jobs: &mut Jobs) -> Result<i32, ShellError> {
     if builtins::is_special(name) {
         if !jobs.interactive() {
@@ -1697,6 +1731,7 @@ fn arith_command(expr: &Word, jobs: &mut Jobs) -> Result<Option<i64>, ShellError
 
 /// for ((init; cond; step)): init once, then the body while cond is not 0 (an empty cond is
 /// 1), with step after each pass (also after continue).
+#[inline(never)]
 fn run_arith_for(
     init: &Word,
     cond: &Word,
@@ -1739,6 +1774,7 @@ fn run_arith_for(
 
 /// case: run the body of the first arm with a pattern matching the word.  The status is the
 /// body's, or 0 if no pattern matched.
+#[inline(never)]
 fn run_case(word: &Word, arms: &[CaseArm], jobs: &mut Jobs) -> Result<i32, ShellError> {
     let word = expand_text(word, jobs)?;
     if interrupted(jobs) {
@@ -1970,6 +2006,7 @@ fn run_builtin_here(
 /// Assignments and redirections with no command: the assignments set shell variables, the
 /// redirections are done (creating files) and undone.  The status is that of the last command
 /// substitution, or 0.
+#[inline(never)]
 fn assign_only(assigns: &[Assign], command: &Command, jobs: &mut Jobs) -> i32 {
     let redirects = &command.redirects;
     for assign in assigns {
@@ -2118,6 +2155,7 @@ fn interrupted(jobs: &mut Jobs) -> bool {
 
 /// An expansion failed: report it, unless Ctrl-C interrupted a $(...) in it (the error is then
 /// a result of that: `$(( 2 + $(sleep 5) ))`).
+#[inline(never)]
 fn expansion_failed(err: ShellError, jobs: &mut Jobs) -> i32 {
     abort_if_deep(jobs);
     if interrupted(jobs) {
