@@ -322,15 +322,21 @@ fn format_once(format: &[u8], operands: &mut Operands, out: &mut Vec<u8>) -> Res
                 .map(Some)
                 .map_err(|_| format!("{digits}: Result too large"))
         };
+        // (The largest width and precision asked for: see MAX_FIELD.)
+        let (mut widest, mut most_digits) = (0, 0);
         if let Some(width) = number(&mut i, operands)? {
             spec.push_str(&width.to_string());
+            widest = width.unsigned_abs();
         }
         if format.get(i) == Some(&b'.') {
             i += 1;
             match number(&mut i, operands)? {
                 // A negative precision is as if there were none.
                 Some(precision) if precision < 0 => {}
-                Some(precision) => spec.push_str(&format!(".{precision}")),
+                Some(precision) => {
+                    spec.push_str(&format!(".{precision}"));
+                    most_digits = precision.unsigned_abs();
+                }
                 None => spec.push('.'),
             }
         }
@@ -350,6 +356,19 @@ fn format_once(format: &[u8], operands: &mut Operands, out: &mut Vec<u8>) -> Res
         )
         .into_owned();
         i += 1;
+        // A field is made in memory: one too wide is an error, not gigabytes (or an abort when
+        // they can't be had; I10).  A precision makes a number that long, but only cuts text.
+        let numeric = !matches!(conversion, b'c' | b's' | b'b');
+        let field = if numeric {
+            widest.max(most_digits)
+        } else {
+            widest
+        };
+        if field > MAX_FIELD {
+            return Err(format!(
+                "{directive}: field too wide (more than {MAX_FIELD})"
+            ));
+        }
         match conversion {
             b'd' | b'i' => {
                 let value = operands.integer(false);
@@ -397,6 +416,9 @@ enum Arg {
 }
 
 /// One number formatted by C's snprintf with spec (`%-08.3lld`), so every flag works as in C.
+/// The widest field (width, or a number's precision) printf makes: 64 MiB.
+const MAX_FIELD: u32 = 1 << 26;
+
 fn c_format(spec: &str, arg: Arg) -> Result<Vec<u8>, String> {
     let Ok(c_spec) = CString::new(spec) else {
         return Ok(Vec::new());

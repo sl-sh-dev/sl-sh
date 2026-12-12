@@ -2672,7 +2672,12 @@ fn literal_text(word: &Word) -> String {
         match part {
             WordPart::Lit(text) | WordPart::Quoted(text) => out.push_str(text),
             WordPart::DQuoted(parts) => parts.iter().for_each(|part| part_text(part, out)),
-            part => out.push_str(&part.to_string()),
+            // (write!, not to_string: the printer stops with an error near the stack's end, and
+            // to_string would panic on it; I5.)
+            part => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{part}");
+            }
         }
     }
     let mut text = String::new();

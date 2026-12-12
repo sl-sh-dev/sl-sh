@@ -5390,3 +5390,23 @@ printf 'a b \\x\n' | { read x y; echo "[$x][$y]"; }
 ## skip: dash
 ## stdout:
 [a][b x]
+
+#### L16: read splits on a multi-byte IFS character, as on any other
+# (As bash in a UTF-8 locale; the tests run it in C, where it splits bytes, as dash.)
+echo 'aébéc' | { IFS=é read p q r; echo "[$p][$q][$r]"; }
+echo 'aébéc' | { IFS=é read p q; echo "[$p][$q]"; }
+## skip: dash bash
+## stdout:
+[a][b][c]
+[a][béc]
+
+#### I10: a printf field over 64 MiB is an error, not gigabytes in memory
+# (bash and dash print it: half a gigabyte here.)
+printf '%500000000d' 1 2>/dev/null; echo "st $?"
+printf '%.500000000d' 1 2>/dev/null; echo "st $?"
+printf '%.500000000s|\n' ab
+## skip: bash dash
+## stdout:
+st 2
+st 2
+ab|

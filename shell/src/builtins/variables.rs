@@ -438,15 +438,54 @@ impl Drop for ReadInput {
     }
 }
 
+/// The length of the UTF-8 character at the start of bytes (not empty): 1 for a byte that
+/// doesn't start a whole one.
+fn char_len(bytes: &[u8]) -> usize {
+    let width = match bytes[0] {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 1,
+    };
+    if width > 1 && bytes.len() >= width && std::str::from_utf8(&bytes[..width]).is_ok() {
+        width
+    } else {
+        1
+    }
+}
+
+/// bytes as its characters (see char_len).
+fn chars_of(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut chars = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (ch, more) = rest.split_at(char_len(rest));
+        chars.push(ch);
+        rest = more;
+    }
+    chars
+}
+
 /// Split read's line into count fields on ifs (POSIX 2.6.5, with read's rule for the last
 /// field, as bash: the rest of the line; if that is one field and its delimiter, the field,
-/// else the rest less trailing IFS white space, escaped or not).
+/// else the rest less trailing IFS white space, escaped or not).  Split by characters, so a
+/// multi-byte IFS character is one (L16), as in expansion.
 fn split_read(line: &[(u8, bool)], ifs: &[u8], count: usize) -> Vec<Vec<u8>> {
-    let white = |&(byte, quoted): &(u8, bool)| {
-        !quoted && matches!(byte, b' ' | b'\t' | b'\n') && ifs.contains(&byte)
+    let bytes: Vec<u8> = line.iter().map(|(byte, _)| *byte).collect();
+    let ifs = chars_of(ifs);
+    // Each character, with whether it was escaped (its first byte was).
+    let mut chars: Vec<(&[u8], bool)> = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    for ch in chars_of(&bytes) {
+        chars.push((ch, line[at].1));
+        at += ch.len();
+    }
+    let line = chars;
+    let white = |&(ch, quoted): &(&[u8], bool)| {
+        !quoted && matches!(ch, b" " | b"\t" | b"\n") && ifs.contains(&ch)
     };
-    let delim = |&(byte, quoted): &(u8, bool)| !quoted && ifs.contains(&byte);
-    let bytes = |part: &[(u8, bool)]| part.iter().map(|(byte, _)| *byte).collect::<Vec<u8>>();
+    let delim = |&(ch, quoted): &(&[u8], bool)| !quoted && ifs.contains(&ch);
+    let bytes = |part: &[(&[u8], bool)]| part.iter().flat_map(|(ch, _)| *ch).copied().collect();
     let skip_white = |mut at: usize| {
         while line.get(at).is_some_and(white) {
             at += 1;
@@ -483,7 +522,7 @@ fn split_read(line: &[(u8, bool)], ifs: &[u8], count: usize) -> Vec<Vec<u8>> {
         rest = &rest[..end];
     } else {
         // (`a b \ ` is `b`, as bash: the trailing blanks go even if escaped; L20.)
-        while rest.last().is_some_and(|&(byte, _)| white(&(byte, false))) {
+        while rest.last().is_some_and(|&(ch, _)| white(&(ch, false))) {
             rest = &rest[..rest.len() - 1];
         }
     }
