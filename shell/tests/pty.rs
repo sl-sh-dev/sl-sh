@@ -420,3 +420,20 @@ fn exec_after_set_plus_m_gives_the_terminal_back() {
     term.expect("got-yes");
     term.wait_exit();
 }
+
+/// L30: HISTFILE set at the prompt is the history file from the next command on (it was read
+/// once, at start-up).
+#[test]
+fn histfile_set_at_the_prompt_is_used() {
+    let mut term = Term::shell("histfile");
+    term.send("HISTFILE=$PWD/other_history\r");
+    term.sync();
+    term.send("echo marker-$((2+3))\r");
+    term.sync();
+    let other = term.output_of("cat other_history");
+    assert!(other.contains("echo marker-$((2+3))"), "{other:?}");
+    let default = term.output_of("cat .sh_history");
+    assert!(!default.contains("marker"), "{default:?}");
+    term.send("exit\r");
+    assert!(term.wait_exit().success());
+}

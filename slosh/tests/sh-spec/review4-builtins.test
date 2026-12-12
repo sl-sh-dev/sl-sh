@@ -5410,3 +5410,37 @@ printf '%.500000000s|\n' ab
 st 2
 st 2
 ab|
+
+#### L15: cd past PATH_MAX goes by the relative operand, as bash
+# (dash fails at PATH_MAX.)
+cd -P .; n=$(printf '%0200d' 0); i=0; s=${#PWD}
+while [ $i -lt 26 ]; do mkdir $n && cd $n || break; i=$((i+1)); done
+echo "depth $i $((${#PWD} - s))"
+cd ..; echo "up $? $((${#PWD} - s))"
+cd $n; echo "down $? $((${#PWD} - s))"
+## skip: dash
+## stdout:
+depth 26 5226
+up 0 5025
+down 0 5226
+
+#### L30: an inherited PWD with . or .. in it is replaced by the physical directory
+# (POSIX, bash --posix; dash keeps it.)
+mkdir d; cd -P d; here=$PWD
+PWD=$here/../d $SH -c 'echo "$PWD" "$(pwd)"' | sed "s|$here|HERE|g"
+PWD=$here/./ $SH -c 'echo "$PWD"' | sed "s|$here|HERE|g"
+## skip: dash
+## stdout:
+HERE HERE
+HERE
+
+#### L30: PS4 is a variable in any shell; PS1 and PS2 are in an interactive one
+unset PS1 PS2 PS4
+$SH -c 'echo "[${PS1-unset}][${PS2-unset}][$PS4]"; env | grep -c "^PS"'
+printf 'echo "[$PS1][$PS2]"\nPS1="(x) $PS1"; echo "[$PS1]"\n' | $SH -i 2>/dev/null
+## skip: dash bash
+## stdout:
+[unset][unset][+ ]
+0
+[$ ][> ]
+[(x) $ ]

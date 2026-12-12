@@ -121,6 +121,33 @@ fn history_file(jobs: &Jobs) -> Option<String> {
         .or_else(|| var("HOME").map(|home| format!("{}/.sh_history", home.trim_end_matches('/'))))
 }
 
+/// The history's size when $HISTSIZE isn't a number: the line editor's default.
+const HISTORY_SIZE: usize = 1000;
+
+/// Follow $HISTFILE and $HISTSIZE (L30), before each command: a new file is the history from
+/// then on (loaded, as at start-up, and written to); the size is the most commands kept.
+fn follow_history_vars(con: &mut Context, jobs: &Jobs, size: &mut usize) {
+    if let Some(file) = history_file(jobs)
+        && con.history.file_name() != Some(file.as_str())
+        && let Err(err) = con.history.set_file_name_and_load_history(&file)
+        // No file yet (or no home directory): nothing to load.
+        && err.kind() != ErrorKind::NotFound
+    {
+        errln!(
+            "{}: {file}: {}",
+            shell::shell_name(),
+            shell::error_reason(&err)
+        );
+    }
+    let wanted = shell::posix::expand::param_value(jobs, "HISTSIZE")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(HISTORY_SIZE);
+    if wanted != *size {
+        *size = wanted;
+        con.history.set_max_history_size(wanted);
+    }
+}
+
 /// Read one line with the prompt.  None at the end of input (Ctrl-D); Some(None) for Ctrl-C.
 fn read_line(con: &mut Context, prompt: String, jobs: &mut Jobs) -> Option<Option<String>> {
     let mut errors = 0;
@@ -165,17 +192,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
         Keys::Emacs
     };
     set_keys(&mut con, keys);
-    if let Some(file) = history_file(jobs)
-        && let Err(err) = con.history.set_file_name_and_load_history(&file)
-        // No file yet (or no home directory): nothing to load.
-        && err.kind() != ErrorKind::NotFound
-    {
-        errln!(
-            "{}: {file}: {}",
-            shell::shell_name(),
-            shell::error_reason(&err)
-        );
-    }
+    let mut history_size = HISTORY_SIZE;
     // (The shell is interactive on the terminal already: see interactive_tty.)
     let mut status = 0;
     // $LINENO counts the lines typed; ! in $PS1 is the number of the next command.
@@ -185,6 +202,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
     'commands: loop {
         shell::traps::run_pending(jobs);
         jobs.reap_procs();
+        follow_history_vars(&mut con, jobs, &mut history_size);
         let wanted = if jobs.option(Opt::Vi) {
             Keys::Vi
         } else {

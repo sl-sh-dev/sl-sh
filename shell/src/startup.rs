@@ -49,6 +49,18 @@ pub fn init(config: &Config, jobs: &mut Jobs) {
         std::process::exit(2);
     }
     init_vars(privileged);
+    // The prompts are variables, not exported, as bash: PS4 always, PS1 and PS2 in an
+    // interactive shell (a script may test PS1), so `PS1="(x) $PS1"` keeps the default (L30).
+    let set_default = |name: &str, value: &str| {
+        if !vars::is_set(OsStr::new(name)) {
+            let _ = vars::set(OsStr::new(name), value.into(), false);
+        }
+    };
+    set_default("PS4", "+ ");
+    if config.interactive || config.interactive_on_tty() {
+        set_default("PS1", default_ps1());
+        set_default("PS2", "> ");
+    }
     for (opt, on) in &config.options {
         // (See Jobs::defer_monitor.)
         if *opt == Opt::Privileged {
@@ -240,19 +252,21 @@ pub fn ignore_eof(jobs: &Jobs, eofs: &mut u32) -> bool {
     true
 }
 
+/// $PS1 when it isn't set: `$ `, or `# ` for root.
+fn default_ps1() -> &'static str {
+    if Sys::effective_uid() == 0 {
+        "# "
+    } else {
+        "$ "
+    }
+}
+
 /// The prompt to show, as sh makes it: `$PS1` (default `$ ` , or `# ` for root) or `$PS2`
 /// (default `> `), expanded (parameters, `$(...)`, `$((...))`).  In `$PS1`, `!` is the number
 /// the next command will have in the history (history_number), `!!` a `!`.
 pub fn prompt(kind: PromptKind, history_number: usize, jobs: &mut Jobs) -> String {
     let (name, default) = match kind {
-        PromptKind::Primary => (
-            "PS1",
-            if Sys::effective_uid() == 0 {
-                "# "
-            } else {
-                "$ "
-            },
-        ),
+        PromptKind::Primary => ("PS1", default_ps1()),
         PromptKind::Continuation => ("PS2", "> "),
     };
     let Some(text) = crate::posix::expand::param_value(jobs, name) else {

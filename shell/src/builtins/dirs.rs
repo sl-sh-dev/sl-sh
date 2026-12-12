@@ -17,6 +17,8 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) fn logical_pwd() -> Option<PathBuf> {
     if let Some(pwd) = crate::vars::get(OsStr::new("PWD")).map(PathBuf::from)
         && pwd.is_absolute()
+        // (One with . or .. isn't kept: POSIX, bash --posix; L30.)
+        && !has_dot_names(&pwd)
         && let (Ok(pwd_meta), Ok(dot_meta)) = (std::fs::metadata(&pwd), std::fs::metadata("."))
         && pwd_meta.dev() == dot_meta.dev()
         && pwd_meta.ino() == dot_meta.ino()
@@ -26,10 +28,19 @@ pub(crate) fn logical_pwd() -> Option<PathBuf> {
     env::current_dir().ok()
 }
 
+/// Does path have a `.` or `..` name in it?
+fn has_dot_names(path: &Path) -> bool {
+    path.as_os_str()
+        .as_bytes()
+        .split(|&b| b == b'/')
+        .any(|name| name == b"." || name == b"..")
+}
+
 /// Make an absolute path canonical as `cd -L` does (POSIX cd, step 8): drop `.` and empty
 /// components, and let `..` remove the name before it, which must be a directory (`file/..`
-/// is an error, as is a missing name).  A path that starts with exactly two slashes keeps them.
-fn canonical_logical(path: &Path) -> Result<PathBuf, io::Error> {
+/// is an error, as is a missing name; not checked without check_dirs).  A path that starts with
+/// exactly two slashes keeps them.
+fn canonical_logical(path: &Path, check_dirs: bool) -> Result<PathBuf, io::Error> {
     let text = path.as_os_str().as_bytes();
     let double = text.starts_with(b"//") && !text.starts_with(b"///");
     let mut names: Vec<&OsStr> = Vec::new();
@@ -37,7 +48,7 @@ fn canonical_logical(path: &Path) -> Result<PathBuf, io::Error> {
         match component {
             Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
             Component::ParentDir => {
-                if !names.is_empty() {
+                if check_dirs && !names.is_empty() {
                     let dir: PathBuf = std::iter::once(OsStr::new("/"))
                         .chain(names.iter().copied())
                         .collect();
@@ -190,8 +201,19 @@ pub(super) fn cd_in(args: Vec<OsString>, mut jobs: Option<&mut Jobs>, lisp: bool
             Some(pwd) => pwd.join(&target),
             None => target.clone(),
         };
-        match canonical_logical(&full) {
-            Ok(logical) => (env::set_current_dir(&logical), Some(logical)),
+        // A logical path too long for the system (PATH_MAX): the operand, relative to here, as
+        // bash does (L15); $PWD is the logical path still.
+        let too_long = |err: &io::Error| err.raw_os_error() == Some(libc::ENAMETOOLONG);
+        let by_operand = |err: &io::Error| too_long(err) && target.is_relative();
+        match canonical_logical(&full, true) {
+            Ok(logical) => match env::set_current_dir(&logical) {
+                Err(err) if by_operand(&err) => (env::set_current_dir(&target), Some(logical)),
+                result => (result, Some(logical)),
+            },
+            Err(err) if by_operand(&err) => (
+                env::set_current_dir(&target),
+                canonical_logical(&full, false).ok(),
+            ),
             Err(err) => (Err(err), None),
         }
     };
@@ -281,11 +303,7 @@ pub(super) fn pwd(args: Vec<OsString>) -> i32 {
     if !physical
         && let Some(pwd) = crate::vars::get(OsStr::new("PWD")).map(PathBuf::from)
         && pwd.is_absolute()
-        && !pwd
-            .as_os_str()
-            .as_bytes()
-            .split(|&b| b == b'/')
-            .any(|name| name == b"." || name == b"..")
+        && !has_dot_names(&pwd)
         && let (Ok(pwd_meta), Ok(dot_meta)) = (std::fs::metadata(&pwd), std::fs::metadata("."))
         && pwd_meta.dev() == dot_meta.dev()
         && pwd_meta.ino() == dot_meta.ino()
@@ -384,14 +402,14 @@ mod tests {
     #[test]
     fn logical_paths() {
         assert_eq!(
-            canonical_logical(Path::new("/usr/./bin/../bin/..")).unwrap(),
+            canonical_logical(Path::new("/usr/./bin/../bin/.."), true).unwrap(),
             PathBuf::from("/usr")
         );
         assert_eq!(
-            canonical_logical(Path::new("/../..")).unwrap(),
+            canonical_logical(Path::new("/../.."), true).unwrap(),
             PathBuf::from("/")
         );
         // .. after a name that isn't a directory is an error (as cd file/.. in sh).
-        assert!(canonical_logical(Path::new("/no-such-dir-here/..")).is_err());
+        assert!(canonical_logical(Path::new("/no-such-dir-here/.."), true).is_err());
     }
 }
