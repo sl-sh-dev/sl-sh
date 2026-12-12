@@ -119,9 +119,10 @@ pub(crate) fn write_stdout(bytes: &[u8]) {
         let written = unsafe { nix::libc::write(1, rest.as_ptr().cast(), rest.len()) };
         if written < 0 {
             let err = std::io::Error::last_os_error();
-            // A write that waits (a full pipe nobody reads) gives up on Ctrl-C (L23); another
-            // signal's trap waits for it, so that no output is lost.
-            if err.kind() == std::io::ErrorKind::Interrupted && !crate::signals::ctrl_c_pending() {
+            // A write that waits (a full pipe nobody reads) gives up on Ctrl-C at an
+            // interactive shell (L23).  A script's trap waits for it, as in dash: no output is
+            // lost.
+            if err.kind() == std::io::ErrorKind::Interrupted && !crate::signals::sigint_pending() {
                 continue;
             }
             WRITE_ERROR.with(|error| {

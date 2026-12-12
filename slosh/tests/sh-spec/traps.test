@@ -366,3 +366,19 @@ trap '' INT
 { trap - INT; sh -c 'kill -INT $PPID'; echo "survived"; } &
 wait
 ## stdout: survived
+
+#### L23: a trapped SIGINT doesn't cut a script's write to a full pipe short (the trap waits)
+# bash says "write error: Interrupted system call"; on macOS its buffer keeps the text, on
+# Linux (5.3) a line is lost.
+mkfifo f2
+exec 3>&1
+trap 'echo trapped >&3' INT
+me=$$
+{ sleep 1; wc -l | tr -d ' '; } < f2 &
+(sleep 0.3; kill -INT $me) &
+i=0; while [ $i -lt 30000 ]; do echo line$i; i=$((i+1)); done > f2 2>/dev/null
+wait
+## skip: bash
+## stdout:
+trapped
+30000

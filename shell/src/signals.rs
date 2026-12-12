@@ -639,10 +639,13 @@ pub fn pending_trap() -> Option<i32> {
     (mask != 0).then(|| lowest(mask))
 }
 
-/// Has a Ctrl-C come that hasn't been acted on: SIGINT to an interactive shell, or a trapped
-/// SIGINT whose trap hasn't run?
-pub(crate) fn ctrl_c_pending() -> bool {
-    sigint_pending() || PENDING.load(Ordering::Relaxed) & bit(libc::SIGINT) != 0
+/// A Ctrl-C came while a command ran (the terminal shows ^C): the next prompt starts a new
+/// line (see take_newline_due).
+static NEWLINE_DUE: AtomicBool = AtomicBool::new(false);
+
+/// Is a new line due before the next prompt (a Ctrl-C came since the last)?  Clears it.
+pub(crate) fn take_newline_due() -> bool {
+    NEWLINE_DUE.swap(false, Ordering::Relaxed)
 }
 
 /// pending_trap, but not sig.
@@ -693,6 +696,7 @@ pub(crate) fn kept_ignored(sig: Signal) -> bool {
 
 extern "C" fn sig_int_handle(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
     SIG_INT.store(true, Ordering::Relaxed);
+    NEWLINE_DUE.store(true, Ordering::Relaxed);
     wake();
 }
 
@@ -754,6 +758,7 @@ pub(crate) fn test_clear_sigint() -> bool {
 /// list it is running (take_interrupt).
 pub(crate) fn note_interrupt() {
     INTERRUPTED.store(true, Ordering::Relaxed);
+    NEWLINE_DUE.store(true, Ordering::Relaxed);
 }
 
 /// Was there a Ctrl-C since the last call (note_interrupt, or SIGINT to the shell)?  Clears it.

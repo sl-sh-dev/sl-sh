@@ -108,6 +108,11 @@ static EDIT_TERMINAL: AtomicI32 = AtomicI32::new(-1);
 /// the shell ignores or traps are left as they are.
 pub fn editing<R>(edit: impl FnOnce() -> R) -> R {
     use nix::libc;
+    // The terminal shows ^C where a Ctrl-C stopped a command (a job, a loop, `wait`, a $( )):
+    // the prompt goes on a line of its own, as in bash (L27).
+    if crate::signals::take_newline_due() {
+        errln!();
+    }
     let terminal = std::os::fd::RawFd::from(Sys::terminal());
     // SAFETY: termios is plain C data (all zeros is valid); tcgetattr writes only it.
     let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
@@ -170,8 +175,10 @@ extern "C" fn ending_signal(sig: nix::libc::c_int) {
 /// the process group the shell started in, as bash does: the program is then where the shell
 /// was, and whoever started the shell has the terminal when it ends (L25).  If exec fails,
 /// the shell takes them again.
-pub(crate) fn exec_in_started_group(jobs: &Jobs, exec: impl FnOnce() -> i32) -> i32 {
-    let moved = jobs.job_control() && give_back();
+pub(crate) fn exec_in_started_group(exec: impl FnOnce() -> i32) -> i32 {
+    // (Whether or not job control is on now: after set +m the shell still has its own group
+    // and the terminal.  give_back does nothing if the shell didn't move.)
+    let moved = give_back();
     let status = exec();
     if moved {
         if let Err(err) = Sys::set_self_pgroup() {
@@ -208,11 +215,6 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
         jobs.terminal_back(&job);
         job.report_killed();
         if job.killed_by(nix::libc::SIGINT) {
-            // The terminal shows ^C: the next prompt goes on a line of its own, as in bash
-            // (L27).
-            if jobs.interactive() {
-                errln!();
-            }
             crate::signals::note_interrupt();
             interrupt_script(jobs);
         }

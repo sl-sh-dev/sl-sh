@@ -134,7 +134,12 @@ impl Term {
             return;
         }
         let mut buf = [0u8; 4096];
-        while let Ok(n) = self.master.read(&mut buf) {
+        // (A bounded number of reads: a program that floods the terminal doesn't hold the test
+        // here for good.)
+        for _ in 0..256 {
+            let Ok(n) = self.master.read(&mut buf) else {
+                break;
+            };
             if n == 0 {
                 break;
             }
@@ -225,6 +230,11 @@ impl Term {
 
 impl Drop for Term {
     fn drop(&mut self) {
+        // Everything in the program's session: the shell's jobs, and a shell started by the
+        // program (the program is the session's leader: its pid is the session's id).
+        let _ = Command::new("pkill")
+            .args(["-9", "-s", &self.child.id().to_string()])
+            .status();
         let _ = self.child.kill();
         // Read while waiting: on macOS a process exiting waits for the output it left on its
         // terminal to be read.
@@ -301,14 +311,15 @@ fn ctrl_c_stops_a_builtin_blocked_writing() {
     term.wait_exit();
 }
 
-/// The line editor's terminal fds are out of the way of the ones a user opens at the prompt.
+/// The line editor's terminal fds are out of the way of the ones a user opens at the prompt
+/// (3 and up; bash's user, 10 and up).
 #[test]
-#[ignore = "needs sl-console 31a7bd4 or later (cargo update -p sl-console once it is pushed)"]
-fn fds_3_and_4_are_the_users() {
+#[ignore = "needs sl-console f2600fd or later (cargo update -p sl-console once it is pushed)"]
+fn low_fds_are_the_users() {
     let mut term = Term::shell("fd34");
     term.run(
-        "exec 3>x 4>y; echo three >&3; echo four >&4; cat x y",
-        "three\r\nfour\r\n",
+        "exec 3>x 4>y 10>z 11>w; echo 3 >&3; echo 4 >&4; echo 10 >&10; echo 11 >&11; cat x y z w",
+        "3\r\n4\r\n10\r\n11\r\n",
     );
     term.send("exit\r");
     term.wait_exit();
@@ -361,16 +372,51 @@ fn a_signal_at_the_prompt_leaves_the_terminal_as_it_was() {
     term.wait_exit();
 }
 
-/// L27: after a foreground job dies of Ctrl-C, the next prompt starts a line of its own (the
-/// terminal showed ^C), as in bash.
+/// L27: after a Ctrl-C stops a command, the next prompt starts a line of its own (the terminal
+/// showed ^C), as in bash: a foreground job, one brought back with fg, a $( ), `wait`, a loop
+/// in the shell.
 #[test]
-fn a_newline_after_a_job_dies_of_ctrl_c() {
+fn a_newline_after_ctrl_c() {
     let mut term = Term::shell("l27");
-    term.send("sleep 30\r");
+    for line in [
+        "sleep 30",
+        "echo x$(sleep 30)y",
+        "sleep 30 & wait",
+        "while :; do :; done",
+    ] {
+        term.send(&format!("{line}\r"));
+        term.pause(Duration::from_millis(500));
+        term.send("\x03");
+        term.expect("^C\r\n");
+        term.sync();
+    }
+    term.send("kill %1 2>/dev/null; sleep 30\r");
+    term.pause(Duration::from_millis(500));
+    term.send("\x1a");
+    term.expect("Stopped");
+    term.sync();
+    term.send("fg\r");
     term.pause(Duration::from_millis(500));
     term.send("\x03");
     term.expect("^C\r\n");
     term.sync();
     term.send("exit\r");
+    term.wait_exit();
+}
+
+/// L25 after `set +m`: the shell still has its own process group and the terminal, and still
+/// gives them back before exec.
+#[test]
+fn exec_after_set_plus_m_gives_the_terminal_back() {
+    let script = format!("'{}' -i; echo back; read x; echo got-$x", shell_path());
+    let mut term = Term::start("l25m", "/bin/sh", &["-c", &script], &[]);
+    term.sync();
+    term.send("set +m\r");
+    term.sync();
+    term.send("exec true\r");
+    term.expect("back\r\n");
+    term.pause(Duration::from_millis(300));
+    term.send("yes\r");
+    term.expect("got-yes");
     term.wait_exit();
 }

@@ -186,8 +186,11 @@ pid again 127
 spec then pid 6
 
 #### M20: a child killed by a real-time signal (Linux) gives 128 plus its number
-# Signal 34 is SIGRTMIN on Linux; elsewhere it doesn't exist and kill fails (1).
-sh -c 'kill -34 $$' 2>/dev/null; s=$?
-case $s in 162|1) echo ok ;; *) echo "status $s" ;; esac
+# Signal 34 is SIGRTMIN on Linux.  Elsewhere it doesn't exist: the case then checks nothing.
+# (dash's kill takes -34 for an option.)
+sleep 5 & p=$!
+if kill -34 $p 2>/dev/null; then wait $p; s=$?; else kill $p; wait $p; s=162; fi
+echo "status $s"
+## skip: dash
 ## stdout:
-ok
+status 162

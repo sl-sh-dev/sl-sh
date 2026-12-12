@@ -1409,7 +1409,7 @@ fn exec_builtin(
     let level = crate::startup::leave_level(jobs, false);
     let file = program_file(args, jobs);
     let path = shell_path();
-    let status = crate::run::exec_in_started_group(jobs, || {
+    let status = crate::run::exec_in_started_group(|| {
         Sys::exec_shell(args, file.as_deref(), path.as_deref(), &vars::environment())
     });
     crate::startup::restore_level(level);

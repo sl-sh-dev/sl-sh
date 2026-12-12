@@ -154,7 +154,7 @@ pub(super) fn exec(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     }
     let level = crate::startup::leave_level(jobs, false);
     let file = crate::posix::exec::program_file(&args, jobs);
-    let status = crate::run::exec_in_started_group(jobs, || {
+    let status = crate::run::exec_in_started_group(|| {
         Sys::exec_shell(
             &args,
             file.as_deref(),
