@@ -618,3 +618,16 @@ SHLVL=3
 SHLVL=3
 SHLVL=4
 SHLVL=0
+
+#### long && chains in ( ) and $( ), and a long $(( )), read from a pipe
+{ echo 'x=$(echo start &&'; i=0; while [ $i -lt 3000 ]; do echo "  : $i &&"; i=$((i+1)); done
+  echo '  echo end)'; echo 'echo "$x" | wc -l'
+  echo '((cd / ) &&'; i=0; while [ $i -lt 3000 ]; do echo "  : $i &&"; i=$((i+1)); done
+  echo '  echo sub)'
+  echo 'echo $((1 +'; i=0; while [ $i -lt 3000 ]; do echo "  1 +"; i=$((i+1)); done
+  echo '  1))'; } > s.txt
+cat s.txt | $SH | tr -d ' '
+## stdout:
+2
+sub
+3002

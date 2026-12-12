@@ -1488,7 +1488,15 @@ fn unit_complete_by_line(
     mode: Option<ScriptMode>,
     lines: &mut shell::posix::parse::LineByLine,
 ) -> bool {
-    if !shell_unit(unit, mode) {
+    let either = mode.is_none() && !shell_unit(unit, mode);
+    if either {
+        // A `(` line, Lisp or shell (see mode::input_complete): balanced Lisp ends it, else
+        // the shell text as below, so a long shell command isn't parsed again for every line.
+        if mode::lisp_balanced(unit.trim()) {
+            lines.reset();
+            return true;
+        }
+    } else if !shell_unit(unit, mode) {
         return unit_complete(unit, mode);
     }
     // (The text shell_completeness checks.)
@@ -1499,6 +1507,12 @@ fn unit_complete_by_line(
     });
     if more {
         return false;
+    }
+    if either {
+        let incomplete = mode::shell_completeness(text) == shell::posix::Completeness::Incomplete;
+        lines.parsed(text, incomplete);
+        // (Shell text that needs more isn't a whole `((...))` either.)
+        return !incomplete && unit_complete(unit, mode);
     }
     let complete = unit_complete(unit, mode);
     lines.parsed(text, !complete);

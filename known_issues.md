@@ -150,13 +150,15 @@ design, a limitation, or open.
   command runs, so a script using fds 10 and up inside a redirected group
   (`{ exec 10>f; ...; } 3>/dev/null`) can collide with them. POSIX only
   promises fds 0 to 9; bash is also odd here.
-- **A few long commands read a line at a time are parsed again for each
-  line** (a script on a pipe), from where they start, so a very long one is
-  slow (quadratic): a chain of lines ending in `&&`, `||` or `|` inside
-  `(...)` or `$(...)`, and text after a `((` that was read as commands, not
-  arithmetic. Other long commands (quotes, continued lines, functions,
-  `case` arms, `elif`s, `&&` chains elsewhere) and here-documents are
-  linear, as are script files and `-c` text. Parsing is slower than bash's
+- **One kind of long command read a line at a time is parsed again for
+  each line** (a script on a pipe), from where it starts, so a very long
+  one is slow (quadratic): text after a `((` or `$((` that is read as
+  commands because a `'` in it never ends as arithmetic (`x=$((echo 'a' &&`
+  and many lines after it): a later `))` could still make it arithmetic.
+  Other long commands (quotes, continued lines, functions, `case` arms,
+  `elif`s, `&&`, `||` and `|` chains, also in `(...)` and `$(...)`,
+  arithmetic) and here-documents are linear, as are script files, `-c`
+  text and a script on stdin from a file. Parsing is slower than bash's
   (about 0.1 s per MB in a release build), and a long compound command in a
   script is parsed about twice.
 - **A trap that runs a built-in while another built-in waits** (`fg`,

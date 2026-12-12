@@ -53,6 +53,10 @@ thread_local! {
 pub(crate) enum Boundary {
     /// In (...) or $(...): the text after it is parsed by itself.
     Parens,
+    /// In (...) or $(...), after an `&&` or `||` (or a `|`) at the end of a line: the text
+    /// after it is parsed by itself after this text (`\: &&`), and once that is complete the
+    /// boundary is a Parens one after it.
+    ParensAfter(&'static str),
     /// The text after it parses as it does after start: text that opens the compound command
     /// the parse was in (nested), or not (the text's own list), and ends where the parse ran
     /// out (`if \:; then`, `case _ in _)`, `while \: &&`, `\: |`).  Its words are quoted, so
@@ -100,11 +104,17 @@ impl Boundary {
     }
 
     /// The boundary after an `&&` or `||` (or a `|`, if pipe) at the end of a line, in the list
-    /// that ends with close or one of ends.  None in (...) and $(...): what follows the `)`
-    /// is not commands.
+    /// that ends with close or one of ends.
     fn after_operator(close: Option<char>, ends: &[&str], pipe: bool) -> Option<Boundary> {
         let start = match (ends, pipe) {
-            _ if close.is_some() => return None,
+            // (What follows the `)` is not commands: see Boundary::ParensAfter.)
+            _ if close.is_some() => {
+                return Some(Boundary::ParensAfter(if pipe {
+                    "\\: |\n"
+                } else {
+                    "\\: &&\n"
+                }));
+            }
             ([], false) => "\\: &&\n",
             ([], true) => "\\: |\n",
             (["}"], false) => "{ \\: &&\n",
@@ -155,7 +165,11 @@ pub(crate) fn incomplete_at_boundary() -> Option<Mark> {
 /// otherwise as commands, and later text can change which, so there is no boundary in or
 /// after one that ran out of text (see Parser::arith_fell_back).
 ///
-/// That holds in (...) and $(...) (Boundary::Parens).  Elsewhere the text after a boundary
+/// That holds in (...) and $(...) (Boundary::Parens).  There, after an operator at the end of a
+/// line, the text after it is parsed after a short text that ends with the operator
+/// (Boundary::ParensAfter): if that is complete, the command line ended, but not the `)`'s
+/// list (a `)` that ends it is an error by itself), so the boundary moves to the end, as a
+/// Parens one.  Elsewhere the text after a boundary
 /// is parsed after a short text that opens what the parse was in, up to where it ran out
 /// (Boundary::After: `if \:; then`, `case _ in _)`, `while \: &&`), so a line that goes on
 /// with the compound command (`elif`, `;;`, a case pattern) or with the command after an
@@ -183,10 +197,13 @@ impl LineByLine {
         }
         while let Some(&(at, mark)) = self.marks.last() {
             match parse_after_boundary(&text[at..], aliases, mark) {
-                Some(Ok(())) if mark.boundary == Boundary::Parens => {
+                Some(Ok(()))
+                    if matches!(mark.boundary, Boundary::Parens | Boundary::ParensAfter(_)) =>
+                {
                     // Complete commands: the boundary is now at the end.
                     self.marks.pop();
-                    self.marks.push((text.len(), mark));
+                    let boundary = Boundary::Parens;
+                    self.marks.push((text.len(), Mark { boundary, ..mark }));
                     return true;
                 }
                 // The compound command or command line is complete.
@@ -197,7 +214,7 @@ impl LineByLine {
                     // A boundary in the list or compound command the text was parsed in: the
                     // text from there says as much, and ends when it does.
                     let same = match mark.boundary {
-                        Boundary::Parens => false,
+                        Boundary::Parens | Boundary::ParensAfter(_) => false,
                         Boundary::After { nested, .. } => new.level == usize::from(nested),
                     };
                     if same {
@@ -248,7 +265,7 @@ fn parse_after_boundary(
 ) -> Option<std::result::Result<(), Option<Mark>>> {
     set_wait(None);
     let text = match after.boundary {
-        Boundary::After { start, .. } => &format!("{start}{text}"),
+        Boundary::After { start, .. } | Boundary::ParensAfter(start) => &format!("{start}{text}"),
         Boundary::Parens => text,
     };
     let mut parser = Parser::new(text, aliases, 1);
@@ -288,7 +305,7 @@ fn note_end<T>(parser: &Parser, result: &Result<T>) {
             top: parser.one_line
                 && match boundary {
                     // (In (...) the text after the boundary is parsed by itself: no line ends.)
-                    Boundary::Parens => false,
+                    Boundary::Parens | Boundary::ParensAfter(_) => false,
                     Boundary::After { nested, .. } => level == usize::from(nested),
                 },
         }),
@@ -309,6 +326,10 @@ pub enum Wait {
     /// The text ends with a line continuation (outside single quotes and comments): while
     /// each line ends with one too, the line goes on.
     Continued,
+    /// In `((` or `$((` read as arithmetic (see Parser::try_arith): it is read as commands
+    /// instead only if a `)` ends it too soon (or a `'` was in it), and nothing else it reads
+    /// ends or breaks it without one of these characters.
+    Arith,
 }
 
 impl Wait {
@@ -318,6 +339,9 @@ impl Wait {
         match self {
             Wait::HereDoc(wait) => wait.line_may_end(line),
             Wait::Quote(quote) => !line.ends_with('\n') || line.contains(*quote),
+            Wait::Arith => {
+                !line.ends_with('\n') || line.contains([')', '}', ';', '\'', '"', '`', '$', '\\'])
+            }
             // The line is read as the one before it left off (outside single quotes, not in
             // a comment), so without a ' or # it ends as that did: with a line continuation if
             // it ends with an odd number of backslashes.
@@ -1831,6 +1855,14 @@ impl<'a> Parser<'a> {
                 self.not_arith.insert(here);
                 Ok(None)
             }
+            Err(ParseError::Incomplete) => {
+                // Only a line that may end or break the arithmetic changes that (a long
+                // `((...) &&` on a pipe isn't parsed again for every line).
+                if wait().is_none() && !self.arith_fell_back && !self.whole && !self.too_deep {
+                    set_wait(Some(Wait::Arith));
+                }
+                Err(ParseError::Incomplete)
+            }
             Err(err) => Err(err),
         }
     }
@@ -3100,7 +3132,7 @@ mod tests {
             let mut out = String::new();
             let mut open: Vec<&str> = Vec::new();
             for _ in 0..40 {
-                let pick = rand(39);
+                let pick = rand(42);
                 let line = match pick {
                     0 => {
                         open.push("fi");
@@ -3168,6 +3200,18 @@ mod tests {
                     35 => "echo a |".to_string(),
                     36 => "then".to_string(),
                     37 => "! echo not".to_string(),
+                    38 => {
+                        open.push(")");
+                        "x=$(true &&".to_string()
+                    }
+                    39 => {
+                        open.push("2 ))");
+                        "echo $(( 1 +".to_string()
+                    }
+                    40 => {
+                        open.push(")");
+                        "((cd /tmp) &&".to_string()
+                    }
                     _ => "echo plain line".to_string(),
                 };
                 out.push_str(&line);
@@ -3260,6 +3304,46 @@ mod tests {
         ));
         assert_eq!(wait(), None);
         assert!(parse_first("(( <<'E' \nx )) ; echo hi\n", &|_| None, 1, false).is_ok());
+    }
+
+    #[test]
+    fn line_by_line_parens_and_arith() {
+        let lines = |line: &str| line.repeat(200);
+        // Operator chains in (...) and $(...), with what can follow the `)`.
+        let chain = format!("((cd /tmp) &&\n{}true) | cat\n", lines("true &&\n"));
+        assert!(line_by_line(&chain) >= 199);
+        let chain = format!("x=\"$(: &&\n{}true)\" ; echo\n", lines("true |\n"));
+        assert!(line_by_line(&chain) >= 199);
+        let chain = format!("(\n{}true\n)\n", lines("a &&\nb\n"));
+        assert!(line_by_line(&chain) >= 399);
+        for script in [
+            "x=$(a &&\nb)'\nc'\n",
+            "echo \"$(a &&\nb)\"\" &&\nc\"\n",
+            "echo \"$(a |\nb)\" &&\nc\n",
+            "(a ||\nb) )\nc\n",
+            "(a &&\nb\nc &&\n) d\n",
+            "x=$(a &&\ncase b in b) c;; esac)\n",
+            "x=$(a &&\n# )\nb)\n",
+        ] {
+            line_by_line(script);
+            lines_at_a_time(script, 2);
+            whole_text(script);
+        }
+        // A `$((` that runs out of text: only a line that may end it is parsed.
+        let before = WAITED.get();
+        line_by_line(&format!("echo $((1 +\n{}2))\n", lines("1 +\n")));
+        assert!(WAITED.get() - before >= 199, "{}", WAITED.get() - before);
+        for script in [
+            "echo $((1 +\n2 ) )\n",
+            "echo $((1 +\n${x\n}))\n",
+            "echo $((1 +\n`a`))\n",
+            "for ((i = 0;\ni < 2;\ni++)); do :; done\n",
+            "echo $((1 +\n'a' ) ; echo ')\n",
+            "echo $((1 +\nfi\n2))\n",
+        ] {
+            line_by_line(script);
+            lines_at_a_time(script, 2);
+        }
     }
 
     #[test]
