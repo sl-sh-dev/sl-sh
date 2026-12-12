@@ -235,11 +235,23 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
 /// signals::note_interrupt), and a script with job control acts as if it got the SIGINT (see
 /// interrupt_script).
 pub(crate) fn job_got_ctrl_c(jobs: &Jobs) {
-    if jobs.interactive() && crate::signals::note_trapped(nix::libc::SIGINT) {
+    if ctrl_c_trapped(jobs) {
         return;
     }
     crate::signals::note_interrupt();
     interrupt_script(jobs);
+}
+
+/// A Ctrl-C that reached only a job (or a `$(...)`): at an interactive shell with an INT trap,
+/// note the trap to run (see job_got_ctrl_c) and start a new line after the ^C the terminal
+/// shows, before what the trap and the rest of the line write (as L27 does when it stops the
+/// line).  Whether it was.
+pub(crate) fn ctrl_c_trapped(jobs: &Jobs) -> bool {
+    if jobs.interactive() && crate::signals::note_trapped(nix::libc::SIGINT) {
+        errln!();
+        return true;
+    }
+    false
 }
 
 /// A foreground job died of SIGINT (Ctrl-C).  A script with job control (set -m) is not in

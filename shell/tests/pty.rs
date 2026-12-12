@@ -448,7 +448,7 @@ fn an_int_trap_runs_and_the_line_goes_on() {
     term.send("sleep 30; echo after-$((2+1))\r");
     term.pause(Duration::from_millis(500));
     term.send("\x03");
-    term.expect("trapped-2\r\n");
+    term.expect("^C\r\ntrapped-2\r\n");
     term.expect("after-3\r\n");
     term.sync();
     term.send("exit\r");

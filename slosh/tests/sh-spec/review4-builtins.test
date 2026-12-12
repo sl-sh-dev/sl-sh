@@ -5507,3 +5507,12 @@ cd link; echo "cd $? ${PWD#$S}"
 ## stdout:
 cd 0 /other/inner
 same
+
+#### command -p looks only on the standard PATH: a program only in $PATH is not found
+mkdir d1; printf '#!/bin/sh\necho d1\n' > d1/foo; chmod +x d1/foo
+PATH=$PWD/d1:$PATH
+command -p foo 2>/dev/null; echo "st $?"
+command -p ls -d /
+## stdout:
+st 127
+/

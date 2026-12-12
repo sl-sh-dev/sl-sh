@@ -1905,8 +1905,17 @@ fn exec_simple(
         && let Some(name) = argv.first()
         && !std::os::unix::ffi::OsStrExt::as_bytes(name.as_os_str()).contains(&b'/')
         && !builtins::is_builtin(&name.to_string_lossy())
-        && let Some(path) = builtins::find_standard(name)
     {
+        let Some(path) = builtins::find_standard(name) else {
+            // Not on the standard PATH: not found, as bash and dash ($PATH isn't looked in).
+            let _ = io::stdout().flush();
+            errln!(
+                "{}: {}: command not found",
+                crate::msg_prefix(),
+                name.to_string_lossy()
+            );
+            return 127;
+        };
         resolved = std::iter::once(path.into_os_string())
             .chain(argv[1..].iter().cloned())
             .collect();
@@ -2143,9 +2152,7 @@ pub(crate) fn capture(program: &Program, jobs: &mut Jobs) -> String {
         Ok(()) => {
             let status = Sys::wait_job(&mut job).unwrap_or(0);
             // (Not a job: interrupt_script doesn't apply.)
-            if job.killed_by(libc::SIGINT)
-                && !(jobs.interactive() && crate::signals::note_trapped(libc::SIGINT))
-            {
+            if job.killed_by(libc::SIGINT) && !crate::run::ctrl_c_trapped(jobs) {
                 crate::signals::note_interrupt();
             }
             status
