@@ -208,6 +208,11 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
         jobs.terminal_back(&job);
         job.report_killed();
         if job.killed_by(nix::libc::SIGINT) {
+            // The terminal shows ^C: the next prompt goes on a line of its own, as in bash
+            // (L27).
+            if jobs.interactive() {
+                errln!();
+            }
             crate::signals::note_interrupt();
             interrupt_script(jobs);
         }

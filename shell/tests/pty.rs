@@ -360,3 +360,17 @@ fn a_signal_at_the_prompt_leaves_the_terminal_as_it_was() {
     term.expect("COOKED");
     term.wait_exit();
 }
+
+/// L27: after a foreground job dies of Ctrl-C, the next prompt starts a line of its own (the
+/// terminal showed ^C), as in bash.
+#[test]
+fn a_newline_after_a_job_dies_of_ctrl_c() {
+    let mut term = Term::shell("l27");
+    term.send("sleep 30\r");
+    term.pause(Duration::from_millis(500));
+    term.send("\x03");
+    term.expect("^C\r\n");
+    term.sync();
+    term.send("exit\r");
+    term.wait_exit();
+}
