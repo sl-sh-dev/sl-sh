@@ -17,6 +17,29 @@ wait $!
 echo $?
 ## stdout: 3
 
+#### wait's status is the last operand's: 127 for a pid that isn't a child, 1 for no pid
+sh -c 'exit 3' &
+p=$!
+wait $p 99999 2>/dev/null
+echo "unknown last $?"
+sh -c 'exit 4' &
+p=$!
+wait 99999 $p 2>/dev/null
+echo "unknown first $?"
+sh -c 'exit 5' &
+wait %1 %9 2>/dev/null
+echo "no such job $?"
+sleep 0 &
+wait $! x 2>/dev/null
+echo "not a pid $?"
+# dash: the status of the last job it waited for, and 2 for bad operands.
+## skip: dash
+## stdout:
+unknown last 127
+unknown first 4
+no such job 127
+not a pid 1
+
 #### background then foreground output order
 sleep 0.5 && echo second &
 sleep 0.2

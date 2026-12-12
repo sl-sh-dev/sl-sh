@@ -156,20 +156,24 @@ pub(super) fn jobs_builtin(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
 }
 
 /// wait [pid|job...], as in sh: wait for the given jobs (every job by default).  Returns the
-/// status of the last one waited for (0 with no arguments), 127 for an unknown pid or job, or
-/// 130 if interrupted.
+/// status of the last operand (0 with no arguments): 127 for an unknown pid or job, 1 for one
+/// that isn't a pid, 130 if interrupted.
 pub(super) fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     jobs.update_jobs();
     let args = lossy_args(args);
     let mut status = 0;
-    // (A job number, or the status of a pid whose job already left the list.)
+    // (A job number, or a status: of a pid whose job already left the list, 127 for an unknown
+    // one, 1 for one that isn't a pid.  The last operand's is wait's, as in POSIX and bash.)
     let mut targets: Vec<Result<u32, i32>> = Vec::new();
     if args.is_empty() {
         targets = jobs.job_table().own_ids().into_iter().map(Ok).collect();
     }
     for arg in &args {
         let target = if arg.starts_with('%') {
-            jobs.job_table().find_own(arg).map(Ok)
+            jobs.job_table()
+                .find_own(arg)
+                .map(Ok)
+                .map_err(|err| (err, 127))
         } else {
             match arg.parse::<i32>() {
                 Ok(pid) => {
@@ -177,20 +181,20 @@ pub(super) fn wait(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                     let table = jobs.job_table_mut();
                     match table.job_for_pid(pid) {
                         Some(id) => Ok(Ok(id)),
-                        None => table
-                            .take_finished_status(pid)
-                            .map(Err)
-                            .ok_or_else(|| format!("pid {pid} is not a child of this shell")),
+                        None => table.take_finished_status(pid).map(Err).ok_or_else(|| {
+                            (format!("pid {pid} is not a child of this shell"), 127)
+                        }),
                     }
                 }
-                Err(_) => Err(format!("`{arg}': not a pid or valid job spec")),
+                // Not a pid at all: 1, as bash (127 is for a pid it doesn't know).
+                Err(_) => Err((format!("`{arg}': not a pid or valid job spec"), 1)),
             }
         };
         match target {
             Ok(target) => targets.push(target),
-            Err(err) => {
+            Err((err, code)) => {
                 builtin_error("wait", err);
-                status = 127;
+                targets.push(Err(code));
             }
         }
     }
