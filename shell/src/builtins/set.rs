@@ -129,13 +129,9 @@ pub(super) fn shift(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             return 2;
         }
     };
-    let mut positional = jobs.replace_positional(Vec::new());
-    if n > positional.len() {
+    if !jobs.shift_positional(n) {
         builtin_warning("shift", format!("{n}: shift count out of range"));
-        jobs.replace_positional(positional);
         return 1;
     }
-    positional.drain(..n);
-    jobs.replace_positional(positional);
     0
 }

@@ -4475,3 +4475,33 @@ c\
 d
 e
 w=a
+
+#### L38: shift keeps the parameters right across calls, sourcing and getopts
+set -- a b c d e
+shift 2; echo "$# $*"
+f() { echo "in $# $*"; shift; echo "in $# $*"; }
+f x y
+echo "$# $*"
+printf 'echo "src $# $*"; shift; echo "src $# $*"\n' > s.sh
+. ./s.sh p q
+echo "$# $*"
+shift 3; echo "$# [$*]"
+shift 1; echo "status $?"
+set -- -a -b val rest
+shift; OPTIND=1
+while getopts ab: o; do echo "opt $o ${OPTARG-}"; done
+shift $((OPTIND - 1)); echo "left $*"
+# (dash's . takes no arguments.)
+## skip: dash
+## stdout:
+3 c d e
+in 2 x y
+in 1 y
+3 c d e
+src 2 p q
+src 1 q
+3 c d e
+0 []
+status 1
+opt b val
+left rest

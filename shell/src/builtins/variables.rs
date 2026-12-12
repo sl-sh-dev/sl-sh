@@ -508,10 +508,14 @@ fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<
         builtin_error("getopts", format!("`{name}': not a valid identifier"));
         return 1;
     }
-    let words: Vec<String> = if rest.is_empty() {
-        jobs.positional().to_vec()
-    } else {
-        rest.to_vec()
+    // The word at OPTIND (and the one after it, for an option's value), not a copy of them
+    // all for each call.
+    let word_at = |jobs: &Jobs, at: usize| -> Option<String> {
+        if rest.is_empty() {
+            jobs.positional().get(at).cloned()
+        } else {
+            rest.get(at).cloned()
+        }
     };
     let optind = crate::vars::get(OsStr::new("OPTIND"))
         .and_then(|value| value.to_string_lossy().trim().parse::<usize>().ok())
@@ -540,8 +544,7 @@ fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<
         set(jobs, "OPTIND", &optind.to_string());
         jobs.set_getopts_place((optind, char_at));
     };
-    let word: Vec<char> = words
-        .get(optind - 1)
+    let word: Vec<char> = word_at(jobs, optind - 1)
         .map(|word| word.chars().collect())
         .unwrap_or_default();
     if char_at == 0 {
@@ -590,7 +593,7 @@ fn getopts_inner(args: Vec<OsString>, jobs: &mut Jobs, failed: &std::cell::Cell<
             optind += 1;
             char_at = 0;
             Some(value)
-        } else if let Some(value) = words.get(optind - 1) {
+        } else if let Some(value) = word_at(jobs, optind - 1) {
             optind += 1;
             Some(value.clone())
         } else {

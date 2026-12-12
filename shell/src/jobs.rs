@@ -30,8 +30,9 @@ pub struct Jobs {
     last_status: i32,
     /// `$0`
     arg0: String,
-    /// `$1`, `$2`, ...
+    /// `$1`, `$2`, ... from positional_start on: shift moves the start (see shift_positional).
     positional: Vec<String>,
+    positional_start: usize,
     /// The status of the last command substitution (the status of a command with no name).
     subst_status: Option<i32>,
     /// How many loops are running (for break and continue).
@@ -132,6 +133,7 @@ impl Jobs {
             last_status: 0,
             arg0: crate::shell_arg0(),
             positional: Vec::new(),
+            positional_start: 0,
             subst_status: None,
             loop_depth: 0,
             jump: None,
@@ -323,7 +325,23 @@ impl Jobs {
 
     /// Replace the positional parameters (`$1` ...), returning the old ones.
     pub(crate) fn replace_positional(&mut self, positional: Vec<String>) -> Vec<String> {
-        std::mem::replace(&mut self.positional, positional)
+        let mut old = std::mem::replace(&mut self.positional, positional);
+        old.drain(..std::mem::take(&mut self.positional_start));
+        old
+    }
+
+    /// shift n: drop the first n positional parameters, in constant time (the ones dropped
+    /// are freed once they are as many as those left).  False if there aren't n.
+    pub(crate) fn shift_positional(&mut self, n: usize) -> bool {
+        if n > self.positional().len() {
+            return false;
+        }
+        self.positional_start += n;
+        if self.positional_start * 2 >= self.positional.len() {
+            self.positional.drain(..self.positional_start);
+            self.positional_start = 0;
+        }
+        true
     }
 
     /// Enter (true) or leave (false) a loop.
@@ -514,11 +532,12 @@ impl Jobs {
     pub fn set_args(&mut self, arg0: String, positional: Vec<String>) {
         self.arg0 = arg0;
         self.positional = positional;
+        self.positional_start = 0;
     }
 
     /// The positional parameters (`$1` ...).
     pub(crate) fn positional(&self) -> &[String] {
-        &self.positional
+        &self.positional[self.positional_start..]
     }
 
     /// The pid of the last process of the most recent background job (sh's `$!`).
