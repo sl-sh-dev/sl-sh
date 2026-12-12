@@ -5444,3 +5444,33 @@ printf 'echo "[$PS1][$PS2]"\nPS1="(x) $PS1"; echo "[$PS1]"\n' | $SH -i 2>/dev/nu
 0
 [$ ][> ]
 [(x) $ ]
+
+#### A PS4 whose expansion fails is reported for each traced command, and the shell goes on
+$SH -c 'PS4="\${x?boom} "; set -x; echo a; echo b' 2>&1 | grep -c 'x: boom'
+$SH -c 'PS4="\${x?boom} "; set -x; echo a; echo b' 2>/dev/null
+## stdout:
+2
+a
+b
+
+#### A script whose last line (no newline) appends to it reads the new text, from a file or stdin
+printf 'echo one\nprintf "\\necho two\\n" >> s.sh' > s.sh
+$SH s.sh
+printf 'echo three\nprintf "\\necho four\\n" >> s.sh' > s.sh
+$SH < s.sh
+## stdout:
+one
+two
+three
+four
+
+#### A here-document body at the end of a file with no newline gets one, as bash
+# (dash leaves it without.)
+printf 'cat <<E\nab $((1+1))' > h.sh
+$SH h.sh 2>/dev/null | wc -l | tr -d ' '
+printf "cat <<'E'\nab" > h.sh
+$SH h.sh 2>/dev/null | wc -l | tr -d ' '
+## skip: dash
+## stdout:
+1
+1

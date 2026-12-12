@@ -51,8 +51,7 @@ pub(super) fn fg(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
             jobs.terminal_back(&job);
             job.report_killed();
             if job.killed_by(libc::SIGINT) {
-                crate::signals::note_interrupt();
-                crate::run::interrupt_script(jobs);
+                crate::run::job_got_ctrl_c(jobs);
             }
             status
         }

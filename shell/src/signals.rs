@@ -520,17 +520,20 @@ extern "C" fn trap_handle(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut lib
     wake();
 }
 
-/// sig came (Ctrl-C typed at the prompt, which the line editor reads as a key): run its trap
-/// as if the signal had come, if it has one.
-pub(crate) fn note_trapped(sig: i32) {
-    if TRAPPED.load(Ordering::Relaxed) & bit(sig) != 0 {
+/// sig came (Ctrl-C typed at the prompt, which the line editor reads as a key, or one that
+/// reached only a foreground job): run its trap as if the signal had come, if it has one.
+/// Whether it has one.
+pub(crate) fn note_trapped(sig: i32) -> bool {
+    let trapped = TRAPPED.load(Ordering::Relaxed) & bit(sig) != 0;
+    if trapped {
         PENDING.fetch_or(bit(sig), Ordering::Relaxed);
     }
+    trapped
 }
 
 /// Ctrl-C typed at the prompt (see note_trapped).
 pub fn note_ctrl_c() {
-    note_trapped(libc::SIGINT);
+    let _ = note_trapped(libc::SIGINT);
 }
 
 /// Block (true) or unblock the trapped signals, and SIGINT if the shell handles it.  fork

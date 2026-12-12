@@ -2442,6 +2442,8 @@ impl<'a> Parser<'a> {
         let mut body = String::new();
         // Where the delimiter line starts, if it came.
         let mut end_spot = None;
+        // The text ended in a line of the body: body has the newline it lacks (as bash).
+        let mut partial_end = false;
         loop {
             if self.peek().is_none() {
                 if self.whole {
@@ -2491,6 +2493,7 @@ impl<'a> Parser<'a> {
             body.push_str(text);
             body.push('\n');
             if at_end {
+                partial_end = true;
                 self.heredoc_at_end(heredoc);
                 break;
             }
@@ -2505,7 +2508,7 @@ impl<'a> Parser<'a> {
         }
         let end_spot = end_spot.unwrap_or_else(|| self.src.spot());
         // The body is complete, so an unfinished $( or ` in it is a syntax error.
-        let word = if !heredoc.strip_tabs && end_spot.frames == start_spot.frames {
+        let word = if !heredoc.strip_tabs && !partial_end && end_spot.frames == start_spot.frames {
             // All in one text, as it is: parse it there.
             drop(body);
             self.body_in_place(start_spot.pos, end_spot.pos)

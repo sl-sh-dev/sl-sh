@@ -215,8 +215,7 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
         jobs.terminal_back(&job);
         job.report_killed();
         if job.killed_by(nix::libc::SIGINT) {
-            crate::signals::note_interrupt();
-            interrupt_script(jobs);
+            job_got_ctrl_c(jobs);
         }
         if job.status() == JobStatus::Stopped {
             let id = jobs.push_job(job);
@@ -230,11 +229,24 @@ pub(crate) fn finish_run(background: bool, mut job: Job, jobs: &mut Jobs) -> i32
     }
 }
 
+/// A foreground job died of SIGINT (Ctrl-C), which reached only the job (in its own process
+/// group).  An interactive shell with an INT trap runs it and goes on with the line, as dash
+/// does (and as a script does, whose shell got the Ctrl-C too); otherwise the line stops (see
+/// signals::note_interrupt), and a script with job control acts as if it got the SIGINT (see
+/// interrupt_script).
+pub(crate) fn job_got_ctrl_c(jobs: &Jobs) {
+    if jobs.interactive() && crate::signals::note_trapped(nix::libc::SIGINT) {
+        return;
+    }
+    crate::signals::note_interrupt();
+    interrupt_script(jobs);
+}
+
 /// A foreground job died of SIGINT (Ctrl-C).  A script with job control (set -m) is not in
 /// its job's process group, so the Ctrl-C reached only the job: the shell acts as if it had
 /// reached it too, as dash: its INT trap runs, or it ends.  (Without job control it did get
 /// it.)
-pub(crate) fn interrupt_script(jobs: &Jobs) {
+fn interrupt_script(jobs: &Jobs) {
     if jobs.job_control() && !jobs.interactive() {
         // Safety: sending a signal to this process.
         unsafe { nix::libc::kill(nix::libc::getpid(), nix::libc::SIGINT) };

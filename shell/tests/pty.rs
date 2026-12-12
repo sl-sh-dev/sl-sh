@@ -437,3 +437,20 @@ fn histfile_set_at_the_prompt_is_used() {
     term.send("exit\r");
     assert!(term.wait_exit().success());
 }
+
+/// An INT trap at the prompt: Ctrl-C during a foreground command runs the trap, and the rest of
+/// the line goes on (as dash; bash goes on without running it).
+#[test]
+fn an_int_trap_runs_and_the_line_goes_on() {
+    let mut term = Term::shell("int-trap");
+    term.send("trap 'echo trapped-$((1+1))' INT\r");
+    term.sync();
+    term.send("sleep 30; echo after-$((2+1))\r");
+    term.pause(Duration::from_millis(500));
+    term.send("\x03");
+    term.expect("trapped-2\r\n");
+    term.expect("after-3\r\n");
+    term.sync();
+    term.send("exit\r");
+    term.wait_exit();
+}

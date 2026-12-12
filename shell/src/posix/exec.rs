@@ -158,6 +158,12 @@ pub fn run_input(input: &mut impl ScriptInput, jobs: &mut Jobs, prompts: bool) -
                         if jobs.take_aborted() && !jobs.interactive() {
                             break;
                         }
+                        // The end of the input was read: a script may have added to itself
+                        // (`echo cmd >> "$0"` on its last line), so read again, as bash and
+                        // dash (not typed input: that end is the user's).
+                        if eof && !prompts {
+                            eof = false;
+                        }
                     }
                     continue;
                 }
@@ -2136,7 +2142,10 @@ pub(crate) fn capture(program: &Program, jobs: &mut Jobs) -> String {
     let status = match started {
         Ok(()) => {
             let status = Sys::wait_job(&mut job).unwrap_or(0);
-            if job.killed_by(libc::SIGINT) {
+            // (Not a job: interrupt_script doesn't apply.)
+            if job.killed_by(libc::SIGINT)
+                && !(jobs.interactive() && crate::signals::note_trapped(libc::SIGINT))
+            {
                 crate::signals::note_interrupt();
             }
             status
@@ -2213,15 +2222,18 @@ fn trace_line(text: &str, jobs: &mut Jobs) {
 }
 
 /// Expand text as a prompt is (PS1, PS4, $ENV): parameters, `$(...)` and `$((...))`, without
-/// tracing what that runs (set -x) and leaving $? alone.  An error leaves the text as it is.
+/// tracing what that runs (set -x) and leaving $? alone.  An error is reported (as bash and
+/// dash, each time) and leaves the text as it is; it doesn't stop the shell.
 pub(crate) fn expand_quietly(text: &str, jobs: &mut Jobs) -> String {
     let jump = jobs.jump();
     let xtrace = jobs.option(Opt::Xtrace);
     let status = jobs.last_status();
     jobs.set_option(Opt::Xtrace, false);
     let expanded = super::parse::parse_expandable(text)
-        .ok()
-        .and_then(|word| expand_text(&word, jobs).ok());
+        .map_err(ShellError::from)
+        .and_then(|word| expand_text(&word, jobs))
+        .map_err(report)
+        .ok();
     jobs.set_option(Opt::Xtrace, xtrace);
     jobs.set_last_status(status);
     jobs.set_jump(jump);
