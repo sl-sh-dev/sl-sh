@@ -3583,8 +3583,9 @@ c
 #### redir 42: echo a >&2 2>/dev/null; echo b 2>/dev/null >&2
 echo a >&2 2>/dev/null; echo b 2>/dev/null >&2
 
-#### redir 44: echo x >&-; echo $?; echo y 2>&- ; cat <&-; echo $?
-echo x >&-; echo $?; echo y 2>&- ; cat <&-; echo $?
+#### redir 44: echo x >&-; echo $?; echo y 2>&- ; $SH -c 'read y' <&-; echo $?
+# (Not cat: one written in Rust, as on some Linux systems, reads a closed stdin as empty.)
+echo x >&-; echo $?; echo y 2>&- ; $SH -c 'read y' <&- 2>/dev/null; echo $?
 ## stdout:
 1
 y
@@ -4059,8 +4060,9 @@ exec 3>&-; exec 3>&-; exec 3<&-; echo "after $?"; echo x >&3; echo "st $?"
 after 0
 st 1
 
-#### robust 60: exec 0<&-; read x; echo "st $?"; cat; echo "st $?"
-exec 0<&-; read x; echo "st $?"; cat; echo "st $?"
+#### robust 60: exec 0<&-; read x; echo "st $?"; $SH -c 'read y'; echo "st $?"
+# (Not cat: see redir 44.)
+exec 0<&-; read x; echo "st $?"; $SH -c 'read y' 2>/dev/null; echo "st $?"
 ## skip-mode: stdin
 ## stdout:
 st 1

@@ -306,7 +306,7 @@ impl Platform for Sys {
         // of pointers into args and env: all of them are alive across the call.
         unsafe { libc::execve(file.as_ptr(), argp.as_ptr(), envp.as_ptr()) };
         let mut err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOEXEC) {
+        if err.raw_os_error() == Some(libc::ENOEXEC) && !binary_file(&file) {
             // Not a binary or a #! script: sh runs it (as execvp does, and POSIX says).
             let shell_args = [c"sh", file.as_c_str()]
                 .into_iter()
@@ -424,7 +424,7 @@ impl Platform for Sys {
             if failed == 0 { Ok(pid) } else { Err(failed) }
         };
         let mut result = spawn(&file_c, &argp);
-        if result == Err(libc::ENOEXEC) {
+        if result == Err(libc::ENOEXEC) && !binary_file(&file_c) {
             // Not a binary or a #! script: sh runs it (as exec_argv).
             let shell_args = [c"sh", file_c.as_c_str()]
                 .into_iter()
@@ -974,6 +974,32 @@ fn pointers<'a>(strings: impl Iterator<Item = &'a CStr>) -> Vec<*const c_char> {
 
 /// Print the error for a failed exec the way sh does, and return the exit status for it: 127
 /// if the command was not found, 126 if it was found but could not be run.
+/// Does the file look like a binary (a NUL before the end of its first line, in its first 80
+/// bytes), not a script for sh?  As bash asks before giving a file the system can't run to sh;
+/// /bin/sh (dash on some systems) would run it as text.  Only open(2) and read(2): it is called
+/// in a forked child too.
+fn binary_file(path: &CStr) -> bool {
+    let mut sample = [0u8; 80];
+    // SAFETY: path is a NUL-terminated C string; sample has sample.len() bytes; the fd opened
+    // is closed before returning.
+    let len = unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return false;
+        }
+        let len = libc::read(fd, sample.as_mut_ptr().cast(), sample.len());
+        libc::close(fd);
+        len
+    };
+    let Ok(len) = usize::try_from(len) else {
+        return false;
+    };
+    sample[..len]
+        .iter()
+        .take_while(|&&byte| byte != b'\n')
+        .any(|&byte| byte == 0)
+}
+
 fn exec_error_status(program: &OsStr, err: &io::Error, tried: Option<&std::path::Path>) -> i32 {
     let shell = crate::msg_prefix();
     let program = program.to_string_lossy();
@@ -982,6 +1008,11 @@ fn exec_error_status(program: &OsStr, err: &io::Error, tried: Option<&std::path:
     match tried {
         Some(path) if path.is_dir() => {
             errln!("{shell}: {program}: Is a directory");
+            126
+        }
+        // (A file sh would run is run by it: this is one binary_file turned away.)
+        Some(_) if err.raw_os_error() == Some(libc::ENOEXEC) => {
+            errln!("{shell}: {program}: cannot execute binary file: {reason}");
             126
         }
         // The file is there, so the #! interpreter is what is missing.

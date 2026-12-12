@@ -5516,3 +5516,15 @@ command -p ls -d /
 ## stdout:
 st 127
 /
+
+#### A file with a NUL before its first newline is a binary: 126, not given to sh (as bash)
+printf '\0\0\0\0binary' > bin; chmod +x bin; ./bin 2>/dev/null; echo "st $?"
+( ./bin 2>/dev/null; echo "sub $?" )
+printf 'echo line1\n\0\n' > s2; chmod +x s2; ./s2 2>/dev/null; echo "s2 $?"
+# (dash gives the file to /bin/sh, so it depends on that.)
+## skip: dash
+## stdout:
+st 126
+sub 126
+line1
+s2 0
