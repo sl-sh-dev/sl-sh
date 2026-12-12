@@ -6,6 +6,10 @@
 //! A variable's value that is not a number is evaluated as an expression, as bash does
 //! (x='y + 1'), and an unset or empty variable is 0.  Errors are worded as bash's.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 /// Where variables are read and set.
 pub(crate) trait Vars {
     fn get(&self, name: &str) -> Option<String>;
@@ -32,7 +36,7 @@ pub(crate) fn check(text: &str) -> bool {
             Ok(())
         }
     }
-    let Ok(tokens) = tokenize(text) else {
+    let Ok(tokens) = tokens(text) else {
         return false;
     };
     let mut vars = NoVars;
@@ -47,15 +51,43 @@ pub(crate) fn check(text: &str) -> bool {
 const MAX_DEPTH: usize = 256;
 
 fn eval_depth(text: &str, vars: &mut dyn Vars, depth: usize) -> Result<i64, String> {
-    let tokens = tokenize(text)?;
+    let tokens = tokens(text)?;
     let mut parser = Parser::new(text, tokens, vars, depth);
     parser.whole(true)
+}
+
+/// The tokens of an expression's text, each with the char offset it starts at.
+type Tokens = Rc<[(Token, usize)]>;
+
+/// How many expression texts keep their tokens (see tokens).
+const CACHED: usize = 256;
+
+thread_local! {
+    /// The tokens of the expression texts seen last (a loop's `$((i + 1))` is read once), all
+    /// forgotten when there are CACHED of them.
+    static TOKENS: RefCell<HashMap<Box<str>, Tokens>> = RefCell::new(HashMap::new());
+}
+
+/// tokenize, read once for each text (see TOKENS).
+fn tokens(text: &str) -> Result<Tokens, String> {
+    if let Some(tokens) = TOKENS.with(|cache| cache.borrow().get(text).cloned()) {
+        return Ok(tokens);
+    }
+    let tokens: Tokens = tokenize(text)?.into();
+    TOKENS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= CACHED {
+            cache.clear();
+        }
+        cache.insert(text.into(), tokens.clone());
+    });
+    Ok(tokens)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
     Num(i64),
-    Name(String),
+    Name(Rc<str>),
     Op(&'static str),
     /// A character that is no part of an expression: an error where the parser meets it.
     Bad,
@@ -100,7 +132,8 @@ fn tokenize(text: &str) -> Result<Vec<(Token, usize)>, String> {
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
-            tokens.push((Token::Name(chars[start..i].iter().collect()), start));
+            let name: String = chars[start..i].iter().collect();
+            tokens.push((Token::Name(name.into()), start));
         } else {
             let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
             let Some(&op) = OPS.iter().find(|op| rest.starts_with(**op)) else {
@@ -190,7 +223,7 @@ fn power(mut base: i64, mut exponent: u64) -> i64 {
 /// A value, and the variable it came from (for assignment and ++/--).
 struct Value {
     value: i64,
-    name: Option<String>,
+    name: Option<Rc<str>>,
 }
 
 impl Value {
@@ -201,7 +234,7 @@ impl Value {
 
 struct Parser<'a> {
     text: &'a str,
-    tokens: Vec<(Token, usize)>,
+    tokens: Tokens,
     pos: usize,
     vars: &'a mut dyn Vars,
     /// Nesting so far (see MAX_DEPTH).
@@ -227,12 +260,7 @@ fn is_assignment(op: &str) -> bool {
 }
 
 impl<'a> Parser<'a> {
-    fn new(
-        text: &'a str,
-        tokens: Vec<(Token, usize)>,
-        vars: &'a mut dyn Vars,
-        depth: usize,
-    ) -> Self {
+    fn new(text: &'a str, tokens: Tokens, vars: &'a mut dyn Vars, depth: usize) -> Self {
         Self {
             text,
             tokens,
@@ -567,7 +595,6 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     impl Vars for HashMap<String, String> {
         fn get(&self, name: &str) -> Option<String> {
