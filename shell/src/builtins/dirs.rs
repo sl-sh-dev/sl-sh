@@ -202,18 +202,20 @@ pub(super) fn cd_in(args: Vec<OsString>, mut jobs: Option<&mut Jobs>, lisp: bool
             None => target.clone(),
         };
         // A logical path too long for the system (PATH_MAX): the operand, relative to here, as
-        // bash does (L15); $PWD is the logical path still.
+        // bash does (L15).  $PWD is then the physical directory, as bash (a symbolic link in the
+        // operand isn't kept), or the logical path if that can't be had.
         let too_long = |err: &io::Error| err.raw_os_error() == Some(libc::ENAMETOOLONG);
         let by_operand = |err: &io::Error| too_long(err) && target.is_relative();
+        let go_by_operand = |logical: Option<PathBuf>| {
+            let result = env::set_current_dir(&target);
+            (result, env::current_dir().ok().or(logical))
+        };
         match canonical_logical(&full, true) {
             Ok(logical) => match env::set_current_dir(&logical) {
-                Err(err) if by_operand(&err) => (env::set_current_dir(&target), Some(logical)),
+                Err(err) if by_operand(&err) => go_by_operand(Some(logical)),
                 result => (result, Some(logical)),
             },
-            Err(err) if by_operand(&err) => (
-                env::set_current_dir(&target),
-                canonical_logical(&full, false).ok(),
-            ),
+            Err(err) if by_operand(&err) => go_by_operand(canonical_logical(&full, false).ok()),
             Err(err) => (Err(err), None),
         }
     };

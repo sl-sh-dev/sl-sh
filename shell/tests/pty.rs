@@ -454,3 +454,33 @@ fn an_int_trap_runs_and_the_line_goes_on() {
     term.send("exit\r");
     term.wait_exit();
 }
+
+/// L30: a new HOME doesn't move the history (only HISTFILE does), and a HISTSIZE over the
+/// default is set before a history file is loaded: the file keeps all its lines.
+#[test]
+fn history_follows_histfile_only_and_histsize() {
+    let mut term = Term::shell("histsize");
+    term.send("mkdir h2; HISTSIZE=5000\r");
+    term.sync();
+    term.send("HOME=$PWD/h2\r");
+    term.sync();
+    term.send("echo after-home-$((1+1))\r");
+    term.sync();
+    let listing = term.output_of("ls -a h2 | wc -l");
+    assert!(listing.contains("2\r\n"), "{listing:?}");
+    let default = term.output_of("grep -c ^echo.after-home .sh_history");
+    assert!(default.contains("1\r\n"), "{default:?}");
+    term.send("i=0; while [ $i -lt 1500 ]; do echo \"echo hist$i\"; i=$((i+1)); done > big\r");
+    term.sync();
+    term.send("HISTFILE=$PWD/big\r");
+    term.sync();
+    // More than the 30 writes after which the line editor rewrites the file from memory.
+    for n in 0..35 {
+        term.send(&format!("echo more-{n}\r"));
+    }
+    term.sync();
+    let first = term.output_of("head -1 big");
+    assert!(first.contains("echo hist0\r\n"), "{first:?}");
+    term.send("exit\r");
+    assert!(term.wait_exit().success());
+}

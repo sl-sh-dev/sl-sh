@@ -124,10 +124,31 @@ fn history_file(jobs: &Jobs) -> Option<String> {
 /// The history's size when $HISTSIZE isn't a number: the line editor's default.
 const HISTORY_SIZE: usize = 1000;
 
-/// Follow $HISTFILE and $HISTSIZE (L30), before each command: a new file is the history from
-/// then on (loaded, as at start-up, and written to); the size is the most commands kept.
-fn follow_history_vars(con: &mut Context, jobs: &Jobs, size: &mut usize) {
-    if let Some(file) = history_file(jobs)
+/// Follow $HISTFILE and $HISTSIZE (L30), before each command: the size is the most commands
+/// kept (set before a file is loaded); a HISTFILE set to a new file is the history from then on
+/// (loaded, as at start-up, and written to).  Only HISTFILE itself: a new HOME, or HISTFILE
+/// unset, keeps the file in use.  histfile: the value of HISTFILE last seen.
+fn follow_history_vars(
+    con: &mut Context,
+    jobs: &Jobs,
+    size: &mut usize,
+    histfile: &mut Option<String>,
+) {
+    let wanted = shell::posix::expand::param_value(jobs, "HISTSIZE")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(HISTORY_SIZE);
+    if wanted != *size {
+        *size = wanted;
+        con.history.set_max_history_size(wanted);
+    }
+    let now = shell::posix::expand::param_value(jobs, "HISTFILE").filter(|v| !v.is_empty());
+    let first = con.history.file_name().is_none();
+    if !first && now == *histfile {
+        return;
+    }
+    *histfile = now.clone();
+    let file = if first { history_file(jobs) } else { now };
+    if let Some(file) = file
         && con.history.file_name() != Some(file.as_str())
         && let Err(err) = con.history.set_file_name_and_load_history(&file)
         // No file yet (or no home directory): nothing to load.
@@ -138,13 +159,6 @@ fn follow_history_vars(con: &mut Context, jobs: &Jobs, size: &mut usize) {
             shell::shell_name(),
             shell::error_reason(&err)
         );
-    }
-    let wanted = shell::posix::expand::param_value(jobs, "HISTSIZE")
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(HISTORY_SIZE);
-    if wanted != *size {
-        *size = wanted;
-        con.history.set_max_history_size(wanted);
     }
 }
 
@@ -192,7 +206,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
         Keys::Emacs
     };
     set_keys(&mut con, keys);
-    let mut history_size = HISTORY_SIZE;
+    let (mut history_size, mut histfile) = (HISTORY_SIZE, None);
     // (The shell is interactive on the terminal already: see interactive_tty.)
     let mut status = 0;
     // $LINENO counts the lines typed; ! in $PS1 is the number of the next command.
@@ -202,7 +216,7 @@ fn interactive(jobs: &mut Jobs) -> i32 {
     'commands: loop {
         shell::traps::run_pending(jobs);
         jobs.reap_procs();
-        follow_history_vars(&mut con, jobs, &mut history_size);
+        follow_history_vars(&mut con, jobs, &mut history_size, &mut histfile);
         let wanted = if jobs.option(Opt::Vi) {
             Keys::Vi
         } else {

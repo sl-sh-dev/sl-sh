@@ -415,10 +415,28 @@ enum Arg {
     Float(f64),
 }
 
-/// One number formatted by C's snprintf with spec (`%-08.3lld`), so every flag works as in C.
+/// Does the C library's printf pad `%02s` with zeros (see pad)?  Asked once.
+fn libc_pads_text_with_zeros() -> bool {
+    static ZEROS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ZEROS.get_or_init(|| {
+        let mut buf = [0u8; 8];
+        // Safety: buf has 8 bytes; the format has one %s, given a NUL-terminated string.
+        let len = unsafe {
+            libc::snprintf(
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                c"%02s".as_ptr(),
+                c"a".as_ptr(),
+            )
+        };
+        len == 2 && buf[0] == b'0'
+    })
+}
+
 /// The widest field (width, or a number's precision) printf makes: 64 MiB.
 const MAX_FIELD: u32 = 1 << 26;
 
+/// One number formatted by C's snprintf with spec (`%-08.3lld`), so every flag works as in C.
 fn c_format(spec: &str, arg: Arg) -> Result<Vec<u8>, String> {
     let Ok(c_spec) = CString::new(spec) else {
         return Ok(Vec::new());
@@ -461,7 +479,8 @@ fn c_format(spec: &str, arg: Arg) -> Result<Vec<u8>, String> {
 
 /// Text in a field as %s does it: cut to the precision, then padded to the width (on the left,
 /// or on the right with the - flag).  Counted in bytes, as C does.  With zeros, the 0 flag pads
-/// with zeros, as bash and dash do for %s and %c (C leaves it undefined; L20).
+/// as the system's printf(3) does for %s (C leaves it undefined; L20): with zeros on macOS and
+/// the BSDs, spaces with glibc, as bash and dash do there.
 fn pad(spec: &str, text: &[u8], zeros: bool) -> Vec<u8> {
     let body = &spec[1..];
     let digits = body.trim_start_matches(['-', '+', ' ', '#', '0']);
@@ -482,7 +501,7 @@ fn pad(spec: &str, text: &[u8], zeros: bool) -> Vec<u8> {
     let fill = width.saturating_sub(text.len());
     let mut field = Vec::with_capacity(text.len() + fill);
     if !left {
-        let with = if zeros && flags.contains('0') {
+        let with = if zeros && flags.contains('0') && libc_pads_text_with_zeros() {
             b'0'
         } else {
             b' '

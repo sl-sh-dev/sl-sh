@@ -5323,10 +5323,16 @@ kill -l | tr ' ' '\n' | grep -x KILL
 0
 KILL
 
-#### L20: the 0 flag pads %s and %c with zeros, as bash and dash
-printf '%05s|%-05s|%05c|% 5s|\n' ab cd e f
+#### L20: the 0 flag pads %s and %c as the C library does: zeros on macOS, spaces with glibc
+# (As bash and dash on each system: POSIX leaves it undefined.)
+out=$(printf '%05s|%-05s|%05c|% 5s|' ab cd e f)
+case $(uname) in
+  Linux) want='   ab|cd   |    e|    f|' ;;
+  *) want='000ab|cd   |0000e|    f|' ;;
+esac
+[ "$out" = "$want" ] && echo ok || echo "[$out]"
 ## stdout:
-000ab|cd   |0000e|    f|
+ok
 
 #### L20: test -o is true for an option that is on
 set -e; test -o errexit; echo "e $?"; set +e
@@ -5474,3 +5480,30 @@ $SH h.sh 2>/dev/null | wc -l | tr -d ' '
 ## stdout:
 1
 1
+
+#### A here-document body ending at the end of the file in a backslash keeps it, with no newline
+printf 'cat <<E\nfoo\\' > u.sh; $SH u.sh 2>/dev/null | od -An -c | tr -d ' \n'; echo
+printf 'cat <<-E\n\tfoo\\' > u.sh; $SH u.sh 2>/dev/null | od -An -c | tr -d ' \n'; echo
+printf 'cat <<E\nfoo\\\\' > u.sh; $SH u.sh 2>/dev/null | od -An -c | tr -d ' \n'; echo
+## skip: dash
+## stdout:
+foo\
+foo\
+foo\\n
+
+#### set -x with PS4 unset traces with no prefix
+( unset PS4; set -x; : x ) 2>&1
+## stdout:
+: x
+
+#### L15: cd past PATH_MAX through a symbolic link: $PWD is the physical directory, as bash
+# (dash fails at PATH_MAX.)
+cd -P .; S=$PWD; mkdir -p other/inner; n=$(printf '%0200d' 0); i=0
+while [ $i -lt 26 ]; do mkdir $n && cd $n || break; i=$((i+1)); done
+ln -s "$S/other/inner" link
+cd link; echo "cd $? ${PWD#$S}"
+[ "$PWD" = "$(pwd)" ] && echo same
+## skip: dash
+## stdout:
+cd 0 /other/inner
+same

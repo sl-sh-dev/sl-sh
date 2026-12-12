@@ -2491,6 +2491,14 @@ impl<'a> Parser<'a> {
                 return Err(self.wait_for(heredoc, &line[..last_start]));
             }
             body.push_str(text);
+            // A last line that ends in a backslash (an odd number) gets no newline: the two
+            // would be a line continuation, and the backslash would go (bash keeps it).
+            let continued = cooked && (text.len() - text.trim_end_matches('\\').len()) % 2 == 1;
+            if at_end && continued {
+                // (The text as it is, in place, or body for <<-: no newline either way.)
+                self.heredoc_at_end(heredoc);
+                break;
+            }
             body.push('\n');
             if at_end {
                 partial_end = true;

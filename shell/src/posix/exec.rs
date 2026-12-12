@@ -2208,8 +2208,9 @@ fn trace_assign(name: &str, value: &str, jobs: &mut Jobs) {
 
 /// set -x: write $PS4 (expanded; "+ " if unset) and text to standard error.
 fn trace_line(text: &str, jobs: &mut Jobs) {
+    // (Unset: nothing, as bash and dash; the shell sets it to "+ " when it starts.)
     let prefix = match super::expand::param_value(jobs, "PS4") {
-        None => "+ ".to_string(),
+        None => String::new(),
         Some(ps4) => expand_quietly(&ps4, jobs),
     };
     // Its first char again for each $(...) it is in (bash: ++ echo in).

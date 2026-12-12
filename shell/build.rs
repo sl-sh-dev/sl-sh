@@ -9,10 +9,11 @@ const BUILD_TYPE: &str = "debug";
 const BUILD_TYPE: &str = "release";
 
 fn main() {
-    // Run again when the commit, the branch or the index changes, so the version names the
-    // commit built (it could name one from long before), and when a file of this package
-    // changes (cargo's default, which a rerun-if-changed turns off).  An edit to another
-    // crate that isn't staged doesn't run it again: the + can be missing then.
+    // Run again when the commit or the branch changes, so the version names the commit built
+    // (it could name one from long before), and when a file of this package changes (cargo's
+    // default, which a rerun-if-changed turns off).  Not for the index (git rewrites it often,
+    // and each run means a rebuild, the date being new): the + can be out of date for a change
+    // made only by staging, or an edit to another crate.
     println!("cargo:rerun-if-changed=.");
     for path in git_paths() {
         println!("cargo:rerun-if-changed={}", path.display());
@@ -61,11 +62,10 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
     }
 }
 
-/// The git files that change with the commit, the branch or the index: HEAD, the branch's ref
-/// (loose or packed) and the index; the ones that exist (cargo runs the script every time for
-/// one that doesn't).
+/// The git files that change with the commit or the branch: HEAD and the branch's ref (loose or
+/// packed); the ones that exist (cargo runs the script every time for one that doesn't).
 fn git_paths() -> Vec<PathBuf> {
-    let mut names = vec!["HEAD".to_string(), "index".into(), "packed-refs".into()];
+    let mut names = vec!["HEAD".to_string(), "packed-refs".into()];
     if let Some(branch) = command_output("git", &["symbolic-ref", "-q", "HEAD"]) {
         names.push(branch);
     }
