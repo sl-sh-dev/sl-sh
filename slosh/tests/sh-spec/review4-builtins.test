@@ -5528,3 +5528,15 @@ st 126
 sub 126
 line1
 s2 0
+
+#### A binary given as the script is "cannot execute binary file", 126, whatever its name
+# (slosh: a .slosh name or none, and no #!, would have been read as Lisp.)
+printf '\0\0\0\0binary' > b.slosh; printf '\0\0\0\0binary' > b.sh
+$SH b.slosh 2>err; echo "st $?"; grep -c 'cannot execute binary file' err
+$SH b.sh 2>err; echo "st $?"; grep -c 'cannot execute binary file' err
+## skip: dash
+## stdout:
+st 126
+1
+st 126
+1

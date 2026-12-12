@@ -1109,6 +1109,17 @@ fn posix_script(
     let is_dir = file
         .as_ref()
         .is_err_and(|err| err.kind() == ErrorKind::IsADirectory);
+    // A program is no script of either kind either (126, as bash), rather than the Lisp
+    // reader's "Bad UTF-8" or the shell's syntax errors.
+    if let Ok(file) = file.as_ref()
+        && shell::input::is_binary(file)
+    {
+        eprintln!(
+            "{}: {script}: cannot execute binary file",
+            shell::shell_name()
+        );
+        return Some(Err(126));
+    }
     if !is_dir
         && shell::config::script_mode(script, first_line.trim_end(), flag, named_sh)
             != ScriptMode::Posix
@@ -1130,13 +1141,6 @@ fn posix_script(
             }));
         }
     };
-    if shell::input::is_binary(&file) {
-        eprintln!(
-            "{}: {script}: cannot execute binary file",
-            shell::shell_name()
-        );
-        return Some(Err(126));
-    }
     use shell::platform::FromFileDesc;
     let fd = file.into();
     let fd = match Sys::dup_fd_high(fd) {
