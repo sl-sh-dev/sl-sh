@@ -514,6 +514,7 @@ impl Platform for Sys {
 
     fn drop_privileges() -> Result<(), io::Error> {
         let (uid, gid) = (Uid::current(), Gid::current());
+        let (euid, egid) = (Uid::effective(), Gid::effective());
         // The group first: once the user id is the real one, changing the group may not be
         // allowed.  setres*id sets the saved id too, so the privileges can't come back.
         cfg_if::cfg_if! {
@@ -536,7 +537,10 @@ impl Platform for Sys {
                 }
             }
         }
-        if Self::ids_differ() {
+        // Nor can they come back (a saved id kept by setre*id on some systems).
+        let regained = (egid != gid && unistd::setegid(egid).is_ok())
+            || (euid != uid && unistd::seteuid(euid).is_ok());
+        if Self::ids_differ() || regained {
             return Err(io::Error::other(
                 "the effective ids are still not the real ones",
             ));
@@ -614,8 +618,8 @@ impl From<UnixPid> for i32 {
     }
 }
 
-/// Raw file descriptor for the target platform.  Only this module makes one, and only from a
-/// descriptor that is open (a standard one, or one a call just returned): never -1.
+/// Raw file descriptor for the target platform.  Only this module makes one, from a standard
+/// descriptor or one a call just returned: never -1 (a standard one may be closed).
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct UnixFileDesc(RawFd);
 
@@ -623,9 +627,9 @@ impl UnixFileDesc {
     /// The descriptor as nix's calls take it, for this module's own calls (not AsFd, which
     /// would let anyone borrow any value).
     fn fd(&self) -> BorrowedFd<'_> {
-        // SAFETY: never -1 (see UnixFileDesc).  It is open while borrowed, unless a copy of the
-        // value was closed first: the call then fails with EBADF (or acts on whatever was
-        // opened there since); no memory is involved either way.
+        // SAFETY: never -1 (see UnixFileDesc).  It is open while borrowed, unless it was closed
+        // (a standard one, or a copy of the value closed first): the call then fails with EBADF
+        // (or acts on whatever was opened there since); no memory is involved either way.
         unsafe { BorrowedFd::borrow_raw(self.0) }
     }
 }
@@ -937,12 +941,14 @@ fn exec_error_status(program: &OsStr, err: &io::Error, tried: Option<&std::path:
 fn close_cloexec_fds(keep: &[RawFd]) {
     // List the open descriptors (/dev/fd on macOS and the BSDs, /proc/self/fd on Linux) rather
     // than trying every possible one: the limit can be very high, and this runs for every fork.
+    // A listing with nothing above 2 is not a real one (FreeBSD's /dev/fd without fdescfs lists
+    // only 0 to 2): the directory's own descriptor would be there.
     let fds = ["/proc/self/fd", "/dev/fd"].iter().find_map(|dir| {
-        std::fs::read_dir(dir).ok().map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
-                .collect::<Vec<RawFd>>()
-        })
+        let fds = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
+            .collect::<Vec<RawFd>>();
+        fds.iter().any(|&fd| fd > 2).then_some(fds)
     });
     // The directory's own descriptor is in the list, but it is closed by now, so F_GETFD fails.
     let close = |fd: RawFd| {
@@ -973,12 +979,9 @@ fn each_open_fd(mut f: impl FnMut(RawFd)) {
     // the struct it is given.
     let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
     let max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
-        // No limit (some systems say so): as far as Linux's own maximum goes by default.
-        let max = if limit.rlim_cur == libc::RLIM_INFINITY {
-            1 << 20
-        } else {
-            limit.rlim_cur
-        };
+        // No further than Linux's default maximum (2^20), even with no limit or a higher one
+        // (systemd allows 2^30): each poll is a call for every fork.
+        let max = limit.rlim_cur.min(1 << 20);
         RawFd::try_from(max).unwrap_or(RawFd::MAX)
     } else {
         1 << 16

@@ -51,7 +51,11 @@ pub fn init(config: &Config, jobs: &mut Jobs) {
     init_vars(privileged);
     for (opt, on) in &config.options {
         // (See Jobs::defer_monitor.)
-        if *opt == Opt::Monitor && config.interactive_on_tty() {
+        if *opt == Opt::Privileged {
+            // Only the last -p or +p counts, and it was dealt with above: `+p -p` keeps the
+            // privileges (set_option's +p would drop them).
+            jobs.set_option_bit(Opt::Privileged, keep);
+        } else if *opt == Opt::Monitor && config.interactive_on_tty() {
             jobs.defer_monitor(*on);
         } else {
             jobs.set_option(*opt, *on);

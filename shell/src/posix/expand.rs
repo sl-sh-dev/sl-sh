@@ -633,7 +633,7 @@ impl<'w, 'a> Braces<'w, 'a> {
         }
         let mut words = vec![Vec::new()];
         while let Some((open, close, alternatives)) = self.first(lo, hi) {
-            let mut alternatives = match alternatives {
+            let mut alternatives: Vec<Vec<Piece>> = match alternatives {
                 Alternatives::Commas(bounds) => {
                     let mut all = Vec::new();
                     for (start, end) in bounds {
@@ -649,24 +649,28 @@ impl<'w, 'a> Braces<'w, 'a> {
             };
             let text = self.pieces(lo, open);
             let mut next = Vec::new();
+            // Each word is copied for every alternative but the last, which the word itself
+            // takes: a one-value group copies nothing.  The last word moves the alternatives
+            // (with nested braces, copying them each time would take time that grows with the
+            // square of the depth).
             let last = words.len().saturating_sub(1);
             for (i, mut word) in words.into_iter().enumerate() {
                 join(&mut word, text.iter().cloned());
-                if i == last {
-                    // The alternatives aren't needed again: move them (with nested braces, a
-                    // copy each time would take time that grows with the square of the depth).
-                    for alternative in std::mem::take(&mut alternatives) {
-                        let mut word = word.clone();
-                        join(&mut word, alternative);
-                        next.push(word);
-                    }
-                } else {
-                    for alternative in &alternatives {
-                        let mut word = word.clone();
-                        join(&mut word, alternative.iter().cloned());
-                        next.push(word);
-                    }
+                let Some((final_one, rest)) = alternatives.split_last() else {
+                    continue;
+                };
+                for alternative in rest {
+                    let mut more = word.clone();
+                    join(&mut more, alternative.iter().cloned());
+                    next.push(more);
                 }
+                if i == last {
+                    let final_one = alternatives.pop().unwrap_or_default();
+                    join(&mut word, final_one);
+                } else {
+                    join(&mut word, final_one.iter().cloned());
+                }
+                next.push(word);
             }
             words = next;
             lo = close + 1;

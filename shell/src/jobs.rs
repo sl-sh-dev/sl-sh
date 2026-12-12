@@ -415,6 +415,11 @@ impl Jobs {
     }
 
     /// Turn an option on or off (`set -e`, `set +e`).
+    /// Turn an option on or off with none of set_option's side effects (see startup::init).
+    pub(crate) fn set_option_bit(&mut self, opt: Opt, on: bool) {
+        self.options.set(opt, on);
+    }
+
     pub fn set_option(&mut self, opt: Opt, on: bool) {
         self.options.set(opt, on);
         // One line editing mode at a time.
