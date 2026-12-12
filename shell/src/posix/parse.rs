@@ -917,7 +917,7 @@ impl<'a> Parser<'a> {
             self.command_aliases();
             self.skip_blanks();
             // A pipeline follows (`!` alone, or `! | cmd`, is an error, as in bash and dash).
-            if matches!(self.peek(), Some('\n' | ';' | '&' | '|' | ')')) {
+            if matches!(self.peek(), Some('\n' | ';' | '&' | '|' | ')')) && !self.at_out_err() {
                 return Err(syntax_near(&self.token()));
             }
         }
@@ -937,6 +937,11 @@ impl<'a> Parser<'a> {
                 return Ok(Pipeline { bang, commands });
             }
         }
+    }
+
+    /// Is `&>` (or `&>>`) next: a redirection, not the `&` operator?
+    fn at_out_err(&self) -> bool {
+        self.peek() == Some('&') && self.peek_at(1) == Some('>')
     }
 
     /// Is the `!` reserved word next?  A word of its own: `!` then a blank, a newline, the end
@@ -1010,6 +1015,8 @@ impl<'a> Parser<'a> {
                 self.bump();
                 CommandKind::Subshell(program)
             }
+            // `&>file cmd`: a redirection starts the command (bash; `cmd &>file` too).
+            Some('&') if self.at_out_err() => return self.simple_command(line),
             Some(';' | '&' | '|' | ')' | '\n') => return Err(syntax_near(&self.token())),
             Some(_) => return self.simple_command(line),
         };

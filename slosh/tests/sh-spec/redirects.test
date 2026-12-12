@@ -453,3 +453,19 @@ cat x1y
 ## stdout:
 status 1
 there
+
+#### &>file can start a command, as in bash
+&>f echo one; cat f
+echo a; &>>f echo two; cat f
+! &>f echo three; cat f
+echo x | &>f cat; cat f
+true & &>f echo four; wait; cat f
+## skip: dash
+## stdout:
+one
+a
+one
+two
+three
+x
+four
