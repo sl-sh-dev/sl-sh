@@ -89,7 +89,8 @@ const BUILTINS: &[Builtin] = &[
     }),
     special("set", |_, args, jobs| set::set(args, jobs)),
     special("shift", |_, args, jobs| set::shift(args, jobs)),
-    regular("source", control::dot),
+    // Special in bash --posix too: it is `.` under another name.
+    special("source", control::dot),
     regular("test", |name, args, _| {
         crate::test_builtin::test(name, &args)
     }),
@@ -248,12 +249,12 @@ mod tests {
             .filter(|builtin| builtin.special)
             .map(|builtin| builtin.name)
             .collect();
-        // POSIX 2.14.
+        // POSIX 2.14, and source (`.` under another name, as in bash --posix).
         assert_eq!(
             special,
             [
                 ".", ":", "break", "continue", "eval", "exec", "exit", "export", "readonly",
-                "return", "set", "shift", "times", "trap", "unset"
+                "return", "set", "shift", "source", "times", "trap", "unset"
             ]
         );
         assert!(is_builtin("cd") && !is_special("cd") && is_special("set"));

@@ -484,10 +484,17 @@ pub(crate) fn shell_path() -> Option<OsString> {
 }
 
 /// `. file [args]`: run a file's commands in this shell.  A name without a `/` is looked for
-/// in $PATH, then (as bash does outside POSIX mode) in the current directory.  args, if any,
-/// are the positional parameters while it runs.  `return` leaves the file.
-/// The file name is bytes as given (it need not be UTF-8).
-pub(crate) fn source_file(name: &OsStr, args: Vec<String>, jobs: &mut Jobs) -> i32 {
+/// in $PATH only (POSIX, dash and bash --posix), unless `here` lets it fall back to the
+/// current directory (Lisp's sh-source, as bash outside POSIX mode).  args, if any, are the
+/// positional parameters while it runs.  `return` leaves the file.  The file name is bytes
+/// as given (it need not be UTF-8); errors name the built-in as `cmd` (`.` or `source`).
+pub(crate) fn source_file(
+    cmd: &str,
+    name: &OsStr,
+    here: bool,
+    args: Vec<String>,
+    jobs: &mut Jobs,
+) -> i32 {
     use std::os::unix::ffi::OsStrExt;
     let path = if name.as_bytes().contains(&b'/') {
         Some(std::path::PathBuf::from(name))
@@ -497,7 +504,7 @@ pub(crate) fn source_file(name: &OsStr, args: Vec<String>, jobs: &mut Jobs) -> i
             .flat_map(env::split_paths)
             .map(|dir| dir.join(name))
             .find(|path| path.is_file())
-            .or_else(|| std::path::Path::new(name).is_file().then(|| name.into()))
+            .or_else(|| (here && std::path::Path::new(name).is_file()).then(|| name.into()))
     };
     let name = name.to_string_lossy();
     // Bytes, not a String: a line that isn't UTF-8 (a Latin-1 comment) doesn't stop it.
@@ -509,7 +516,7 @@ pub(crate) fn source_file(name: &OsStr, args: Vec<String>, jobs: &mut Jobs) -> i
         }
         None => {
             builtins::note_error();
-            return report(format!(".: {name}: file not found"));
+            return report(format!("{cmd}: {name}: file not found"));
         }
     };
     // Errors in the file say where in it (as bash: "file: line 3: ...").
@@ -526,7 +533,7 @@ pub(crate) fn source_file(name: &OsStr, args: Vec<String>, jobs: &mut Jobs) -> i
 /// continue or error that reached the top ends there, as for run_program.
 pub fn source(name: &OsStr, args: Vec<String>, jobs: &mut Jobs) -> i32 {
     crate::stack::take_hit();
-    let status = source_file(name, args, jobs);
+    let status = source_file(".", name, true, args, jobs);
     jobs.set_jump(None);
     status
 }

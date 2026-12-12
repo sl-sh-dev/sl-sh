@@ -389,6 +389,31 @@ echo $y
 ## skip: dash
 ## stdout: sourced
 
+#### dot looks for a name without a slash in PATH only, not the current directory
+echo 'echo sourced' > s
+$SH -c '. s; echo after' 2>/dev/null
+[ $? -ne 0 ] && echo failed
+mkdir p
+echo 'echo from-path' > p/s
+PATH=$PWD/p:$PATH . s
+## stdout:
+failed
+from-path
+
+#### source is special too, as in bash --posix, and its errors say source
+echo 'echo in $x' > s
+x=1 source ./s
+echo "x=$x"
+$SH -c 'source nosuch; echo after' 2>err
+echo "status $?"
+grep -c 'source: nosuch' err
+## skip: dash
+## stdout:
+in 1
+x=1
+status 1
+1
+
 #### a function defined in a dot file stays
 echo 'g() { echo from-g; }' > f.sh
 . ./f.sh
