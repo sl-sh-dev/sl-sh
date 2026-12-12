@@ -758,7 +758,7 @@ fn errexit_applies(pipeline: &Pipeline) -> bool {
                     | CommandKind::If { .. }
                     | CommandKind::Loop { .. }
                     | CommandKind::For { .. }
-                    | CommandKind::ArithFor { .. }
+                    | CommandKind::ArithFor(_)
                     | CommandKind::Case { .. },
                 ..
             }]
@@ -1343,7 +1343,7 @@ fn run_compound(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
         CommandKind::If { .. } => "if",
         CommandKind::Loop { until: true, .. } => "until",
         CommandKind::Loop { .. } => "while",
-        CommandKind::For { .. } | CommandKind::ArithFor { .. } => "for",
+        CommandKind::For { .. } | CommandKind::ArithFor(_) => "for",
         CommandKind::Case { .. } => "case",
         _ => "",
     };
@@ -1384,12 +1384,9 @@ fn run_compound_kind(kind: &CommandKind, jobs: &mut Jobs) -> i32 {
             }
             arith_command(expr, jobs).map(|value| value.map_or(130, |value| i32::from(value == 0)))
         }
-        CommandKind::ArithFor {
-            init,
-            cond,
-            step,
-            body,
-        } => run_arith_for(init, cond, step, body, jobs),
+        CommandKind::ArithFor(arith) => {
+            run_arith_for(&arith.init, &arith.cond, &arith.step, &arith.body, jobs)
+        }
     };
     result.unwrap_or_else(|err| expansion_failed(err, jobs))
 }

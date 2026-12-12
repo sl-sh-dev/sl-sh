@@ -141,6 +141,37 @@ impl<'a> Source<'a> {
         }
     }
 
+    /// The text from the next character to the end of the frame it is in, as written (line
+    /// continuations not skipped); empty after a quoting backslash.  For text that is read
+    /// whole when it ends in the frame (see skip_text).
+    pub(super) fn rest_of_frame(&self) -> &str {
+        match self.current() {
+            Some(i) if !self.escaped => {
+                let frame = &self.frames[i];
+                &frame.text.as_str()[frame.pos..frame.end]
+            }
+            _ => "",
+        }
+    }
+
+    /// Read the next n bytes of rest_of_frame at once, as bump would: text with no backslash,
+    /// followed in the frame by a character that isn't one.
+    pub(super) fn skip_text(&mut self, n: usize) {
+        self.settle();
+        let top = self.frames.len() - 1;
+        let frame = &mut self.frames[top];
+        debug_assert!(frame.pos + n < frame.end);
+        let text = &frame.text.as_str()[frame.pos..frame.pos + n];
+        debug_assert!(
+            !text.contains('\\') && frame.text.as_str().as_bytes()[frame.pos + n] != b'\\'
+        );
+        if let Some(ch) = text.chars().next_back() {
+            self.last = Some((ch, frame.origin.is_none()));
+            self.escaped = false;
+        }
+        frame.pos += n;
+    }
+
     pub(super) fn peek_at(&self, offset: usize) -> Option<char> {
         self.ahead().nth(offset)
     }

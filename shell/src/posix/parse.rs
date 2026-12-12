@@ -146,6 +146,9 @@ pub(crate) fn incomplete_at_boundary() -> Option<Mark> {
     AT_BOUNDARY.get()
 }
 
+/// Where plain_word looked (Source::here), and the length of the plain word there, if any.
+type PlainAt = ((u32, usize), Option<usize>);
+
 /// Checks, a line at a time, whether a command read a line at a time is complete, in time
 /// linear in its length rather than quadratic.  The readers of a script on a pipe can't read
 /// past the end of a command (what follows may be a command's input), so they parse what they
@@ -574,6 +577,13 @@ struct Parser<'a> {
     /// try_arith read a `((` as commands because the text ran out in it: more text may make it
     /// arithmetic, so the parse has no boundary, and waits for no here-document.
     arith_fell_back: bool,
+    /// Room to collect a simple command's words in, kept between commands: each command's
+    /// list is then allocated once, at its size.
+    scratch_words: Vec<Word>,
+    /// What plain_word found last, and where (Source::here): the length of a plain word in
+    /// the frame, or None if the word isn't plain.  (Where a command starts, it is asked
+    /// several times: for a reserved word, an alias, a function's name.)
+    plain_at: std::cell::Cell<Option<PlainAt>>,
     /// How many $(...) the parser is inside.
     depth: usize,
     /// Parsing the value of an assignment (x=...): in ${x-word} there, a ~ after a : is expanded
@@ -633,6 +643,8 @@ impl<'a> Parser<'a> {
             after_op: None,
             in_arith: 0,
             arith_fell_back: false,
+            scratch_words: Vec::new(),
+            plain_at: std::cell::Cell::new(None),
             depth: 0,
             assign_value: false,
         }
@@ -693,7 +705,7 @@ impl<'a> Parser<'a> {
             }
         }
         if let Some(word) = self.plain_word() {
-            return word;
+            return word.into_owned();
         }
         match self.peek() {
             None | Some('\n') => "newline".to_string(),
@@ -1101,6 +1113,7 @@ impl<'a> Parser<'a> {
             let Some(value) = self.alias_value(&name) else {
                 return substituted;
             };
+            let name = name.into_owned();
             self.bump_n(length);
             let id = self.frame_id();
             self.src.push_alias(&name, value, origin, id);
@@ -1202,7 +1215,7 @@ impl<'a> Parser<'a> {
                 CommandKind::Loop {
                     until: word == "until",
                     cond,
-                    body,
+                    body: Box::new(body),
                 }
             }
             "for" => self.for_loop()?,
@@ -1232,7 +1245,7 @@ impl<'a> Parser<'a> {
             length += 1;
             next = ahead.next();
         }
-        Some((name, length))
+        Some((name.into_owned(), length))
     }
 
     /// A function's body (after any newlines): a compound command, with its redirections.
@@ -1253,7 +1266,7 @@ impl<'a> Parser<'a> {
     /// `function name [()] compound-command` (bash) after the `function`.
     fn function_keyword(&mut self) -> Result<CommandKind> {
         self.skip_blanks();
-        let Some(name) = self.plain_word() else {
+        let Some(name) = self.plain_word().map(std::borrow::Cow::into_owned) else {
             return match self.peek() {
                 None => Err(ParseError::Incomplete),
                 _ => Err(syntax_near(&self.token())),
@@ -1294,12 +1307,12 @@ impl<'a> Parser<'a> {
         let step = exprs.pop().unwrap_or_default();
         let cond = exprs.pop().unwrap_or_default();
         let init = exprs.pop().unwrap_or_default();
-        Ok(CommandKind::ArithFor {
+        Ok(CommandKind::ArithFor(Box::new(super::ast::ArithFor {
             init,
             cond,
             step,
             body,
-        })
+        })))
     }
 
     /// `for name [in word...]; do list; done` after the `for`.
@@ -1309,7 +1322,7 @@ impl<'a> Parser<'a> {
             self.bump_n(2);
             return self.arith_for();
         }
-        let Some(name) = self.plain_word() else {
+        let Some(name) = self.plain_word().map(std::borrow::Cow::into_owned) else {
             return match self.peek() {
                 None => Err(ParseError::Incomplete),
                 _ => Err(syntax_near(&self.token())),
@@ -1352,7 +1365,11 @@ impl<'a> Parser<'a> {
         self.expect("do")?;
         let body = self.body(&["done"])?;
         self.expect("done")?;
-        Ok(CommandKind::For { name, words, body })
+        Ok(CommandKind::For {
+            name: name.into_boxed_str(),
+            words,
+            body: Box::new(body),
+        })
     }
 
     /// `case word in [(]pattern[|pattern]...) list;; ... esac` after the `case`.
@@ -1439,7 +1456,31 @@ impl<'a> Parser<'a> {
     }
 
     /// The word here if it is plain text (no quotes, $, ` or \\), else None.
-    fn plain_word(&self) -> Option<String> {
+    fn plain_word(&self) -> Option<std::borrow::Cow<'_, str>> {
+        // Most often it ends in the frame, with no backslash (a line continuation) in it.
+        let rest = self.src.rest_of_frame();
+        let here = self.src.here();
+        if let Some((at, len)) = self.plain_at.get()
+            && at == here
+            && !rest.is_empty()
+        {
+            return len.map(|len| rest[..len].into());
+        }
+        for (i, ch) in rest.char_indices() {
+            if is_word_end(ch) {
+                let len = (i > 0).then_some(i);
+                self.plain_at.set(Some((here, len)));
+                return len.map(|len| rest[..len].into());
+            }
+            match ch {
+                '\\' => break,
+                '\'' | '"' | '$' | '`' => {
+                    self.plain_at.set(Some((here, None)));
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let mut word = String::new();
         for ch in self.src.ahead() {
             if is_word_end(ch) {
@@ -1450,13 +1491,15 @@ impl<'a> Parser<'a> {
             }
             word.push(ch);
         }
-        (!word.is_empty()).then_some(word)
+        (!word.is_empty()).then_some(word.into())
     }
 
     /// A simple command, on line.
     fn simple_command(&mut self, line: usize) -> Result<Command> {
         let mut assigns = Vec::new();
-        let mut words: Vec<Word> = Vec::new();
+        // (A word may be a command substitution with commands of its own: they take their
+        // own room.)
+        let mut words = std::mem::take(&mut self.scratch_words);
         let mut redirects = Vec::new();
         // An alias was just substituted for a word: the first word of its text is checked too.
         let mut substituted = false;
@@ -1503,7 +1546,10 @@ impl<'a> Parser<'a> {
             words.push(word);
         }
         // (A big script's tree is mostly simple commands: no room left over in them.)
-        words.shrink_to_fit();
+        let mut used = Vec::with_capacity(words.len());
+        used.append(&mut words);
+        self.scratch_words = words;
+        let words = used;
         assigns.shrink_to_fit();
         redirects.shrink_to_fit();
         Ok(Command {
@@ -1515,6 +1561,10 @@ impl<'a> Parser<'a> {
 
     /// A redirection at the current position, if there is one.
     fn redirect(&mut self) -> Result<Option<Redirect>> {
+        // (Most words aren't: an IO number or an operator starts one.)
+        if !matches!(self.peek(), Some('<' | '>' | '&' | '0'..='9')) {
+            return Ok(None);
+        }
         let fd = self.io_number().map(|(fd, digits)| {
             self.bump_n(digits);
             fd
@@ -1580,6 +1630,17 @@ impl<'a> Parser<'a> {
     /// Read a word (the caller has checked that one starts here).  assignment_place: a word that
     /// starts with NAME= is an assignment, where a tilde after the first = or a : is expanded.
     fn word(&mut self, assignment_place: bool) -> Result<Word> {
+        // Most words are plain text that ends in the frame: read at once, in one allocation.
+        let rest = self.src.rest_of_frame();
+        if let Some(end) =
+            rest.find(|ch| is_word_end(ch) || matches!(ch, '\\' | '\'' | '"' | '$' | '`' | '~'))
+            && end > 0
+            && rest[end..].starts_with(is_word_end)
+        {
+            let text = rest[..end].to_string();
+            self.src.skip_text(end);
+            return Ok(Word(vec![WordPart::Lit(text)]));
+        }
         let mut parts = Vec::new();
         let mut lit = String::new();
         let mut assign_like = false;
@@ -2463,9 +2524,12 @@ fn command_words(command: &mut Command) -> impl Iterator<Item = &mut Word> {
         } => (&mut [], words.iter_mut().collect(), &mut []),
         CommandKind::Case { word, arms } => (&mut [], vec![word], arms),
         CommandKind::Arith(expr) => (&mut [], vec![expr], &mut []),
-        CommandKind::ArithFor {
-            init, cond, step, ..
-        } => (&mut [], vec![init, cond, step], &mut []),
+        CommandKind::ArithFor(arith) => {
+            let super::ast::ArithFor {
+                init, cond, step, ..
+            } = &mut **arith;
+            (&mut [], vec![init, cond, step], &mut [])
+        }
         _ => (&mut [], Vec::new(), &mut []),
     };
     assigns

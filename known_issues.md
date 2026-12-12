@@ -158,9 +158,9 @@ design, a limitation, or open.
   Other long commands (quotes, continued lines, functions, `case` arms,
   `elif`s, `&&`, `||` and `|` chains, also in `(...)` and `$(...)`,
   arithmetic) and here-documents are linear, as are script files, `-c`
-  text and a script on stdin from a file. Parsing is slower than bash's
-  (about 0.1 s per MB in a release build), and a long compound command in a
-  script is parsed about twice.
+  text and a script on stdin from a file. Parsing is slower than bash's: a
+  long compound command in a script is parsed about twice, at about 0.06 s
+  per MB in all in a release build (bash about 0.04 s, dash 0.015 s).
 - **A trap that runs a built-in while another built-in waits** (`fg`,
   `wait`) clears a write error the outer one had recorded, so it doesn't
   report it. **Open**, edge case.

@@ -65,14 +65,14 @@ pub(crate) enum CommandKind {
     Loop {
         until: bool,
         cond: Program,
-        body: Program,
+        body: Box<Program>,
     },
     /// `for name in words; do body; done`; words is None for `for name; do` (the positional
     /// parameters).
     For {
-        name: String,
+        name: Box<str>,
         words: Option<Vec<Word>>,
-        body: Program,
+        body: Box<Program>,
     },
     /// `case word in pattern|pattern) body;; ... esac`
     Case { word: Word, arms: Vec<CaseArm> },
@@ -82,12 +82,17 @@ pub(crate) enum CommandKind {
     /// after it).
     FuncDef { name: String, body: Rc<Command> },
     /// `for (( init; cond; step )); do body; done` (bash).
-    ArithFor {
-        init: Word,
-        cond: Word,
-        step: Word,
-        body: Program,
-    },
+    ArithFor(Box<ArithFor>),
+}
+
+/// `for (( init; cond; step )); do body; done` (boxed: a command is as big as its largest
+/// kind, and most commands are simple).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArithFor {
+    pub(crate) init: Word,
+    pub(crate) cond: Word,
+    pub(crate) step: Word,
+    pub(crate) body: Program,
 }
 
 /// One `pattern|pattern) body;;` of a case command.
@@ -124,7 +129,8 @@ impl CommandKind {
                 .chain(otherwise.as_mut())
                 .collect(),
             CommandKind::Loop { cond, body, .. } => vec![cond, body],
-            CommandKind::For { body, .. } | CommandKind::ArithFor { body, .. } => vec![body],
+            CommandKind::For { body, .. } => vec![body],
+            CommandKind::ArithFor(arith) => vec![&mut arith.body],
             // A function body is its own command (see parse's fill_heredocs_command).
             CommandKind::Arith(_) | CommandKind::FuncDef { .. } => Vec::new(),
             CommandKind::Case { arms, .. } => arms.iter_mut().map(|arm| &mut arm.body).collect(),
@@ -391,12 +397,13 @@ fn write_compound(f: &mut Formatter<'_>, kind: &CommandKind) -> fmt::Result {
             write_arith(f, expr)?;
             f.write_str("))")
         }
-        CommandKind::ArithFor {
-            init,
-            cond,
-            step,
-            body,
-        } => {
+        CommandKind::ArithFor(arith) => {
+            let ArithFor {
+                init,
+                cond,
+                step,
+                body,
+            } = &**arith;
             // Each expression keeps its own blanks.
             f.write_str("for ((")?;
             write_arith(f, init)?;
@@ -572,7 +579,8 @@ fn heredoc_bodies<'a>(command: &'a Command, out: &mut Vec<&'a Word>) -> fmt::Res
             program(cond, out)?;
             program(body, out)?;
         }
-        CommandKind::For { body, .. } | CommandKind::ArithFor { body, .. } => program(body, out)?,
+        CommandKind::For { body, .. } => program(body, out)?,
+        CommandKind::ArithFor(arith) => program(&arith.body, out)?,
         CommandKind::Case { arms, .. } => {
             for arm in arms {
                 program(&arm.body, out)?;
@@ -853,9 +861,10 @@ mod tests {
                 }
             }
             CommandKind::Arith(word) => normal_word(word, false),
-            CommandKind::ArithFor {
-                init, cond, step, ..
-            } => {
+            CommandKind::ArithFor(arith) => {
+                let ArithFor {
+                    init, cond, step, ..
+                } = &mut **arith;
                 for word in [init, cond, step] {
                     normal_word(word, false);
                 }
