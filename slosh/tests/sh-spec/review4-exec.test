@@ -4458,3 +4458,20 @@ second
 third
 in-group
 group-prog
+
+#### L34: read from a file leaves the file just after its line
+printf 'a b\nc\\\nd\ne\n' > rf
+{ read x y; read z; cat; } < rf; echo "x=$x y=$y z=$z"
+exec 4<rf; read -u 4 l1; head -n 1 <&4; read l3 <&4; echo "$l1|$l3"; exec 4<&-
+{ read -d ' ' w; cat; } < rf; echo "w=$w"
+## skip: dash
+## stdout:
+e
+x=a y=b z=cd
+c\
+a b|d
+b
+c\
+d
+e
+w=a

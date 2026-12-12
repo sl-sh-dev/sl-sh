@@ -290,9 +290,12 @@ pub(super) fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
     let mut escaped = false;
     // A signal that can end read (SIGINT, a trap) wakes it while it waits for input (see
     // wait_for): checked first, it could come before read blocks.  A file never blocks.
-    let wakeable = crate::signals::read_wakeable()
-        && !is_regular_file(fd)
-        && crate::signals::wake_fd().is_some();
+    let regular = is_regular_file(fd);
+    let wakeable =
+        crate::signals::read_wakeable() && !regular && crate::signals::wake_fd().is_some();
+    // From a regular file, a block at a time, and the file put back after the line (as
+    // bash); anything else a byte at a time, so nothing after the line is read.
+    let mut input = ReadInput::new(fd, regular);
     if wakeable && crate::signals::test_clear_sigint() {
         // From before read (as in wait): the shell stops what it runs after it.
         crate::signals::note_interrupt();
@@ -310,12 +313,13 @@ pub(super) fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 continue;
             }
         }
-        let mut byte = 0u8;
-        // SAFETY: byte is a local u8, valid to write for the 1 byte asked for.
-        let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
+        let byte = match input.next() {
+            Ok(Some(byte)) => byte,
+            Ok(None) => {
+                status = 1;
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                 if crate::signals::test_clear_sigint() {
                     crate::signals::note_interrupt();
                     return 128 + libc::SIGINT;
@@ -327,13 +331,11 @@ pub(super) fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
                 }
                 continue;
             }
-            builtin_error("read", format!("read error: {fd}: {err}"));
-            return 1;
-        }
-        if n == 0 {
-            status = 1;
-            break;
-        }
+            Err(err) => {
+                builtin_error("read", format!("read error: {fd}: {err}"));
+                return 1;
+            }
+        };
         if byte == 0 && delim != 0 {
             continue;
         }
@@ -353,6 +355,7 @@ pub(super) fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
         line.push((byte, false));
     }
+    drop(input);
     let ifs = crate::vars::get(OsStr::new("IFS"))
         .map_or_else(|| b" \t\n".to_vec(), |ifs| ifs.as_bytes().to_vec());
     let values = if names.is_empty() {
@@ -371,6 +374,66 @@ pub(super) fn read(args: Vec<OsString>, jobs: &mut Jobs) -> i32 {
         }
     }
     status
+}
+
+/// Where read's bytes come from: fd, a block at a time if it is a regular file (see read).
+struct ReadInput {
+    fd: i32,
+    /// The block read and how far into it read is (empty: a byte at a time).
+    block: Vec<u8>,
+    at: usize,
+    len: usize,
+}
+
+impl ReadInput {
+    /// The size of a block: as bash's.
+    const BLOCK: usize = 4096;
+
+    fn new(fd: i32, regular: bool) -> Self {
+        let size = if regular { Self::BLOCK } else { 1 };
+        Self {
+            fd,
+            block: vec![0; size],
+            at: 0,
+            len: 0,
+        }
+    }
+
+    /// The next byte, or None at the end of the file.
+    fn next(&mut self) -> io::Result<Option<u8>> {
+        if self.at == self.len {
+            // SAFETY: block is valid to write for its whole length, which is what is asked.
+            let n =
+                unsafe { libc::read(self.fd, self.block.as_mut_ptr().cast(), self.block.len()) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            (self.at, self.len) = (0, n as usize);
+            if n == 0 {
+                return Ok(None);
+            }
+        }
+        self.at += 1;
+        Ok(Some(self.block[self.at - 1]))
+    }
+
+    /// Put the file back to just after the last byte taken (a regular file's block was read
+    /// past it).
+    fn put_back(&mut self) {
+        let unread = self.len - self.at;
+        if unread > 0 {
+            // SAFETY: lseek only takes integers.  (A regular file can always seek.)
+            unsafe { libc::lseek(self.fd, -(unread as libc::off_t), libc::SEEK_CUR) };
+            self.len = self.at;
+        }
+    }
+}
+
+impl Drop for ReadInput {
+    /// (Also when read ends early: a signal, an error.)
+    fn drop(&mut self) {
+        self.put_back();
+    }
 }
 
 /// Split read's line into count fields on ifs (POSIX 2.6.5, with read's rule for the last
