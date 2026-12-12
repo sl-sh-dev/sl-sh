@@ -395,5 +395,5 @@ grep -c 'nesting too deep' err
 # (bash runs out of stack: a segmentation fault.)
 ## skip: bash dash
 ## stdout:
-status 1
+status 2
 1

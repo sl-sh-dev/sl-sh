@@ -1781,9 +1781,10 @@ fn assign_only(assigns: &[Assign], command: &Command, jobs: &mut Jobs) -> i32 {
             Ok(value) => {
                 trace_assign(&assign.name, &value, jobs);
                 if builtins::set_var(jobs, assign.name.clone().into(), value.into()) != 0 {
-                    // An assignment error stops the command (and a script, POSIX 2.8.1).
+                    // An assignment error stops the command (and a script, POSIX 2.8.1), with
+                    // status 2, as an expansion error (dash; bash --posix 127).
                     jobs.set_jump(Some(Jump::Abort));
-                    return 1;
+                    return 2;
                 }
             }
             Err(err) => return expansion_failed(err, jobs),

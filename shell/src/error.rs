@@ -16,6 +16,10 @@ pub enum ShellError {
     /// A system call failed: what the shell was doing (`cannot fork`), and why.  Printed with
     /// the system's text for the error, as sh does (`Too many open files`).
     Os(&'static str, io::Error),
+    /// An expansion failed (`${x?}`, `$((1/0))`, set -u): the command's status is 2, as in
+    /// dash (POSIX asks for 1 to 125; bash --posix gives 127).  A non-interactive shell exits
+    /// with it.
+    Expansion(Box<ShellError>),
 }
 
 impl ShellError {
@@ -24,12 +28,23 @@ impl ShellError {
         ShellError::Message(format!("{subject}: {}", crate::error_reason(err)))
     }
 
+    /// The same error, from an expansion (see Expansion).
+    pub(crate) fn in_expansion(self) -> Self {
+        match self {
+            ShellError::Expansion(_) => self,
+            err => ShellError::Expansion(Box::new(err)),
+        }
+    }
+
     /// Print the error (after the shell's name and line), and return the status of a command
-    /// it stopped: 1.
+    /// it stopped: 1, or 2 for an expansion.
     pub(crate) fn report(&self) -> i32 {
         let _ = io::stdout().flush();
         errln!("{}: {self}", crate::msg_prefix());
-        1
+        match self {
+            ShellError::Expansion(_) => 2,
+            _ => 1,
+        }
     }
 }
 
@@ -38,6 +53,7 @@ impl fmt::Display for ShellError {
         match self {
             ShellError::Message(message) => f.write_str(message),
             ShellError::Os(doing, err) => write!(f, "{doing}: {}", crate::error_reason(err)),
+            ShellError::Expansion(err) => err.fmt(f),
         }
     }
 }

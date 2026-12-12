@@ -161,10 +161,10 @@ printf '(sh "readonly zz=1; zz=2")\n(prn "after")\necho shell\n' | $SH 2>/dev/nu
 $SH -c '(sh "readonly zz=1; zz=2") (prn "after-c")' 2>/dev/null
 ## skip: bash dash shell
 ## stdout:
-1
+2
 after
 shell
-1
+2
 after-c
 
 #### $LINENO counts the script's lines
@@ -229,7 +229,7 @@ $SH l 2>/dev/null
 ## skip: bash dash shell
 ## stdout:
 in
-st1
+st2
 after
 
 #### a script's background jobs ignore SIGINT and read /dev/null
@@ -572,3 +572,23 @@ env -u PATH $SH -c 'case $PATH in */bin*) echo has-path;; esac; /usr/bin/env | /
 ## stdout:
 has-path
 0
+
+#### an expansion error ends a script with status 2, as in dash
+$SH -c 'echo ${x?}; echo after' 2>/dev/null
+echo "unset $?"
+$SH -c 'echo $((1/0)); echo after' 2>/dev/null
+echo "arith $?"
+$SH -c 'set -u; echo "$nope"; echo after' 2>/dev/null
+echo "nounset $?"
+$SH -c 'readonly r=1; r=2; echo after' 2>/dev/null
+echo "readonly $?"
+$SH -c 'echo hi > ${x?}; echo after' 2>/dev/null
+echo "target $?"
+# bash --posix: 127 (or 1).
+## skip: bash
+## stdout:
+unset 2
+arith 2
+nounset 2
+readonly 2
+target 2

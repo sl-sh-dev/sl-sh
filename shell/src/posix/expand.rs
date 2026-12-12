@@ -809,7 +809,7 @@ fn stop_on_error<T>(result: Result<T, Error>, jobs: &mut Jobs) -> Result<T, Erro
     if result.is_err() {
         jobs.set_jump(Some(crate::jobs::Jump::Abort));
     }
-    result
+    result.map_err(Error::in_expansion)
 }
 
 /// Expand words into the command's arguments (fields).

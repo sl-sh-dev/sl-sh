@@ -467,9 +467,10 @@ readonly r=1; f() { :; }; r=2 f; echo "after $?"
 
 #### cmd 13: readonly r=1; (r=2; echo "in $?"); echo "after $?"
 readonly r=1; (r=2; echo "in $?"); echo "after $?"
-## skip: dash
+# An assignment error is status 2, as dash (bash: 1).
+## skip: bash
 ## stdout:
-after 1
+after 2
 
 #### cmd 14: readonly r=1; unset r; echo "after $? $r"
 readonly r=1; unset r; echo "after $? $r"
@@ -1471,8 +1472,9 @@ set -e; cd /nonexistent 2>/dev/null; echo no
 
 #### errexit 46: set -e; unset x; : ${x?msg} 2>/dev/null; echo no
 set -e; unset x; : ${x?msg} 2>/dev/null; echo no
-## skip: dash
-## status: 1
+# An expansion error is status 2, as dash (bash: 1).
+## skip: bash
+## status: 2
 
 #### errexit 48: set -e; nonexistent_cmd 2>/dev/null; echo no
 set -e; nonexistent_cmd 2>/dev/null; echo no
@@ -2034,17 +2036,19 @@ a  b
 
 #### exp2 43: unset x; echo ${x:=a} ${x:=b}; set --; : ${1:=a} 2>/dev/n...
 unset x; echo ${x:=a} ${x:=b}; set --; : ${1:=a} 2>/dev/null; echo "after $?"
-## skip: dash
+# An expansion error is status 2, as dash (bash: 1).
+## skip: bash
 ## stdout:
 a a
-## status: 1
+## status: 2
 
 #### exp2 45: unset x; ( : ${x:?} ) 2>/dev/null; echo "sub $?"; x=$( : ...
 unset x; ( : ${x:?} ) 2>/dev/null; echo "sub $?"; x=$( : ${y?} 2>/dev/null; echo no ); echo "cs $? [$x]"; : ${y?m} 2>/dev/null | cat; echo "pipe $?"
-## skip: dash
+# An expansion error is status 2, as dash (bash: 1).
+## skip: bash
 ## stdout:
-sub 1
-cs 1 []
+sub 2
+cs 2 []
 pipe 0
 
 #### exp2 51: echo ${x:-a}${y:-b} ${x:+a}${y:+b}c "${#x}" ${#y} ${x#a}$...
@@ -2652,9 +2656,10 @@ x yx y
 
 #### idiom 36: readonly RO=1; (RO=2) 2>/dev/null; echo "sub $?"; echo $RO
 readonly RO=1; (RO=2) 2>/dev/null; echo "sub $?"; echo $RO
-## skip: dash
+# An assignment error is status 2, as dash (bash: 1).
+## skip: bash
 ## stdout:
-sub 1
+sub 2
 1
 
 #### idiom 37: f() { echo "$1"; }; f "$(echo "a b")"; f $(echo "a b"); f...
@@ -4352,9 +4357,10 @@ after 0
 
 #### special 68: ( : $((1/0)) ); echo "after $?"
 ( : $((1/0)) ); echo "after $?"
-## skip: dash
+# An expansion error is status 2, as dash (bash: 1).
+## skip: bash
 ## stdout:
-after 1
+after 2
 
 #### special 78: (( 1/0 )); echo "after $?"
 (( 1/0 )); echo "after $?"
@@ -4370,5 +4376,6 @@ after 1
 
 #### special 82: echo ${!x}; echo "after $?"
 echo ${!x}; echo "after $?"
-## skip: dash
-## status: 1
+# An expansion error is status 2, as dash (bash: 1).
+## skip: bash
+## status: 2

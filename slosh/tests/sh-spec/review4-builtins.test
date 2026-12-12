@@ -4881,9 +4881,10 @@ readonly a=1; readonly a; echo $?
 
 #### vars 31: readonly a=1; (a=2; echo sub); echo "main $?"
 readonly a=1; (a=2; echo sub); echo "main $?"
-## skip: dash
+# An assignment error is status 2, as dash (bash: 1).
+## skip: bash
 ## stdout:
-main 1
+main 2
 
 #### vars 32: readonly a=1; a=2 true; echo "after $?"
 readonly a=1; a=2 true; echo "after $?"

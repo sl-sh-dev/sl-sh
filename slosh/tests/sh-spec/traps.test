@@ -316,9 +316,10 @@ status 3
 #### an error in a trap that runs while the shell waits for input ends the script
 { echo "trap ': \${x?boom}' USR1"; echo 'echo $$ > pid'; sleep 0.5; kill -USR1 $(cat pid); sleep 1; echo 'echo next'; } | $SH 2>/dev/null
 echo "status $?"
+# An expansion error is status 2, as dash (bash: 1).
+## skip: bash
 ## stdout:
-status 1
-## skip: dash
+status 2
 
 #### trap '' CHLD doesn't lose a background child's status in a subshell
 trap '' CHLD
