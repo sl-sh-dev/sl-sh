@@ -7,6 +7,7 @@ use super::fds::{self, Saved, apply_redirects, apply_redirects_with, expand_redi
 use super::parse::{ParseError, parse_at, parse_first};
 use crate::builtins::{self, run_builtin};
 use crate::error::{Doing, ShellError};
+use crate::input::ScriptInput;
 use crate::jobs::{Job, Jobs, Jump};
 use crate::options::Opt;
 use crate::platform::{Platform, Sys};
@@ -51,7 +52,7 @@ pub fn run_text_last(text: &str, jobs: &mut Jobs) -> Result<i32, ParseError> {
 /// far as the next line needs (so it isn't read again and again for a long here-document or
 /// function, and what comes after an `exit` isn't read).  A syntax error (status 2) or an
 /// error that ends a script (POSIX 2.8.1) ends it.  Returns the exit status.
-pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
+pub fn run_script(input: &mut impl ScriptInput, jobs: &mut Jobs) -> i32 {
     run_input(input, jobs, false)
 }
 
@@ -59,10 +60,12 @@ pub fn run_script(input: &mut impl Read, jobs: &mut Jobs) -> i32 {
 /// interactive an error doesn't end it (a syntax error skips the line it is on), and with
 /// prompts it writes $PS1 (or $PS2 for more of a command) to standard error before each read.
 /// input should then give one line a read (see crate::input::StdinInput).
-pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
+pub fn run_input(input: &mut impl ScriptInput, jobs: &mut Jobs, prompts: bool) -> i32 {
     let mut commands = 1;
     let mut bytes = Vec::new();
     let mut text = String::new();
+    // Where text isn't the bytes read (see decode): to put the input back (ScriptInput::sync).
+    let mut changes = Changes::default();
     // Where in text what is not run yet starts, and its line.
     let mut at = 0;
     let mut line = 1;
@@ -101,8 +104,6 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
         }
         // Whole lines only, until the end: a command line ends at a newline, so a partial line
         // can't complete one, and LineByLine needs whole lines (a read of a file ends anywhere).
-        // Whole lines only, until the end: a command line ends at a newline, so a partial line
-        // can't complete one, and LineByLine needs whole lines (a read of a file ends anywhere).
         let rest = if eof {
             &text[at..]
         } else {
@@ -133,7 +134,16 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
                     at += used;
                     if !program.0.is_empty() {
                         commands += 1;
+                        input.sync(changes.bytes_from(at, &text) + bytes.len());
                         status = run_program(&program, jobs);
+                        if !input.resume() {
+                            // The command read (or replaced) the input: what was read after
+                            // it is gone; go on from where the input is now.
+                            text.truncate(at);
+                            changes.truncate(at);
+                            bytes.clear();
+                            eof = false;
+                        }
                         jobs.reap_procs();
                         if jobs.take_aborted() && !jobs.interactive() {
                             break;
@@ -176,6 +186,7 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
         }
         scanned = scanned.saturating_sub(at);
         text.drain(..at);
+        changes.drain(at);
         at = 0;
         // A command that goes on past all the text read: read at least as much again, so that
         // parsing it again after each read is linear overall, not quadratic.  (Input that
@@ -218,7 +229,7 @@ pub fn run_input(input: &mut impl Read, jobs: &mut Jobs, prompts: bool) -> i32 {
                 break;
             }
         }
-        decode(&mut bytes, &mut text, eof);
+        decode(&mut bytes, &mut text, eof, &mut changes);
     }
     status
 }
@@ -387,36 +398,90 @@ pub fn verbose(text: &str) {
     }
 }
 
+/// The places where decode made text differ from the bytes read: (where in text, how many
+/// more bytes than text there were).
+#[derive(Default)]
+struct Changes(Vec<(usize, isize)>);
+
+impl Changes {
+    /// How many bytes read text from at on was.
+    fn bytes_from(&self, at: usize, text: &str) -> usize {
+        let more: isize = self
+            .0
+            .iter()
+            .filter(|(pos, _)| *pos >= at)
+            .map(|(_, more)| more)
+            .sum();
+        (text.len() - at).saturating_add_signed(more)
+    }
+
+    /// text lost its first `at` bytes.
+    fn drain(&mut self, at: usize) {
+        self.0.retain(|(pos, _)| *pos >= at);
+        for (pos, _) in &mut self.0 {
+            *pos -= at;
+        }
+    }
+
+    /// text lost all but its first `at` bytes.
+    fn truncate(&mut self, at: usize) {
+        self.0.retain(|(pos, _)| *pos < at);
+    }
+}
+
 /// Move what bytes holds to text, as UTF-8 (a byte that isn't is U+FFFD, as sh doesn't stop
-/// for one), leaving a char cut off at the end of bytes there for the next read (unless eof).
-fn decode(bytes: &mut Vec<u8>, text: &mut String, eof: bool) {
+/// for one) and without NUL bytes (dropped, as dash does), leaving a char cut off at the end
+/// of bytes there for the next read (unless eof).  changes notes where text differs.
+fn decode(bytes: &mut Vec<u8>, text: &mut String, eof: bool, changes: &mut Changes) {
+    let push = |text: &mut String, valid: &str, changes: &mut Changes| {
+        let mut rest = valid;
+        while let Some(nul) = rest.find('\0') {
+            text.push_str(&rest[..nul]);
+            let skipped = rest[nul..].bytes().take_while(|&b| b == 0).count();
+            changes.0.push((text.len(), skipped as isize));
+            rest = &rest[nul + skipped..];
+        }
+        text.push_str(rest);
+    };
     loop {
         match std::str::from_utf8(bytes) {
             Ok(valid) => {
-                text.push_str(valid);
+                push(text, valid, changes);
                 bytes.clear();
                 return;
             }
             Err(err) => {
                 let valid = err.valid_up_to();
-                text.push_str(&String::from_utf8_lossy(&bytes[..valid]));
-                match err.error_len() {
-                    Some(bad) => {
-                        text.push(char::REPLACEMENT_CHARACTER);
-                        bytes.drain(..valid + bad);
-                    }
-                    None if eof => {
-                        text.push(char::REPLACEMENT_CHARACTER);
-                        bytes.clear();
-                        return;
-                    }
+                push(
+                    text,
+                    std::str::from_utf8(&bytes[..valid]).unwrap_or_default(),
+                    changes,
+                );
+                let bad = match err.error_len() {
+                    Some(bad) => bad,
+                    None if eof => bytes.len() - valid,
                     None => {
                         bytes.drain(..valid);
                         return;
                     }
+                };
+                changes.0.push((text.len(), bad as isize - 3));
+                text.push(char::REPLACEMENT_CHARACTER);
+                bytes.drain(..valid + bad);
+                if bytes.is_empty() {
+                    return;
                 }
             }
         }
+    }
+}
+
+/// text without its NUL bytes (dash drops them from what it reads).
+pub fn without_nuls(text: String) -> String {
+    if text.contains('\0') {
+        text.replace('\0', "")
+    } else {
+        text
     }
 }
 
@@ -509,7 +574,7 @@ pub(crate) fn source_file(
     let name = name.to_string_lossy();
     // Bytes, not a String: a line that isn't UTF-8 (a Latin-1 comment) doesn't stop it.
     let text = match path.map(std::fs::read) {
-        Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Some(Ok(bytes)) => without_nuls(String::from_utf8_lossy(&bytes).into_owned()),
         Some(Err(err)) => {
             builtins::note_error();
             return report(ShellError::about(name, &err));

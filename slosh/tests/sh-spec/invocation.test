@@ -54,6 +54,53 @@ $SH < s.txt
 ## skip: dash
 ## stderr: empty
 
+#### read in a long compound command on stdin from a file gets the line after it
+{ echo 'if true; then'; i=0; while [ $i -lt 10000 ]; do echo "  : $i"; i=$((i+1)); done
+  echo '  read x'; echo 'fi'; echo 'echo "x=$x"'; echo 'echo "after $x"'; } > s.txt
+$SH < s.txt
+## stdout: after echo "x=$x"
+# dash reads ahead.
+## skip: dash
+
+#### read on stdin from a file after a line that isn't UTF-8 and has a NUL
+printf 'read x\nthe line\n: \377\000 z\necho "x=$x"\n' > s.txt
+$SH < s.txt
+## stdout: x=the line
+# dash reads ahead.
+## skip: dash
+
+#### several commands read stdin from a file in turn, and the script goes on after them
+printf 'sh -c "read y; echo child \\$y"\necho one\nread z\necho two\necho "z=$z"\n' > s.txt
+$SH < s.txt
+# dash reads ahead.
+## skip: dash
+## stdout:
+child echo one
+z=echo two
+
+#### exec <file in a script on stdin from a file goes on reading the new file
+echo 'echo in f2' > f2
+printf 'exec <f2\necho after\n' > s.txt
+$SH < s.txt
+## stdout: in f2
+# dash reads ahead, so it runs echo after first.
+## skip: dash
+
+#### a NUL byte in script text is dropped (dash, bash after its first line)
+printf 'echo one\necho a\000b\n' > s.sh
+$SH s.sh
+$SH < s.sh
+printf 'echo a\000b\n' | $SH
+. ./s.sh
+## stdout:
+one
+ab
+one
+ab
+ab
+one
+ab
+
 #### an invalid option
 $SH -Z -c true
 ## status: 2

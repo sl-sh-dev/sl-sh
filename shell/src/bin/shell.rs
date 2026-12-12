@@ -82,7 +82,7 @@ fn main() {
             shell::set_script_name(Some(shell::shell_arg0()));
             // sh -i writes its prompts to stderr.
             let prompts = config.interactive;
-            let mut input = shell::input::StdinInput::new();
+            let mut input = shell::input::StdinInput::new(prompts);
             shell::posix::exec::run_input(&mut input, &mut jobs, prompts)
         }
     };

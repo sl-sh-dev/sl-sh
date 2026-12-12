@@ -1405,7 +1405,8 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
             unit_line = next_line;
         }
         next_line += 1;
-        let text = String::from_utf8_lossy(&line);
+        // A NUL byte is dropped, as sh does.
+        let text = shell::posix::exec::without_nuls(String::from_utf8_lossy(&line).into_owned());
         unit.push_str(&text);
         // A line that can't end what the command waits for (a here-document's delimiter, a
         // quote, a line continuation): still incomplete, so don't check the whole unit again.
@@ -1427,7 +1428,9 @@ fn run_units(mut input: impl ScriptSource, mode: Option<ScriptMode>, name: Strin
                 continue;
             };
             let rest = input.rest().unwrap_or_default();
-            let more = String::from_utf8_lossy(&rest[..extra]).into_owned();
+            let more = shell::posix::exec::without_nuls(
+                String::from_utf8_lossy(&rest[..extra]).into_owned(),
+            );
             next_line += more.matches('\n').count();
             unit.push_str(&more);
             input.consume(extra);
