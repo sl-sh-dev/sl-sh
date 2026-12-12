@@ -25,7 +25,7 @@
 
           slosh = pkgs.rustPlatform.buildRustPackage {
             pname = "slosh";
-            version = "0.13.0";
+            version = "0.13.1";
 
             src = ./.;
 

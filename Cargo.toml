@@ -30,7 +30,7 @@ panic = "abort"
 debug = true
 
 [workspace.package]
-version = "0.13.0"
+version = "0.13.1"
 
 [workspace.dependencies]
 bridge_adapters = { path = "bridge_adapters" }
