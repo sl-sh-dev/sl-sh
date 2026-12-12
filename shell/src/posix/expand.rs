@@ -926,19 +926,48 @@ fn expand_pattern_here(word: &Word, jobs: &mut Jobs) -> Result<String, Error> {
     Ok(fields.finish_text().1)
 }
 
-/// Expand a redirection's target: it must be one field.
+/// Expand a redirection's target to one name.  It isn't split into fields (POSIX lists no field
+/// splitting for it; dash and bash --posix), so `> $f` with f="a b" writes the file `a b`.
 pub(crate) fn expand_target(word: &Word, jobs: &mut Jobs) -> Result<OsString, Error> {
-    // Only an interactive shell globs a redirection's word (POSIX 2.7, as dash and bash).
-    let glob = jobs.interactive();
-    let result = expand_words_globbing(std::slice::from_ref(word), glob, jobs);
-    let mut fields = stop_on_error(result, jobs)?;
-    if fields.len() == 1 {
-        Ok(fields.remove(0))
-    } else {
-        // Writing the word out can fail near the stack's end (format! would panic).
-        let text = super::ast::try_text(word).unwrap_or_else(|| "...".into());
-        Err(format!("{text}: ambiguous redirect").into())
+    let result = expand_target_here(word, jobs);
+    match stop_on_error(result, jobs)? {
+        Some(name) => Ok(name),
+        // Not an expansion error: only this command fails (stop_on_error would stop the shell).
+        None => {
+            // Writing the word out can fail near the stack's end (format! would panic).
+            let text = super::ast::try_text(word).unwrap_or_else(|| "...".into());
+            Err(format!("{text}: ambiguous redirect").into())
+        }
     }
+}
+
+/// The name, or None for more than one.
+fn expand_target_here(word: &Word, jobs: &mut Jobs) -> Result<Option<OsString>, Error> {
+    // Braces that make more than one word are an error, as in bash.
+    let mut words = brace_expand(word)?;
+    if words.len() != 1 {
+        return Ok(None);
+    }
+    // Only an interactive shell globs a redirection's word (POSIX 2.7, as dash and bash), and
+    // only to one name.
+    let glob = jobs.interactive() && !jobs.option(crate::options::Opt::Noglob);
+    let mut fields = Fields::new(jobs, Mode::Pattern);
+    for piece in words.remove(0) {
+        match piece {
+            Piece::Lit(text) => fields.part(&WordPart::Lit(text), false)?,
+            Piece::Part(part) => fields.part(part, false)?,
+        }
+    }
+    let (text, pattern) = fields.finish_text();
+    if glob && crate::glob::has_special(&pattern) {
+        let mut matches = crate::glob::glob_paths(&pattern);
+        match matches.len() {
+            0 => {}
+            1 => return Ok(Some(matches.remove(0))),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(text.into()))
 }
 
 #[cfg(test)]

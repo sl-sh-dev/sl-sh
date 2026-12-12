@@ -418,3 +418,38 @@ grep -q 'os error' err || echo clean
 ## stdout:
 error
 clean
+
+#### a redirection's target isn't split into fields (POSIX, dash, bash --posix)
+f="a b"; echo hi > $f; cat "a b"
+IFS=:; g="c:d"; echo there > $g; cat c:d
+IFS=' '; set -- x y; echo all > "$@"; cat "x y"
+cat < $f
+f=" a  b "; exec 3> $f; echo spaces >&3; exec 3>&-; cat " a  b "
+## stdout:
+hi
+there
+all
+hi
+spaces
+
+#### an empty redirection target is an error, not a file
+f=
+{ echo hi > $f; } 2>/dev/null
+[ $? -ne 0 ] && echo failed
+set --
+{ echo hi > "$@"; } 2>/dev/null
+[ $? -ne 0 ] && echo failed
+## stdout:
+failed
+failed
+
+#### braces that make two targets are ambiguous; one is fine
+{ echo hi > {a,b}; } 2>/dev/null
+echo "status $?"
+echo there > x{1..1}y
+cat x1y
+# dash has no brace expansion.
+## skip: dash
+## stdout:
+status 1
+there
