@@ -1,10 +1,10 @@
 mod unix;
 
-use crate::command_data::{CommandWithArgs, Run};
 use crate::jobs::{Job, Jobs};
 pub use crate::platform::unix::*;
-use std::ffi::OsString;
+use std::ffi::{CString, OsStr, OsString};
 use std::io;
+use std::path::Path;
 
 /// Abstraction for a "platform" (for instance Unix or Windows).
 pub trait Platform {
@@ -15,44 +15,122 @@ pub trait Platform {
     /// If terminal is a terminal then get it's term settings.
     fn get_term_settings(terminal: FileDesc) -> Result<TermSettings, io::Error>;
     /// Restore terminal settings and put the shell back into the foreground.
-    fn restore_terminal(term_settings: &TermSettings, shell_pid: Pid) -> Result<(), io::Error>;
-    /// Put terminal in the foreground, loop until this succeeds.
-    /// Used during shell startup.
-    fn terminal_foreground(terminal: FileDesc);
+    fn restore_terminal(term_settings: &TermSettings) -> Result<(), io::Error>;
+    /// Wait (stopped) until the shell is in terminal's foreground, at shell startup.  False if
+    /// it can't be (not the controlling terminal): no job control then.
+    fn terminal_foreground(terminal: FileDesc) -> bool;
     /// Puts the running process into its own process group.
     /// Do this during shell initialization.
     fn set_self_pgroup() -> Result<(), io::Error>;
     /// Grab control of terminal.
     /// Used for shell startup.
     fn grab_terminal(terminal: FileDesc) -> Result<(), io::Error>;
+    /// Keep a private copy of the shell's terminal for job control, so redirecting stdin (as
+    /// `{ ...; } < file` does in the shell) doesn't lose it.  Used for shell startup.
+    fn keep_terminal(terminal: FileDesc);
+    /// The shell's terminal (see keep_terminal; stdin before that).
+    fn terminal() -> FileDesc;
+    /// Put the shell's process group back in the terminal's foreground (settings unchanged).
+    fn take_terminal() -> Result<(), io::Error>;
+    /// stdin, or else stderr, if it is the controlling terminal: the terminal `set -m` in a
+    /// script can use.  If the shell is in the background, it first stops until it is in the
+    /// foreground (see terminal_foreground), as bash and dash.
+    fn foreground_terminal() -> Option<FileDesc>;
     /// Return the input and output file descriptors for an anonymous pipe.
     fn anon_pipe() -> Result<(FileDesc, FileDesc), io::Error>;
     /// Close a raw file descriptor.
     fn close_fd(fd: FileDesc) -> Result<(), io::Error>;
+    /// A close-on-exec copy of fd at 255 or above (10 if the fd limit is lower), for the
+    /// shell's own files, out of the way of the fds scripts use.  The original stays open.
+    fn dup_fd_high(fd: FileDesc) -> Result<FileDesc, io::Error>;
 
-    fn fork_run(run: &Run, job: &mut Job, jobs: &mut Jobs) -> Result<(), io::Error>;
-    fn fork_exec(
-        command: &CommandWithArgs,
+    /// Fork a process for job.  The child sets its signals back to the defaults, joins the job's
+    /// process group (taking the terminal for a foreground job with job control), closes the
+    /// close-on-exec fds except those in keep (see close_cloexec_fds), turns job control off for
+    /// itself, runs child and exits with the status it returns.  The parent adds the process
+    /// (named name) to the job.
+    fn fork_child(
+        name: &str,
         job: &mut Job,
         jobs: &mut Jobs,
+        keep: &[i32],
+        child: &mut dyn FnMut(&mut Jobs) -> i32,
     ) -> Result<(), io::Error>;
+    /// Replace this (forked) process with the program argv\[0\]: file if the caller found it,
+    /// else looked for on path (the shell's $PATH, which needn't be exported).  env
+    /// (`NAME=value` entries) is its environment.  Only returns if that fails, after printing
+    /// the error as sh does, with the status to exit with: 127 if it was not found, 126 if it
+    /// could not be run.
+    fn exec_argv(
+        argv: &[OsString],
+        file: Option<&Path>,
+        path: Option<&OsStr>,
+        env: &[CString],
+    ) -> i32;
+    /// The exec built-in: replace the shell itself with argv\[0\], with the signals its
+    /// children get.  Only returns if that fails (as exec_argv), with the shell's signals as
+    /// they were.
+    fn exec_shell(
+        argv: &[OsString],
+        file: Option<&Path>,
+        path: Option<&OsStr>,
+        env: &[CString],
+    ) -> i32;
+    /// Start the program file (named argv\[0\]) without forking the shell (posix_spawn): in
+    /// the shell's process group, with its fds and signal mask, the signals in defaults set to
+    /// their default action and the others as the shell has them (ignored stays ignored).
+    /// Err if it couldn't be started, after printing why as exec_argv does, with the status
+    /// for it.
+    fn spawn(file: &Path, argv: &[OsString], env: &[CString], defaults: &[i32])
+    -> Result<Pid, i32>;
+    /// The error for a program that isn't on $PATH (the shell knows it without exec): printed
+    /// as exec_argv does, with its status, 127.
+    fn not_found(program: &OsStr) -> i32;
+    /// The lowest address of the calling thread's stack (it grows down to there), or 0 if
+    /// unknown (see crate::stack).
+    fn stack_lowest_address() -> usize;
+    /// Close the fds marked close-on-exec (in a forked child, as exec would).  The shell's
+    /// private fds (saved copies, the Lisp side of `sh` pipes, files Lisp opened) are all
+    /// close-on-exec, so a child that runs shell code without exec (a subshell, a pipeline's
+    /// built-in) does not keep them open either; fds the shell inherited stay open.
+    fn close_cloexec_fds(keep: &[i32]);
     fn try_wait_pid(pid: Pid, job: &mut Job) -> (bool, Option<i32>);
+    /// Wait for the job to finish or stop and return its exit status (None for a job with no
+    /// processes).
     fn wait_job(job: &mut Job) -> Option<i32>;
-    /// Move the job for job_num to te foreground.
-    fn foreground_job(job: &mut Job, term_settings: &Option<TermSettings>)
-    -> Result<(), io::Error>;
+    /// Like wait_job, but stop waiting and return None if the shell gets SIGINT (for the `wait`
+    /// builtin).
+    fn wait_job_interruptible(job: &mut Job) -> Option<i32>;
+    /// Move the job to the foreground, continue it if stopped, and wait for it.  Returns its
+    /// exit status.  The caller takes the terminal back (Jobs::terminal_back).
+    fn foreground_job(job: &mut Job) -> Result<i32, io::Error>;
+    /// Send signal to pid (a negative pid is a process group).
+    fn send_signal(pid: i32, signal: OsSignal) -> Result<(), io::Error>;
+    /// The signal number for a name (TERM, SIGTERM or term) or a number.
+    fn signal_number(name: &str) -> Option<OsSignal>;
+    /// The names of the signals (without SIG) with their numbers, in number order.
+    fn signal_names() -> Vec<(OsSignal, String)>;
+    /// The description of a signal as the C library gives it ("Terminated", or "Terminated: 15"
+    /// on macOS); bash uses this to report a job killed by the signal.
+    fn signal_description(signal: OsSignal) -> String;
     /// Move the job for job_num to te background and running (start a stopped job in the background).
     fn background_job(job: &mut Job) -> Result<(), io::Error>;
     /// Duplicate a raw file descriptor to another file descriptor.
     fn dup2_fd(src_fd: FileDesc, dst_fd: FileDesc) -> Result<FileDesc, io::Error>;
     /// Get the current PID.
     fn getpid() -> Pid;
+    /// A Pid from its number.
+    fn pid_from_raw(pid: i32) -> Pid;
     /// Get the current machines hostname if available.
     fn gethostname() -> Option<OsString>;
     /// Get current UID of the process.
     fn current_uid() -> u32;
     /// Get effective UID of the process.
     fn effective_uid() -> u32;
+    /// Do the real and effective user ids, or group ids, differ (a setuid or setgid program)?
+    fn ids_differ() -> bool;
+    /// Set the effective and saved user and group ids to the real ones, for good.
+    fn drop_privileges() -> Result<(), io::Error>;
     fn is_tty(terminal: FileDesc) -> bool;
 
     fn set_rlimit(rlimit: RLimit, values: RLimitVals) -> Result<(), io::Error>;
@@ -66,41 +144,32 @@ pub trait Platform {
     fn get_and_clear_umask() -> mode_t;
     /// Set current umask to umask.
     fn set_umask(umask: mode_t) -> Result<(), io::Error>;
-    /// Convert mode to the octal string umask format.
-    fn to_octal_string(mode: mode_t) -> Result<String, io::Error> {
-        let mut octal = format!("{:o}", mode);
-        if octal.len() < 4 {
-            while octal.len() < 4 {
-                octal = "0".to_owned() + &octal;
-            }
-            Ok(octal)
-        } else {
-            let msg = format!("encountered invalid umask {octal}.");
-            Err(io::Error::other(msg))
-        }
-    }
+    /// The mask as `umask -S` writes it: the permissions it allows (`u=rwx,g=rx,o=rx`).
+    fn umask_symbolic(umask: mode_t) -> String;
 }
 
-pub type Pid = <Sys as Platform>::Pid;
+pub(crate) type Pid = <Sys as Platform>::Pid;
 pub type FileDesc = <Sys as Platform>::FileDesc;
-pub type TermSettings = <Sys as Platform>::TermSettings;
+pub(crate) type TermSettings = <Sys as Platform>::TermSettings;
 
 /// Trait to turn a UnixFileDesc into another object (like File).
 pub trait FromFileDesc {
     /// Constructs a new instance of Self from the given UnixFileDesc.
     /// # Safety
     /// The fd passed in must be a valid and open file descriptor.
+    /// It must also be the caller's to give up: the result owns it, and closes it when dropped.
     unsafe fn from_file_desc(fd: FileDesc) -> Self;
 }
 
 /// Holder for setting or getting rlimits (get/setrlimit).
 #[derive(Copy, Clone, Debug)]
 pub struct RLimitVals {
-    pub current: u64,
-    pub max: u64,
+    pub(crate) current: u64,
+    pub(crate) max: u64,
 }
 
 /// Abstraction over the various rlimits.
+#[derive(Copy, Clone, Debug)]
 pub enum RLimit {
     ///-b: The maximum socket buffer size. RLIMIT_SBSIZE (freebsd, dragonfly)
     SocketBufferSize,

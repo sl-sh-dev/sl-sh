@@ -102,27 +102,33 @@ pub fn pretty_value(vm: &SloshVm, val: Value) -> String {
     }
 }
 
+// pr, prn, epr and eprn write with write!, not print!: an error writing (a closed pipe: slosh
+// ignores SIGPIPE in Lisp) is a Lisp error, where print! panics.
+
 pub fn pr(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
+    let mut out = stdout().lock();
     for v in registers {
-        print!("{}", pretty_value(vm, *v));
+        write!(out, "{}", pretty_value(vm, *v))?;
     }
-    stdout().flush()?;
+    out.flush()?;
     Ok(Value::Nil)
 }
 
 pub fn epr(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
+    let mut err = stderr().lock();
     for v in registers {
-        eprint!("{}", pretty_value(vm, *v));
+        write!(err, "{}", pretty_value(vm, *v))?;
     }
-    stderr().flush()?;
+    err.flush()?;
     Ok(Value::Nil)
 }
 
 pub fn prn(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
+    let mut out = stdout().lock();
     for v in registers {
-        print!("{}", pretty_value(vm, *v));
+        write!(out, "{}", pretty_value(vm, *v))?;
     }
-    println!();
+    writeln!(out)?;
     Ok(Value::Nil)
 }
 
@@ -160,10 +166,11 @@ pub fn fprn(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
 }
 
 pub fn eprn(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
+    let mut err = stderr().lock();
     for v in registers {
-        eprint!("{}", pretty_value(vm, *v));
+        write!(err, "{}", pretty_value(vm, *v))?;
     }
-    eprintln!();
+    writeln!(err)?;
     Ok(Value::Nil)
 }
 

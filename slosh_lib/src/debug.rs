@@ -1,6 +1,5 @@
 extern crate sl_liner;
 
-use std::env;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
@@ -19,7 +18,9 @@ pub fn debug(env: &mut SloshVm) {
     let stack = env.intern("stack");
     let mut con = Context::new();
 
-    if let Err(e) = con.history.set_file_name_and_load_history("history_debug") {
+    // Next to the shell's history (not in the current directory).
+    let history = crate::share_file("history_debug");
+    if let Err(e) = con.history.set_file_name_and_load_history(&history) {
         println!("Error loading history: {e}");
     }
     loop {
@@ -34,8 +35,11 @@ pub fn debug(env: &mut SloshVm) {
                     continue;
                 }
                 _ => {
-                    eprintln!("Error on input: {err}");
-                    continue;
+                    // Input can't be read (for instance there is no terminal), so retrying
+                    // would spin forever.  Leave debug mode the same way :abort does.
+                    eprintln!("Error on input: {err}, leaving debug mode.");
+                    env.reset();
+                    return;
                 }
             },
         };
@@ -123,7 +127,7 @@ pub fn debug(env: &mut SloshVm) {
 }
 
 pub fn get_temp_file_path(filename: &str) -> PathBuf {
-    let temp_dir = env::temp_dir();
+    let temp_dir = shell::vars::temp_dir();
     //let temp_dir = PathBuf::from("/tmp/");
     temp_dir.join(filename)
 }

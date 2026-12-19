@@ -8,7 +8,7 @@ use compile_state::state::SloshVm;
 use mdbook_preprocessor::book::{Book, BookItem};
 use mdbook_preprocessor::errors::Error;
 use mdbook_preprocessor::{parse_input, Preprocessor, PreprocessorContext};
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use pulldown_cmark_to_cmark::cmark;
 use semver::{Version, VersionReq};
 use sl_compiler::load_eval;
@@ -139,7 +139,7 @@ mod slosh_eval_lib {
                 let mut buf = String::new();
                 let mut events = vec![];
                 let mut slosh_code_block_num = 0;
-                for event in Parser::new(&chapter.content) {
+                for event in Parser::new_ext(&chapter.content, Options::empty()) {
                     match event {
                         Event::Start(Tag::CodeBlock(ref kind)) => match kind {
                             CodeBlockKind::Fenced(name) if !tracking => {
@@ -190,6 +190,8 @@ mod slosh_eval_lib {
                             events.push(Event::Text(buf.clone().into()));
                             events.push(Event::End(TagEnd::CodeBlock));
                             buf.clear();
+                            // The block was replaced above, don't push the original end event.
+                            continue;
                         }
                         _ => {}
                     }
@@ -201,7 +203,7 @@ mod slosh_eval_lib {
                     }
                 }
                 let mut buf = String::new();
-                let ret = cmark(events.iter(), &mut buf);
+                let ret = cmark(events.iter(), &mut buf, Options::empty());
                 // write new content back to chapter.content.
                 match ret {
                     Ok(_) => {

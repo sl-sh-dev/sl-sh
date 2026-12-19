@@ -1,0 +1,5542 @@
+# Cases from the fourth review of the shell crate (PRs/reviews/review4-harness:
+# the built-ins tables), kept where the shell agrees with bash or dash.
+# Converted once (the tables are not in the repository); each case name gives its table
+# and its number there.  The cases are ordinary cases now: edit them as any other.
+
+#### assign 1: x=1 :; echo "[$x]"
+x=1 :; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 2: x=1 export y; echo "[$x]"; env | grep -c '^x='
+x=1 export y; echo "[$x]"; env | grep -c '^x='
+## skip: bash
+## stdout:
+[1]
+0
+## status: 1
+
+#### assign 3: x=1 eval 'echo in $x'; echo "[$x]"
+x=1 eval 'echo in $x'; echo "[$x]"
+## stdout:
+in 1
+[1]
+
+#### assign 4: echo 'echo in $x' > s; x=1 . ./s; echo "[$x]"
+echo 'echo in $x' > s; x=1 . ./s; echo "[$x]"
+## stdout:
+in 1
+[1]
+
+#### assign 5: x=1 set a; echo "[$x]"
+x=1 set a; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 6: x=1 readonly y; echo "[$x]"
+x=1 readonly y; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 7: x=1 unset y; echo "[$x]"
+x=1 unset y; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 8: set a b; x=1 shift; echo "[$x]"
+set a b; x=1 shift; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 9: x=1 trap; echo "[$x]"
+x=1 trap; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 11: f() { x=1 return; }; f; echo "[$x]"
+f() { x=1 return; }; f; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 12: for i in 1; do x=1 break; done; echo "[$x]"
+for i in 1; do x=1 break; done; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 13: for i in 1; do x=1 continue; done; echo "[$x]"
+for i in 1; do x=1 continue; done; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 14: x=1 exec; echo "[$x]"
+x=1 exec; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 15: x=1 exec 3>&1; echo "[$x]"
+x=1 exec 3>&1; echo "[$x]"
+## stdout:
+[1]
+
+#### assign 16: x=1 cd .; echo "[$x]"
+x=1 cd .; echo "[$x]"
+## stdout:
+[]
+
+#### assign 17: x=1 read y </dev/null; echo "[$x]"
+x=1 read y </dev/null; echo "[$x]"
+## stdout:
+[]
+
+#### assign 18: x=1 true; echo "[$x]"; x=1 echo hi; echo "[$x]"; x=1 test...
+x=1 true; echo "[$x]"; x=1 echo hi; echo "[$x]"; x=1 test a; echo "[$x]"; x=1 pwd >/dev/null; echo "[$x]"
+## stdout:
+[]
+hi
+[]
+[]
+[]
+
+#### assign 19: x=1 command :; echo "[$x]"
+x=1 command :; echo "[$x]"
+## stdout:
+[]
+
+#### assign 20: x=1 command export y; echo "[$x]"
+x=1 command export y; echo "[$x]"
+## stdout:
+[]
+
+#### assign 21: x=1 command eval 'echo in $x'; echo "[$x]"
+x=1 command eval 'echo in $x'; echo "[$x]"
+## stdout:
+in 1
+[]
+
+#### assign 22: x=0; x=1 eval 'x=2'; echo "[$x]"
+x=0; x=1 eval 'x=2'; echo "[$x]"
+## stdout:
+[2]
+
+#### assign 23: x=0; x=1 true; echo "[$x]"
+x=0; x=1 true; echo "[$x]"
+## stdout:
+[0]
+
+#### assign 24: x=0; x=1 read x <<E
+x=0; x=1 read x <<E
+5
+E
+echo "[$x]"
+## stdout:
+[0]
+
+#### assign 25: x=0; f() { x=3; }; x=1 f; echo "[$x]"
+x=0; f() { x=3; }; x=1 f; echo "[$x]"
+## stdout:
+[0]
+
+#### assign 26: x=0; f() { echo "in $x"; }; x=1 f; echo "[$x]"
+x=0; f() { echo "in $x"; }; x=1 f; echo "[$x]"
+## stdout:
+in 1
+[0]
+
+#### assign 27: f() { env | grep '^x='; }; x=1 f; echo "[${x-unset}]"
+f() { env | grep '^x='; }; x=1 f; echo "[${x-unset}]"
+## stdout:
+x=1
+[unset]
+
+#### assign 28: x=1 export x; env | grep '^x='
+x=1 export x; env | grep '^x='
+## stdout:
+x=1
+
+#### assign 30: x=1 unset x; echo "[${x-unset}]"
+x=1 unset x; echo "[${x-unset}]"
+## stdout:
+[unset]
+
+#### assign 31: x=1 y=$x :; echo "[$x][$y]"
+x=1 y=$x :; echo "[$x][$y]"
+## stdout:
+[1][1]
+
+#### assign 32: unset x; x=1 y=$x true; echo "[${x-unset}][${y-unset}]"
+unset x; x=1 y=$x true; echo "[${x-unset}][${y-unset}]"
+## stdout:
+[unset][unset]
+
+#### assign 40: OPTIND=2 getopts ab o -a -b; echo "$o $OPTIND"
+OPTIND=2 getopts ab o -a -b; echo "$o $OPTIND"
+## skip: bash
+## stdout:
+b 1
+
+#### assign 41: set -- -a -b; getopts ab o; OPTIND=1 true; getopts ab o; ...
+set -- -a -b; getopts ab o; OPTIND=1 true; getopts ab o; echo "$o $OPTIND"
+## stdout:
+b 3
+
+#### assign 42: x=1 local y 2>/dev/null; echo "[$x] $?"
+x=1 local y 2>/dev/null; echo "[$x] $?"
+## skip: dash
+## stdout:
+[] 1
+
+#### assign 43: f() { x=1 local y; echo "[$x]"; }; f; echo "[${x-unset}]"
+f() { x=1 local y; echo "[$x]"; }; f; echo "[${x-unset}]"
+## skip: dash
+## stdout:
+[]
+[unset]
+
+#### assign 45: readonly r=1; r=2 true; echo "after $?"
+readonly r=1; r=2 true; echo "after $?"
+## skip: dash
+## status: 1
+
+#### assign 46: readonly r=1; r=2 cd .; echo "after $?"
+readonly r=1; r=2 cd .; echo "after $?"
+## skip: dash
+## status: 1
+
+#### assign 48: readonly r=1; r=2 command :; echo "after $?"
+readonly r=1; r=2 command :; echo "after $?"
+## skip: dash
+## status: 1
+
+#### assign 50: x=$(echo sub; exit 3) :; echo $?
+x=$(echo sub; exit 3) :; echo $?
+## stdout:
+0
+
+#### assign 51: x=$(exit 3) true; echo $?
+x=$(exit 3) true; echo $?
+## stdout:
+0
+
+#### assign 52: x=$(exit 3); echo $?
+x=$(exit 3); echo $?
+## stdout:
+3
+
+#### assign 53: x=$(exit 3) export y; echo $?
+x=$(exit 3) export y; echo $?
+## stdout:
+0
+
+#### assign 54: export x=$(exit 3); echo $?
+export x=$(exit 3); echo $?
+## stdout:
+0
+
+#### assign 55: readonly x=$(exit 3); echo $?
+readonly x=$(exit 3); echo $?
+## stdout:
+0
+
+#### assign 56: f() { local x=$(exit 3); echo $?; }; f
+f() { local x=$(exit 3); echo $?; }; f
+## stdout:
+0
+
+#### assign 57: x='a b'; export y=$x; echo "[$y]"
+x='a b'; export y=$x; echo "[$y]"
+## stdout:
+[a b]
+
+#### assign 58: x='a b'; readonly y=$x; echo "[$y]"
+x='a b'; readonly y=$x; echo "[$y]"
+## stdout:
+[a b]
+
+#### assign 59: x='a b'; f() { local y=$x; echo "[$y]"; }; f
+x='a b'; f() { local y=$x; echo "[$y]"; }; f
+## stdout:
+[a b]
+
+#### assign 60: x='a b'; command export y=$x; echo "[$y]"
+x='a b'; command export y=$x; echo "[$y]"
+## stdout:
+[a b]
+
+#### assign 61: x='a=b c'; export $x; echo "[$a][${c-unset}]"
+x='a=b c'; export $x; echo "[$a][${c-unset}]"
+## stdout:
+[b][unset]
+
+#### assign 62: export a b=1 c; env | grep -c '^[abc]='; a=2; env | grep ...
+export a b=1 c; env | grep -c '^[abc]='; a=2; env | grep '^a='
+## stdout:
+1
+a=2
+
+#### assign 68: export x=*; echo "$x"
+export x=*; echo "$x"
+## stdout:
+*
+
+#### assign 69: touch f1 f2; export x=f*; echo "$x"; y=f*; echo "$y"
+touch f1 f2; export x=f*; echo "$x"; y=f*; echo "$y"
+## stdout:
+f*
+f*
+
+#### assign 70: touch f1 f2; export f*; echo $?
+touch f1 f2; export f*; echo $?
+## stdout:
+0
+
+#### cd 10: unset HOME; cd; echo $?
+unset HOME; cd; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 11: HOME=/nonexistent; cd; echo $?
+HOME=/nonexistent; cd; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 13: cd ''; echo $?
+cd ''; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 14: cd /nonexistent; echo $?
+cd /nonexistent; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 15: touch f; cd f; echo $?
+touch f; cd f; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 16: touch f; cd f/..; echo $?
+touch f; cd f/..; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 18: cd -P nonexist/..; echo $?
+cd -P nonexist/..; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 20: cd -x; echo $?
+cd -x; echo $?
+## stdout:
+2
+
+#### cd 23: mkdir -- -d; cd ./-d; echo $?
+mkdir -- -d; cd ./-d; echo $?
+## stdout:
+0
+
+#### cd 27: cd //; pwd; cd ///; pwd; cd //tmp; pwd; cd /tmp//; pwd; c...
+cd //; pwd; cd ///; pwd; cd //tmp; pwd; cd /tmp//; pwd; cd /tmp/.; pwd; cd /tmp/./; pwd
+## stdout:
+//
+/
+//tmp
+/tmp
+/tmp
+/tmp
+
+#### cd 29: cd /; cd ..; pwd; cd ../..; pwd
+cd /; cd ..; pwd; cd ../..; pwd
+## stdout:
+/
+/
+
+#### cd 35: mkdir -p x/y; CDPATH=x; cd nosuch; echo $?
+mkdir -p x/y; CDPATH=x; cd nosuch; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 39: mkdir -p x/y; CDPATH=x; cd ../work/x/y; echo $?
+mkdir -p x/y; CDPATH=x; cd ../work/x/y; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 42: mkdir -p a; cd a; rmdir ../a; pwd -P; echo $?
+mkdir -p a; cd a; rmdir ../a; pwd -P; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 43: mkdir -p a; cd a; rmdir ../a; cd .; echo $?
+mkdir -p a; cd a; rmdir ../a; cd .; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 52: pwd -x; echo $?
+pwd -x; echo $?
+## stdout:
+2
+
+#### cd 53: pwd -LP >/dev/null; echo $?; pwd -P -L > /dev/null; echo $?
+pwd -LP >/dev/null; echo $?; pwd -P -L > /dev/null; echo $?
+## stdout:
+0
+0
+
+#### cd 54: pwd -- > /dev/null; echo $?
+pwd -- > /dev/null; echo $?
+## stdout:
+0
+
+#### cd 55: pwd >&-; echo $?
+pwd >&-; echo $?
+## stdout:
+1
+
+#### cd 56: cd /tmp >&-; echo $?
+cd /tmp >&-; echo $?
+## stdout:
+0
+
+#### cd 57: mkdir a; cd a; cd - >&-; echo $?
+mkdir a; cd a; cd - >&-; echo $?
+## stdout:
+1
+
+#### cd 64: mkdir 000; chmod 000 000; cd 000; echo $?; chmod 755 000
+mkdir 000; chmod 000 000; cd 000; echo $?; chmod 755 000
+## skip: dash
+## stdout:
+1
+
+#### cd 65: mkdir -p nox/in; chmod 600 nox; cd nox/in; echo $?; chmod...
+mkdir -p nox/in; chmod 600 nox; cd nox/in; echo $?; chmod 755 nox
+## skip: dash
+## stdout:
+1
+
+#### cd 67: x=/tmp; cd $x; pwd; cd "$x/../tmp"; pwd
+x=/tmp; cd $x; pwd; cd "$x/../tmp"; pwd
+## stdout:
+/tmp
+/tmp
+
+#### cd 71: cd -P -e /nonexistent; echo $?
+cd -P -e /nonexistent; echo $?
+## skip: bash
+## stdout:
+2
+
+#### cd 75: OLDPWD=/tmp; cd -; pwd
+OLDPWD=/tmp; cd -; pwd
+## stdout:
+/tmp
+/tmp
+
+#### cd 76: OLDPWD=nonexistent; cd -; echo $?
+OLDPWD=nonexistent; cd -; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 79: mkdir -p x/tmp; CDPATH=x; cd /tmp; pwd
+mkdir -p x/tmp; CDPATH=x; cd /tmp; pwd
+## stdout:
+/tmp
+
+#### cd 80: mkdir -p x/sub; CDPATH=x; cd ./sub; echo $?
+mkdir -p x/sub; CDPATH=x; cd ./sub; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 81: mkdir -p x/sub; CDPATH=x; cd ../work/x/sub; echo $?
+mkdir -p x/sub; CDPATH=x; cd ../work/x/sub; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 85: cd ...; echo $?
+cd ...; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cd 87: mkdir -p a/b; cd a/b; cd ...; echo $?
+mkdir -p a/b; cd a/b; cd ...; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cmd 19: cd() { echo fn; }; command cd /; pwd
+cd() { echo fn; }; command cd /; pwd
+## stdout:
+/
+
+#### cmd 20: command command command echo hi
+command command command echo hi
+## stdout:
+hi
+
+#### cmd 23: touch x; command -v ./x; echo $?
+touch x; command -v ./x; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cmd 24: mkdir d; command -v ./d; echo $?; command -v /; echo $?; ...
+mkdir d; command -v ./d; echo $?; command -v /; echo $?; command -v /bin; echo $?
+## skip: dash
+## stdout:
+1
+1
+1
+
+#### cmd 46: exit 3
+exit 3
+## status: 3
+
+#### cmd 47: exit 256
+exit 256
+
+#### cmd 48: exit -1
+exit -1
+## skip: dash
+## status: 255
+
+#### cmd 49: exit 257
+exit 257
+## status: 1
+
+#### cmd 50: exit abc; echo no
+exit abc; echo no
+## status: 2
+
+#### cmd 51: exit ''; echo no
+exit ''; echo no
+## status: 2
+
+#### cmd 53: exit ' 5 '
+exit ' 5 '
+## status: 5
+
+#### cmd 54: exit +5
+exit +5
+## status: 5
+
+#### cmd 55: exit 0x10
+exit 0x10
+## status: 2
+
+#### cmd 56: exit 010
+exit 010
+## status: 10
+
+#### cmd 57: exit 9223372036854775807
+exit 9223372036854775807
+## skip: dash
+## status: 255
+
+#### cmd 58: exit 9223372036854775808
+exit 9223372036854775808
+## status: 2
+
+#### cmd 59: exit -9223372036854775808
+exit -9223372036854775808
+## skip: dash
+
+#### cmd 60: exit 4294967296
+exit 4294967296
+## skip: dash
+
+#### cmd 61: exit -- 3
+exit -- 3
+## skip: dash
+## status: 3
+
+#### cmd 62: false; exit
+false; exit
+## status: 1
+
+#### cmd 63: (exit 5); exit
+(exit 5); exit
+## status: 5
+
+#### cmd 64: trap 'exit' EXIT; false
+trap 'exit' EXIT; false
+## status: 1
+
+#### cmd 65: trap 'exit 3' EXIT; exit 5
+trap 'exit 3' EXIT; exit 5
+## status: 3
+
+#### cmd 66: trap '(exit 7); exit' EXIT; exit 5
+trap '(exit 7); exit' EXIT; exit 5
+## status: 5
+
+#### cmd 67: f() { return 3; }; f; echo $?
+f() { return 3; }; f; echo $?
+## stdout:
+3
+
+#### cmd 68: f() { return; }; false; f; echo $?
+f() { return; }; false; f; echo $?
+## stdout:
+1
+
+#### cmd 69: f() { false; return; }; f; echo $?
+f() { false; return; }; f; echo $?
+## stdout:
+1
+
+#### cmd 70: f() { return 256; }; f; echo $?
+f() { return 256; }; f; echo $?
+## skip: dash
+## stdout:
+0
+
+#### cmd 71: f() { return -1; }; f; echo $?
+f() { return -1; }; f; echo $?
+## skip: dash
+## stdout:
+255
+
+#### cmd 72: f() { return abc; echo no; }; f; echo "after $?"
+f() { return abc; echo no; }; f; echo "after $?"
+## status: 2
+
+#### cmd 74: f() { return ''; echo no; }; f; echo "after $?"
+f() { return ''; echo no; }; f; echo "after $?"
+## status: 2
+
+#### cmd 75: return; echo "after $?"
+return; echo "after $?"
+## skip: dash
+## status: 2
+
+#### cmd 76: return 3; echo "after $?"
+return 3; echo "after $?"
+## skip: dash
+## status: 2
+
+#### cmd 77: f() { return 99999999999999999999; }; f; echo "after $?"
+f() { return 99999999999999999999; }; f; echo "after $?"
+## status: 2
+
+#### cmd 78: f() { return -- 3; }; f; echo $?
+f() { return -- 3; }; f; echo $?
+## skip: dash
+## stdout:
+3
+
+#### cmd 79: f() { (return 3); echo "sub $?"; }; f
+f() { (return 3); echo "sub $?"; }; f
+## stdout:
+sub 3
+
+#### cmd 80: f() { for i in 1 2; do return 4; done; echo no; }; f; ech...
+f() { for i in 1 2; do return 4; done; echo no; }; f; echo $?
+## stdout:
+4
+
+#### cmd 81: f() { g() { return 5; }; g; echo "g $?"; return 6; }; f; ...
+f() { g() { return 5; }; g; echo "g $?"; return 6; }; f; echo $?
+## stdout:
+g 5
+6
+
+#### cmd 83: echo 'return 4; echo no' > s; . ./s; echo $?
+echo 'return 4; echo no' > s; . ./s; echo $?
+## stdout:
+4
+
+#### cmd 84: echo 'f() { return 4; }; f; echo "in $?"; return 5' > s; ...
+echo 'f() { return 4; }; f; echo "in $?"; return 5' > s; . ./s; echo $?
+## stdout:
+in 4
+5
+
+#### cmd 85: for i in 1 2 3; do break; done; echo $i $?
+for i in 1 2 3; do break; done; echo $i $?
+## stdout:
+1 0
+
+#### cmd 86: for i in 1 2 3; do continue; echo no; done; echo $i $?
+for i in 1 2 3; do continue; echo no; done; echo $i $?
+## stdout:
+3 0
+
+#### cmd 87: for i in 1 2; do for j in a b; do break 2; done; done; ec...
+for i in 1 2; do for j in a b; do break 2; done; done; echo $i$j
+## stdout:
+1a
+
+#### cmd 88: for i in 1 2; do for j in a b; do continue 2; done; echo ...
+for i in 1 2; do for j in a b; do continue 2; done; echo no; done; echo $i$j
+## stdout:
+2a
+
+#### cmd 89: for i in 1 2; do for j in a b; do break 5; done; echo no;...
+for i in 1 2; do for j in a b; do break 5; done; echo no; done; echo $i$j $?
+## stdout:
+1a 0
+
+#### cmd 90: for i in 1 2; do break 0; echo no; done; echo "$i $?"
+for i in 1 2; do break 0; echo no; done; echo "$i $?"
+## skip: dash
+## stdout:
+1 1
+
+#### cmd 91: for i in 1 2; do break -1; echo no; done; echo "$i $?"
+for i in 1 2; do break -1; echo no; done; echo "$i $?"
+## skip: dash
+## stdout:
+1 1
+
+#### cmd 92: for i in 1 2; do break abc; echo no; done; echo "$i $?"
+for i in 1 2; do break abc; echo no; done; echo "$i $?"
+## status: 2
+
+#### cmd 94: for i in 1 2; do continue 0; echo no; done; echo "$i $?"
+for i in 1 2; do continue 0; echo no; done; echo "$i $?"
+## skip: dash
+## stdout:
+1 1
+
+#### cmd 95: for i in 1 2; do continue abc; echo no; done; echo "$i $?"
+for i in 1 2; do continue abc; echo no; done; echo "$i $?"
+## status: 2
+
+#### cmd 96: break; echo $?; continue; echo $?
+break; echo $?; continue; echo $?
+## stdout:
+0
+0
+
+#### cmd 97: break 5; echo $?; continue x; echo $?
+break 5; echo $?; continue x; echo $?
+## skip: bash
+## stdout:
+0
+## status: 2
+
+#### cmd 98: f() { break; echo "in f $?"; }; for i in 1 2; do f; echo ...
+f() { break; echo "in f $?"; }; for i in 1 2; do f; echo "loop $i"; done
+## stdout:
+in f 0
+loop 1
+in f 0
+loop 2
+
+#### cmd 99: for i in 1 2; do (break; echo "sub $?"); echo $i; done
+for i in 1 2; do (break; echo "sub $?"); echo $i; done
+## skip: bash
+## stdout:
+1
+2
+
+#### cmd 100: for i in 1 2; do eval break; echo no; done; echo $i
+for i in 1 2; do eval break; echo no; done; echo $i
+## stdout:
+1
+
+#### cmd 101: for i in 1 2; do echo 'break' > s; . ./s; echo no; done; ...
+for i in 1 2; do echo 'break' > s; . ./s; echo no; done; echo $i
+## stdout:
+1
+
+#### cmd 102: while true; do break; done; echo $?; until false; do brea...
+while true; do break; done; echo $?; until false; do break 99999999999999999; done; echo $?
+## skip: dash
+## stdout:
+0
+0
+
+#### cmd 103: for i in 1 2; do break 99999999999999999999; echo no; don...
+for i in 1 2; do break 99999999999999999999; echo no; done; echo "$i $?"
+## status: 2
+
+#### cmd 104: i=0; while [ $i -lt 3 ]; do i=$((i+1)); continue 92233720...
+i=0; while [ $i -lt 3 ]; do i=$((i+1)); continue 9223372036854775807; done; echo $i
+## skip: dash
+## stdout:
+3
+
+#### cmd 105: for i in 1 2; do break ' 1 '; done; echo $i
+for i in 1 2; do break ' 1 '; done; echo $i
+## stdout:
+1
+
+#### cmd 106: for i in 1 2; do break -- 1; done; echo $i
+for i in 1 2; do break -- 1; done; echo $i
+## skip: dash
+## stdout:
+1
+
+#### cmd 107: for i in 1 2 3; do case $i in 2) continue;; esac; echo $i...
+for i in 1 2 3; do case $i in 2) continue;; esac; echo $i; done
+## stdout:
+1
+3
+
+#### cmd 108: i=0; while :; do i=$((i+1)); [ $i -gt 2 ] && break; done;...
+i=0; while :; do i=$((i+1)); [ $i -gt 2 ] && break; done; echo $i
+## stdout:
+3
+
+#### cmd 109: for i in 1 2; do false; break; done; echo $?
+for i in 1 2; do false; break; done; echo $?
+## stdout:
+0
+
+#### cmd 110: for i in 1 2; do false; continue; done; echo $?
+for i in 1 2; do false; continue; done; echo $?
+## stdout:
+0
+
+#### cmd2 2: command -p -p echo hi; echo $?
+command -p -p echo hi; echo $?
+## stdout:
+hi
+0
+
+#### cmd2 4: command -p; echo $?
+command -p; echo $?
+## stdout:
+0
+
+#### cmd2 5: command -- echo hi
+command -- echo hi
+## stdout:
+hi
+
+#### cmd2 10: command - ; echo $?
+command - ; echo $?
+## stdout:
+127
+
+#### cmd2 11: command -; echo $?
+command -; echo $?
+## stdout:
+127
+
+#### cmd2 12: command ''; echo $?
+command ''; echo $?
+## stdout:
+127
+
+#### cmd2 13: command nosuchcmd; echo $?
+command nosuchcmd; echo $?
+## stdout:
+127
+
+#### cmd2 14: command /nonexistent; echo $?
+command /nonexistent; echo $?
+## stdout:
+127
+
+#### cmd2 15: command -p nosuchcmd; echo $?
+command -p nosuchcmd; echo $?
+## stdout:
+127
+
+#### cmd2 16: f() { echo f; }; command f; echo $?
+f() { echo f; }; command f; echo $?
+## stdout:
+127
+
+#### cmd2 17: alias a='echo al'; command a; echo $?
+alias a='echo al'; command a; echo $?
+## stdout:
+127
+
+#### cmd2 18: command if; echo $?
+command if; echo $?
+## stdout:
+127
+
+#### cmd2 19: command exit 3; echo no
+command exit 3; echo no
+## status: 3
+
+#### cmd2 20: command return 2>/dev/null; echo "after $?"
+command return 2>/dev/null; echo "after $?"
+## skip: dash
+## stdout:
+after 2
+
+#### cmd2 21: command set -o nosuch; echo "after $?"
+command set -o nosuch; echo "after $?"
+## stdout:
+after 2
+
+#### cmd2 22: command export 1a=1; echo "after $?"
+command export 1a=1; echo "after $?"
+## skip: dash
+## stdout:
+after 1
+
+#### cmd2 23: command . /nonexistent; echo "after $?"
+command . /nonexistent; echo "after $?"
+## skip: dash
+## stdout:
+after 1
+
+#### cmd2 24: command shift 5; echo "after $?"
+command shift 5; echo "after $?"
+## skip: dash
+## stdout:
+after 1
+
+#### cmd2 26: command readonly 1a; echo "after $?"
+command readonly 1a; echo "after $?"
+## skip: dash
+## stdout:
+after 1
+
+#### cmd2 27: command trap x FOO; echo "after $?"
+command trap x FOO; echo "after $?"
+## stdout:
+after 1
+
+#### cmd2 28: command break; echo "after $?"
+command break; echo "after $?"
+## stdout:
+after 0
+
+#### cmd2 29: command eval 'echo "'; echo "after $?"
+command eval 'echo "'; echo "after $?"
+## stdout:
+after 2
+
+#### cmd2 30: command exec 3</nonexistent; echo "after $?"
+command exec 3</nonexistent; echo "after $?"
+## skip: dash
+## stdout:
+after 1
+
+#### cmd2 33: command builtin echo hi; builtin command echo hi
+command builtin echo hi; builtin command echo hi
+## skip: dash
+## stdout:
+hi
+hi
+
+#### cmd2 36: command cd /tmp; pwd; command pwd
+command cd /tmp; pwd; command pwd
+## stdout:
+/tmp
+/tmp
+
+#### cmd2 39: PATH=/nonexistent command -p sh -c 'echo ok'
+PATH=/nonexistent command -p sh -c 'echo ok'
+## stdout:
+ok
+
+#### cmd2 42: command -p ./nosuch; echo $?
+command -p ./nosuch; echo $?
+## stdout:
+127
+
+#### cmd2 45: command -v ../work; echo $?
+command -v ../work; echo $?
+## skip: dash
+## stdout:
+1
+
+#### cmd2 48: set -e; command -v nosuch; echo no
+set -e; command -v nosuch; echo no
+## skip: dash
+## status: 1
+
+#### cmd2 49: set -e; command false; echo no
+set -e; command false; echo no
+## status: 1
+
+#### cmd2 50: ! command -v nosuch >/dev/null; echo $?
+! command -v nosuch >/dev/null; echo $?
+## stdout:
+0
+
+#### cmd2 53: unset -f nosuch; echo $?
+unset -f nosuch; echo $?
+## stdout:
+0
+
+#### cmd2 55: set() { echo fn; }; echo "after $?"
+set() { echo fn; }; echo "after $?"
+## status: 2
+
+#### cmd2 56: break() { :; }; echo "after $?"
+break() { :; }; echo "after $?"
+## status: 2
+
+#### cmd2 57: cd() { echo fn; }; cd; unset -f cd; cd /; pwd
+cd() { echo fn; }; cd; unset -f cd; cd /; pwd
+## stdout:
+fn
+/
+
+#### cmd2 58: echo() { printf 'fn\n'; }; echo hi; command echo hi; buil...
+echo() { printf 'fn\n'; }; echo hi; command echo hi; builtin echo hi 2>/dev/null
+## skip: dash
+## stdout:
+fn
+hi
+hi
+
+#### cmd2 59: true() { return 5; }; true; echo $?
+true() { return 5; }; true; echo $?
+## stdout:
+5
+
+#### cmd2 60: test() { return 5; }; test a; echo $?; [ a ]; echo $?
+test() { return 5; }; test a; echo $?; [ a ]; echo $?
+## stdout:
+5
+0
+
+#### cmd2 61: [() { return 5; } 2>/dev/null; [ a ]; echo $?
+[() { return 5; } 2>/dev/null; [ a ]; echo $?
+## skip: dash
+## stdout:
+5
+
+#### eval 1: eval; echo $?
+eval; echo $?
+## stdout:
+0
+
+#### eval 2: eval ''; echo $?; eval ' '; echo $?
+eval ''; echo $?; eval ' '; echo $?
+## stdout:
+0
+0
+
+#### eval 3: false; eval; echo $?; false; eval ''; echo $?
+false; eval; echo $?; false; eval ''; echo $?
+## stdout:
+0
+0
+
+#### eval 4: eval 'echo a' 'echo b'; eval 'x=1;' 'echo $x'
+eval 'echo a' 'echo b'; eval 'x=1;' 'echo $x'
+## stdout:
+a echo b
+1
+
+#### eval 5: eval -- 'echo a'; echo $?
+eval -- 'echo a'; echo $?
+## skip: dash
+## stdout:
+a
+0
+
+#### eval 6: eval 'exit 3'; echo no
+eval 'exit 3'; echo no
+## status: 3
+
+#### eval 7: eval 'false'; echo $?; eval '(exit 7)'; echo $?
+eval 'false'; echo $?; eval '(exit 7)'; echo $?
+## stdout:
+1
+7
+
+#### eval 8: eval 'if'; echo "after $?"
+eval 'if'; echo "after $?"
+## status: 2
+
+#### eval 9: eval 'echo "'; echo "after $?"
+eval 'echo "'; echo "after $?"
+## skip: bash
+## status: 2
+
+#### eval 10: eval ')'; echo "after $?"
+eval ')'; echo "after $?"
+## status: 2
+
+#### eval 11: command eval 'if'; echo "after $?"
+command eval 'if'; echo "after $?"
+## stdout:
+after 2
+
+#### eval 12: command eval ')'; echo "after $?"
+command eval ')'; echo "after $?"
+## stdout:
+after 2
+
+#### eval 13: eval 'return 3' ; echo "after $?"
+eval 'return 3' ; echo "after $?"
+## skip: dash
+## status: 2
+
+#### eval 14: f() { eval 'return 3'; echo no; }; f; echo $?
+f() { eval 'return 3'; echo no; }; f; echo $?
+## stdout:
+3
+
+#### eval 15: eval "x='a b'"; echo "$x"
+eval "x='a b'"; echo "$x"
+## stdout:
+a b
+
+#### eval 17: x='$y'; y=z; eval "echo $x"; eval echo \$x
+x='$y'; y=z; eval "echo $x"; eval echo \$x
+## stdout:
+z
+$y
+
+#### eval 18: eval -x 2>/dev/null; echo $?
+eval -x 2>/dev/null; echo $?
+## skip: bash
+## stdout:
+127
+
+#### eval 19: . ; echo "after $?"
+. ; echo "after $?"
+## skip: dash
+## status: 2
+
+#### eval 20: . /nonexistent; echo "after $?"
+. /nonexistent; echo "after $?"
+## skip: dash
+## status: 1
+
+#### eval 21: command . /nonexistent; echo "after $?"
+command . /nonexistent; echo "after $?"
+## skip: dash
+## stdout:
+after 1
+
+#### eval 22: . nosuchfile; echo "after $?"
+. nosuchfile; echo "after $?"
+## skip: dash
+## status: 1
+
+#### eval 23: echo 'echo sourced $1 $#' > s; . ./s; . ./s a b; echo "$#...
+echo 'echo sourced $1 $#' > s; . ./s; . ./s a b; echo "$#"; set -- x y; . ./s; . ./s q; echo "$1 $#"
+## skip: dash
+## stdout:
+sourced 0
+sourced a 2
+0
+sourced x 2
+sourced q 1
+x 2
+
+#### eval 25: echo 'echo sourced' > s; PATH=$PWD:$PATH; . s; echo $?
+echo 'echo sourced' > s; PATH=$PWD:$PATH; . s; echo $?
+## stdout:
+sourced
+0
+
+#### eval 26: mkdir p; echo 'echo from-path' > p/s; echo 'echo from-cwd...
+mkdir p; echo 'echo from-path' > p/s; echo 'echo from-cwd' > s; PATH=$PWD/p:$PATH; . s
+## stdout:
+from-path
+
+#### eval 27: mkdir p; echo 'echo from-path' > p/s; chmod 000 p/s; echo...
+mkdir p; echo 'echo from-path' > p/s; chmod 000 p/s; echo 'echo from-cwd' > s; PATH=$PWD/p:$PATH; . s; echo $?; chmod 644 p/s
+## skip: dash
+## status: 1
+
+#### eval 29: echo 'exit 4' > s; . ./s; echo no
+echo 'exit 4' > s; . ./s; echo no
+## status: 4
+
+#### eval 30: echo 'false' > s; . ./s; echo $?
+echo 'false' > s; . ./s; echo $?
+## stdout:
+1
+
+#### eval 31: : > s; false; . ./s; echo $?
+: > s; false; . ./s; echo $?
+## stdout:
+0
+
+#### eval 33: echo 'x=5' > s; . ./s; echo $x
+echo 'x=5' > s; . ./s; echo $x
+## stdout:
+5
+
+#### eval 35: echo '. ./s2' > s; echo 'echo nested; return 3; echo no' ...
+echo '. ./s2' > s; echo 'echo nested; return 3; echo no' > s2; . ./s; echo $?
+## stdout:
+nested
+3
+
+#### eval 37: . -- ./s 2>/dev/null; echo $?
+. -- ./s 2>/dev/null; echo $?
+## skip: dash
+## status: 1
+
+#### eval 39: printf 'echo a\necho b' > s; . ./s
+printf 'echo a\necho b' > s; . ./s
+## stdout:
+a
+b
+
+#### eval 43: echo 'echo sourced' > s; . ./s >&-; echo $?
+echo 'echo sourced' > s; . ./s >&-; echo $?
+## stdout:
+1
+
+#### eval 44: exec; echo $?
+exec; echo $?
+## stdout:
+0
+
+#### eval 45: exec true; echo no
+exec true; echo no
+
+#### eval 46: exec /nonexistent; echo "after $?"
+exec /nonexistent; echo "after $?"
+## status: 127
+
+#### eval 47: exec nosuchcmd; echo "after $?"
+exec nosuchcmd; echo "after $?"
+## status: 127
+
+#### eval 48: command exec nosuchcmd; echo "after $?"
+command exec nosuchcmd; echo "after $?"
+## status: 127
+
+#### eval 49: (exec nosuchcmd); echo "after $?"
+(exec nosuchcmd); echo "after $?"
+## stdout:
+after 127
+
+#### eval 50: exec /; echo "after $?"
+exec /; echo "after $?"
+## status: 126
+
+#### eval 51: touch f; exec ./f; echo "after $?"
+touch f; exec ./f; echo "after $?"
+## status: 126
+
+#### eval 52: exec 3>f; echo hi >&3; exec 3>&-; cat f
+exec 3>f; echo hi >&3; exec 3>&-; cat f
+## stdout:
+hi
+
+#### eval 53: exec >f; echo hi; exec >&2; cat f >&2
+exec >f; echo hi; exec >&2; cat f >&2
+
+#### eval 54: exec 3</nonexistent; echo "after $?"
+exec 3</nonexistent; echo "after $?"
+## skip: dash
+## status: 1
+
+#### eval 55: exec -- echo hi
+exec -- echo hi
+## skip: dash
+## stdout:
+hi
+
+#### eval 56: exec echo a b
+exec echo a b
+## stdout:
+a b
+
+#### eval 57: x=5 exec sh -c 'echo $x'
+x=5 exec sh -c 'echo $x'
+## stdout:
+5
+
+#### eval 58: exec -a foo sh -c 'echo $0' 2>/dev/null; echo "after $?"
+exec -a foo sh -c 'echo $0' 2>/dev/null; echo "after $?"
+## skip: bash
+## status: 127
+
+#### eval 59: f() { echo fn; }; exec f; echo "after $?"
+f() { echo fn; }; exec f; echo "after $?"
+## status: 127
+
+#### eval 62: trap; echo $?
+trap; echo $?
+## stdout:
+0
+
+#### eval 65: trap "echo it's" EXIT; trap
+trap "echo it's" EXIT; trap
+## skip: dash
+## stdout:
+trap -- 'echo it'\''s' EXIT
+
+#### eval 66: trap 'echo x' INT; trap - INT; trap; echo $?
+trap 'echo x' INT; trap - INT; trap; echo $?
+## stdout:
+0
+
+#### eval 67: trap 'echo x' INT; trap INT; trap; echo $?
+trap 'echo x' INT; trap INT; trap; echo $?
+## skip: bash
+## stdout:
+0
+
+#### eval 68: trap 'echo x' INT; trap 2; trap; echo $?
+trap 'echo x' INT; trap 2; trap; echo $?
+## stdout:
+0
+
+#### eval 69: trap 'echo x' 2 15; trap 2 15; trap; echo $?
+trap 'echo x' 2 15; trap 2 15; trap; echo $?
+## stdout:
+0
+
+#### eval 71: trap 'echo x' FOO; echo $?; echo after
+trap 'echo x' FOO; echo $?; echo after
+## stdout:
+1
+after
+
+#### eval 72: trap 'echo x' 99; echo $?; echo after
+trap 'echo x' 99; echo $?; echo after
+## stdout:
+1
+after
+
+#### eval 73: trap 'echo x' -1; echo $?; echo after
+trap 'echo x' -1; echo $?; echo after
+## stdout:
+1
+after
+
+#### eval 74: trap 'echo x' ''; echo $?; echo after
+trap 'echo x' ''; echo $?; echo after
+## stdout:
+1
+after
+
+#### eval 76: trap 'echo x'; echo $?
+trap 'echo x'; echo $?
+## skip: bash
+## stdout:
+1
+
+#### eval 77: trap -x; echo $?; echo after
+trap -x; echo $?; echo after
+## status: 2
+
+#### eval 78: trap -- 'echo x' INT; trap
+trap -- 'echo x' INT; trap
+## stdout:
+trap -- 'echo x' INT
+
+#### eval 79: trap -- -p 2>/dev/null; echo $?
+trap -- -p 2>/dev/null; echo $?
+## skip: bash
+## stdout:
+1
+
+#### eval 80: trap - ; echo $?
+trap - ; echo $?
+## skip: bash
+## stdout:
+1
+
+#### eval 81: trap '' ; echo $?
+trap '' ; echo $?
+## skip: bash
+## stdout:
+1
+
+#### eval 82: trap 'echo exit' EXIT; trap 'echo exit0' 0; trap
+trap 'echo exit' EXIT; trap 'echo exit0' 0; trap
+## stdout:
+trap -- 'echo exit0' EXIT
+exit0
+
+#### eval 83: trap 'echo exit' exit; echo body
+trap 'echo exit' exit; echo body
+## stdout:
+body
+exit
+
+#### eval 84: trap 'echo exit; exit 5' EXIT; exit 3
+trap 'echo exit; exit 5' EXIT; exit 3
+## stdout:
+exit
+## status: 5
+
+#### eval 85: trap 'echo $?' EXIT; (exit 4)
+trap 'echo $?' EXIT; (exit 4)
+## stdout:
+4
+## status: 4
+
+#### eval 86: trap 'echo a' EXIT; trap - EXIT; echo done
+trap 'echo a' EXIT; trap - EXIT; echo done
+## stdout:
+done
+
+#### eval 87: trap 'echo a' EXIT; (trap; echo sub); echo main
+trap 'echo a' EXIT; (trap; echo sub); echo main
+## skip: dash
+## stdout:
+trap -- 'echo a' EXIT
+sub
+main
+a
+
+#### eval 88: trap 'echo a' INT; (trap); x=$(trap); echo "$x"
+trap 'echo a' INT; (trap); x=$(trap); echo "$x"
+## skip: dash
+## stdout:
+trap -- 'echo a' INT
+trap -- 'echo a' INT
+
+#### eval 89: trap 'echo a' INT; (trap 'echo b' TERM; trap)
+trap 'echo a' INT; (trap 'echo b' TERM; trap)
+## stdout:
+trap -- 'echo b' TERM
+
+#### eval 90: trap '' INT; (trap); (trap - INT; trap; echo x)
+trap '' INT; (trap); (trap - INT; trap; echo x)
+## stdout:
+trap -- '' INT
+x
+
+#### eval 92: trap -p EXIT; echo $?; trap -p FOO; echo $?
+trap -p EXIT; echo $?; trap -p FOO; echo $?
+## skip: dash
+## stdout:
+trap -- - EXIT
+0
+1
+
+#### eval 99: trap 0; echo $?; trap 'echo e' 0; trap 0; echo done
+trap 0; echo $?; trap 'echo e' 0; trap 0; echo done
+## stdout:
+0
+done
+
+#### eval 100: trap 1 'echo x' 2>/dev/null; echo $?
+trap 1 'echo x' 2>/dev/null; echo $?
+## stdout:
+1
+
+#### eval 101: trap 'echo x' EXIT INT; trap - EXIT INT; trap
+trap 'echo x' EXIT INT; trap - EXIT INT; trap
+
+#### eval 102: trap "" EXIT; trap; echo end
+trap "" EXIT; trap; echo end
+## stdout:
+trap -- '' EXIT
+end
+
+#### eval 103: trap ' ' INT; trap
+trap ' ' INT; trap
+## stdout:
+trap -- ' ' INT
+
+#### eval 104: trap 'echo x' INT; trap >&-; echo $?
+trap 'echo x' INT; trap >&-; echo $?
+## stdout:
+1
+
+#### eval 105: trap 'echo "a
+trap 'echo "a
+b"' INT; trap
+## stdout:
+trap -- 'echo "a
+b"' INT
+
+#### eval 106: trap 'echo x' SIGINT; trap -p SIGINT
+trap 'echo x' SIGINT; trap -p SIGINT
+## skip: dash
+## stdout:
+trap -- 'echo x' INT
+
+#### eval 108: trap 'echo x' 0x2; echo $?
+trap 'echo x' 0x2; echo $?
+## stdout:
+1
+
+#### eval 109: trap 'echo x' 02; trap
+trap 'echo x' 02; trap
+## stdout:
+trap -- 'echo x' INT
+
+#### eval 110: trap 'echo x' +2; echo $?; trap
+trap 'echo x' +2; echo $?; trap
+## skip: dash
+## stdout:
+0
+trap -- 'echo x' INT
+
+#### eval 111: trap 'echo x' ' 2'; echo $?
+trap 'echo x' ' 2'; echo $?
+## skip: bash
+## stdout:
+1
+
+#### eval 112: trap 'echo x' 2x; echo $?
+trap 'echo x' 2x; echo $?
+## stdout:
+1
+
+#### eval 113: trap 'echo x' 0; trap -p 0
+trap 'echo x' 0; trap -p 0
+## skip: dash
+## stdout:
+trap -- 'echo x' EXIT
+x
+
+#### getopts 1: set -- -a -b arg -c rest; while getopts ab:c o; do echo "...
+set -- -a -b arg -c rest; while getopts ab:c o; do echo "$o [${OPTARG-unset}] $OPTIND"; done; echo "end $o [${OPTARG-unset}] $OPTIND $?"
+## skip: dash
+## stdout:
+a [unset] 2
+b [arg] 4
+c [unset] 5
+end ? [unset] 5 0
+
+#### getopts 2: set -- -abarg -c rest; while getopts ab:c o; do echo "$o ...
+set -- -abarg -c rest; while getopts ab:c o; do echo "$o [${OPTARG-unset}] $OPTIND"; done; echo "end $o $OPTIND"
+## skip: dash
+## stdout:
+a [unset] 1
+b [arg] 2
+c [unset] 3
+end ? 3
+
+#### getopts 3: set -- -ac -b; while getopts ab:c o; do echo "$o [${OPTAR...
+set -- -ac -b; while getopts ab:c o; do echo "$o [${OPTARG-unset}] $OPTIND"; done; echo "end $o [${OPTARG-unset}] $OPTIND"
+## skip: dash
+## stdout:
+a [unset] 1
+c [unset] 2
+? [unset] 3
+end ? [unset] 3
+
+#### getopts 5: set -- -x -a; while getopts ab:c o; do echo "$o [${OPTARG...
+set -- -x -a; while getopts ab:c o; do echo "$o [${OPTARG-unset}] $OPTIND"; done 2>&1 | sed 's,^[^ ]*: ,,'; echo "end"
+## skip: dash
+## stdout:
+illegal option -- x
+? [unset] 2
+a [unset] 3
+end
+
+#### getopts 6: set -- -x -a; while getopts :ab:c o; do echo "$o [${OPTAR...
+set -- -x -a; while getopts :ab:c o; do echo "$o [${OPTARG-unset}] $OPTIND"; done; echo "end $o [${OPTARG-unset}] $OPTIND"
+## skip: dash
+## stdout:
+? [x] 2
+a [unset] 3
+end ? [unset] 3
+
+#### getopts 7: set -- -a -- -b; while getopts ab o; do echo "$o $OPTIND"...
+set -- -a -- -b; while getopts ab o; do echo "$o $OPTIND"; done; echo "end $o $OPTIND"
+## stdout:
+a 2
+end ? 3
+
+#### getopts 8: set -- -a - -b; while getopts ab o; do echo "$o $OPTIND";...
+set -- -a - -b; while getopts ab o; do echo "$o $OPTIND"; done; echo "end $o $OPTIND"
+## stdout:
+a 2
+end ? 2
+
+#### getopts 9: set -- -a x -b; while getopts ab o; do echo "$o $OPTIND";...
+set -- -a x -b; while getopts ab o; do echo "$o $OPTIND"; done; echo "end $o $OPTIND"
+## stdout:
+a 2
+end ? 2
+
+#### getopts 10: set --; getopts ab o; echo "$? $o $OPTIND"
+set --; getopts ab o; echo "$? $o $OPTIND"
+## stdout:
+1 ? 1
+
+#### getopts 11: set -- x; getopts ab o; echo "$? $o $OPTIND"
+set -- x; getopts ab o; echo "$? $o $OPTIND"
+## stdout:
+1 ? 1
+
+#### getopts 12: getopts; echo $?
+getopts; echo $?
+## stdout:
+2
+
+#### getopts 13: getopts ab; echo $?
+getopts ab; echo $?
+## stdout:
+2
+
+#### getopts 14: getopts ab 1x; echo $?
+getopts ab 1x; echo $?
+## skip: dash
+## stdout:
+1
+
+#### getopts 15: getopts ab o -a -b; echo "$? $o $OPTIND"; getopts ab o -a...
+getopts ab o -a -b; echo "$? $o $OPTIND"; getopts ab o -a -b; echo "$? $o $OPTIND"; getopts ab o -a -b; echo "$? $o $OPTIND"
+## stdout:
+0 a 2
+0 b 3
+1 ? 3
+
+#### getopts 16: set -- -a -b; getopts ab o; echo "$o $OPTIND"; OPTIND=1; ...
+set -- -a -b; getopts ab o; echo "$o $OPTIND"; OPTIND=1; getopts ab o; echo "$o $OPTIND"
+## stdout:
+a 2
+a 2
+
+#### getopts 17: set -- -ab -c; getopts abc o; echo "$o $OPTIND"; getopts ...
+set -- -ab -c; getopts abc o; echo "$o $OPTIND"; getopts abc o; echo "$o $OPTIND"; getopts abc o; echo "$o $OPTIND"; getopts abc o; echo "$? $o $OPTIND"
+## skip: dash
+## stdout:
+a 1
+b 2
+c 3
+1 ? 3
+
+#### getopts 18: set -- -b -- x; getopts b: o; echo "$o [$OPTARG] $OPTIND"...
+set -- -b -- x; getopts b: o; echo "$o [$OPTARG] $OPTIND"; getopts b: o; echo "$? $o [${OPTARG-unset}] $OPTIND"
+## skip: bash
+## stdout:
+b [--] 3
+1 ? [--] 3
+
+#### getopts 19: set -- -b; getopts b: o; echo "$? $o [${OPTARG-unset}] $O...
+set -- -b; getopts b: o; echo "$? $o [${OPTARG-unset}] $OPTIND" 
+## stdout:
+0 ? [unset] 2
+
+#### getopts 20: set -- -b; getopts :b: o; echo "$? $o [${OPTARG-unset}] $...
+set -- -b; getopts :b: o; echo "$? $o [${OPTARG-unset}] $OPTIND" 
+## stdout:
+0 : [b] 2
+
+#### getopts 21: set -- -:; getopts a: o; echo "$? $o [${OPTARG-unset}] $O...
+set -- -:; getopts a: o; echo "$? $o [${OPTARG-unset}] $OPTIND" 
+## stdout:
+0 ? [unset] 2
+
+#### getopts 22: set -- -:; getopts :a: o; echo "$? $o [${OPTARG-unset}] $...
+set -- -:; getopts :a: o; echo "$? $o [${OPTARG-unset}] $OPTIND" 
+## skip: dash
+## stdout:
+0 ? [:] 2
+
+#### getopts 23: set -- '-?'; getopts :a o; echo "$? $o [${OPTARG-unset}] ...
+set -- '-?'; getopts :a o; echo "$? $o [${OPTARG-unset}] $OPTIND" 
+## stdout:
+0 ? [?] 2
+
+#### getopts 24: set -- -a; OPTARG=old; getopts a o; echo "$? $o [${OPTARG...
+set -- -a; OPTARG=old; getopts a o; echo "$? $o [${OPTARG-unset}] $OPTIND" 
+## skip: dash
+## stdout:
+0 a [unset] 2
+
+#### getopts 25: set -- x; OPTARG=old; getopts a o; echo "$? $o [${OPTARG-...
+set -- x; OPTARG=old; getopts a o; echo "$? $o [${OPTARG-unset}] $OPTIND" 
+## skip: bash
+## stdout:
+1 ? [old] 1
+
+#### getopts 26: f() { local OPTIND=1 o; while getopts ab o; do echo "f $o...
+f() { local OPTIND=1 o; while getopts ab o; do echo "f $o"; done; }; set -- -a -b; getopts ab o; echo "$o $OPTIND"; f -b -a; getopts ab o; echo "$o $OPTIND"
+## stdout:
+a 2
+f b
+f a
+b 3
+
+#### getopts 27: f() { while getopts ab o; do echo "f $o $OPTIND"; done; }...
+f() { while getopts ab o; do echo "f $o $OPTIND"; done; }; f -a; f -b; OPTIND=1; f -b
+## skip: dash
+## stdout:
+f a 2
+f b 2
+
+#### getopts 28: set -- -a; readonly o; getopts a o; echo "$?"
+set -- -a; readonly o; getopts a o; echo "$?"
+## stdout:
+2
+
+#### getopts 29: set -- -a; readonly OPTIND; getopts a o; echo "$?"
+set -- -a; readonly OPTIND; getopts a o; echo "$?"
+## skip: bash
+## stdout:
+2
+
+#### getopts 30: set -- -a; readonly OPTARG; getopts a o; echo "$?"
+set -- -a; readonly OPTARG; getopts a o; echo "$?"
+## skip: dash
+## stdout:
+0
+
+#### getopts 31: set -- -a foo; readonly OPTARG; getopts a: o; echo "$?"
+set -- -a foo; readonly OPTARG; getopts a: o; echo "$?"
+## skip: bash
+## stdout:
+2
+
+#### getopts 32: OPTIND=3; set -- -a -b -c -d; getopts abcd o; echo "$o $O...
+OPTIND=3; set -- -a -b -c -d; getopts abcd o; echo "$o $OPTIND"
+## skip: dash
+## stdout:
+c 4
+
+#### getopts 33: OPTIND=0; set -- -a -b; getopts ab o; echo "$? $o $OPTIND"
+OPTIND=0; set -- -a -b; getopts ab o; echo "$? $o $OPTIND"
+## stdout:
+0 a 2
+
+#### getopts 34: OPTIND=x; set -- -a -b; getopts ab o; echo "$? $o $OPTIND"
+OPTIND=x; set -- -a -b; getopts ab o; echo "$? $o $OPTIND"
+## skip: dash
+## stdout:
+0 a 2
+
+#### getopts 36: OPTIND=-1; set -- -a -b; getopts ab o; echo "$? $o $OPTIND"
+OPTIND=-1; set -- -a -b; getopts ab o; echo "$? $o $OPTIND"
+## skip: dash
+## stdout:
+0 a 2
+
+#### getopts 41: set -- -a; getopts 'a é' o; echo "$? $o"
+set -- -a; getopts 'a é' o; echo "$? $o"
+## stdout:
+0 a
+
+#### getopts 43: set -- -abc; getopts abc o; shift 0; OPTIND=1; getopts ab...
+set -- -abc; getopts abc o; shift 0; OPTIND=1; getopts abc o; echo "$o $OPTIND"
+## skip: dash
+## stdout:
+a 1
+
+#### getopts 44: set -- -a -b; getopts ab o; OPTIND=2; getopts ab o; echo ...
+set -- -a -b; getopts ab o; OPTIND=2; getopts ab o; echo "$o $OPTIND"
+## stdout:
+b 3
+
+#### getopts 45: set -- -ab -c; getopts abc o; getopts abc o; OPTIND=2; ge...
+set -- -ab -c; getopts abc o; getopts abc o; OPTIND=2; getopts abc o;  echo "$o $OPTIND"
+## stdout:
+c 3
+
+#### getopts 46: getopts a o -a extra; echo "$? $o $OPTIND"; getopts a o -...
+getopts a o -a extra; echo "$? $o $OPTIND"; getopts a o -a extra; echo "$? $o $OPTIND"
+## stdout:
+0 a 2
+1 ? 2
+
+#### getopts 47: getopts a: o -a; echo "$? $o" 2>&1
+getopts a: o -a; echo "$? $o" 2>&1
+## stdout:
+0 ?
+
+#### getopts 48: getopts a: o -a ''; echo "$? $o [${OPTARG-unset}] $OPTIND"
+getopts a: o -a ''; echo "$? $o [${OPTARG-unset}] $OPTIND"
+## stdout:
+0 a [] 3
+
+#### getopts 49: getopts a: o -a -b; echo "$? $o [${OPTARG-unset}] $OPTIND"
+getopts a: o -a -b; echo "$? $o [${OPTARG-unset}] $OPTIND"
+## stdout:
+0 a [-b] 3
+
+#### getopts 50: getopts a: o -a --; echo "$? $o [${OPTARG-unset}] $OPTIND"
+getopts a: o -a --; echo "$? $o [${OPTARG-unset}] $OPTIND"
+## stdout:
+0 a [--] 3
+
+#### getopts 51: getopts '' o -a 2>/dev/null; echo "$? $o"
+getopts '' o -a 2>/dev/null; echo "$? $o"
+## stdout:
+0 ?
+
+#### getopts 52: getopts : o -a ; echo "$? $o [$OPTARG]"
+getopts : o -a ; echo "$? $o [$OPTARG]"
+## stdout:
+0 ? [a]
+
+#### getopts 53: getopts -- a o -a ; echo "$? $o"
+getopts -- a o -a ; echo "$? $o"
+## skip: bash
+## stdout:
+1 
+
+#### getopts 54: getopts a o -- -a ; echo "$? $o $OPTIND"
+getopts a o -- -a ; echo "$? $o $OPTIND"
+## stdout:
+1 ? 2
+
+#### getopts 55: unset OPTIND; getopts a o -a ; echo "$? $o $OPTIND"
+unset OPTIND; getopts a o -a ; echo "$? $o $OPTIND"
+## skip: dash
+## stdout:
+0 a 2
+
+#### getopts 56: echo "$OPTIND"
+echo "$OPTIND"
+## stdout:
+1
+
+#### getopts 57: set -- -a; getopts a o x y; echo "$? $o $OPTIND"
+set -- -a; getopts a o x y; echo "$? $o $OPTIND"
+## stdout:
+1 ? 1
+
+#### getopts 58: set -- -a -b; while getopts ab o; do case $o in a) shift;...
+set -- -a -b; while getopts ab o; do case $o in a) shift; OPTIND=1;; esac; echo $o; done
+## stdout:
+a
+b
+
+#### getopts 59: set -- -a1 -a 2 -a3; while getopts a: o; do echo "$o $OPT...
+set -- -a1 -a 2 -a3; while getopts a: o; do echo "$o $OPTARG $OPTIND"; done
+## stdout:
+a 1 2
+a 2 4
+a 3 5
+
+#### getopts 60: set -- -ba1; while getopts a:b o; do echo "$o [$OPTARG] $...
+set -- -ba1; while getopts a:b o; do echo "$o [$OPTARG] $OPTIND"; done
+## skip: dash
+## stdout:
+b [] 1
+a [1] 2
+
+#### getopts 61: set -- -a; getopts a 'o p'; echo "$?"
+set -- -a; getopts a 'o p'; echo "$?"
+## skip: dash
+## stdout:
+1
+
+#### getopts 62: set -- -a; getopts a ''; echo "$?"
+set -- -a; getopts a ''; echo "$?"
+## skip: dash
+## stdout:
+1
+
+#### getopts 63: set -- -a b; getopts a o; getopts a o; echo "$? [$o]"
+set -- -a b; getopts a o; getopts a o; echo "$? [$o]"
+## stdout:
+1 [?]
+
+#### kill 1: kill; echo $?
+kill; echo $?
+## stdout:
+2
+
+#### kill 42: kill 99999999; echo $?
+kill 99999999; echo $?
+## stdout:
+1
+
+#### kill 65: kill -L >/dev/null; echo $?
+kill -L >/dev/null; echo $?
+## skip: dash
+## stdout:
+0
+
+#### kill 69: kill -s 15 99999999; echo $?
+kill -s 15 99999999; echo $?
+## stdout:
+1
+
+#### kill 75: wait; echo $?
+wait; echo $?
+## stdout:
+0
+
+#### kill 76: wait 99999; echo $?
+wait 99999; echo $?
+## stdout:
+127
+
+#### kill 80: wait 0; echo $?
+wait 0; echo $?
+## stdout:
+127
+
+#### kill 84: (exit 3) & wait; echo $?
+(exit 3) & wait; echo $?
+## skip: slosh
+## stdout:
+0
+
+#### kill 94: true & true & true & wait; echo $?
+true & true & true & wait; echo $?
+## stdout:
+0
+
+#### misc 74: echo -n a; echo; echo -e a; echo -E a; echo -ne a; echo; ...
+echo -n a; echo; echo -e a; echo -E a; echo -ne a; echo; echo -- a; echo - a; echo -n -n a; echo
+## skip: bash
+## stdout:
+a
+-e a
+-E a
+-ne a
+
+-- a
+- a
+-n a
+
+#### misc 76: echo 'a\cb'; echo x
+echo 'a\cb'; echo x
+## skip: bash
+## stdout:
+ax
+
+#### misc 79: echo -n; echo -n ''; echo "|$?"
+echo -n; echo -n ''; echo "|$?"
+## stdout:
+|0
+
+#### misc 80: echo a >&-; echo "s $?" >&2
+echo a >&-; echo "s $?" >&2
+
+#### misc 81: echo a > /dev/full 2>/dev/null; echo $?
+echo a > /dev/full 2>/dev/null; echo $?
+## skip: dash
+## stdout:
+1
+
+#### misc 82: echo "-n"; echo -nn x; echo -n- x; echo n -n
+echo "-n"; echo -nn x; echo -n- x; echo n -n
+## skip: bash
+## stdout:
+-nn x
+-n- x
+n -n
+
+#### misc 85: echo \\\; echo "\\\\"; echo '\\\\'
+echo \\\; echo "\\\\"; echo '\\\\'
+## skip: bash
+## stdout:
+\; echo \
+\\
+
+#### misc 86: true x y; echo $?; false x; echo $?; : a b; echo $?
+true x y; echo $?; false x; echo $?; : a b; echo $?
+## stdout:
+0
+1
+0
+
+#### misc 87: true --help; echo $?; false --; echo $?
+true --help; echo $?; false --; echo $?
+## stdout:
+0
+1
+
+#### misc 88: alias a=b; alias a; alias; unalias a; alias a; echo $?
+alias a=b; alias a; alias; unalias a; alias a; echo $?
+## stdout:
+a='b'
+a='b'
+1
+
+#### misc 89: alias a='echo it'"'"'s'; alias a; alias | grep '^a='
+alias a='echo it'"'"'s'; alias a; alias | grep '^a='
+## skip: dash
+## stdout:
+a='echo it'\''s'
+a='echo it'\''s'
+
+#### misc 90: alias a; echo $?; alias a=1 b; echo $?; alias
+alias a; echo $?; alias a=1 b; echo $?; alias
+## stdout:
+1
+1
+a='1'
+
+#### misc 92: alias -x; echo $?
+alias -x; echo $?
+## skip: dash
+## stdout:
+2
+
+#### misc 93: alias =x; echo $?; alias a==; alias a
+alias =x; echo $?; alias a==; alias a
+## stdout:
+1
+a='='
+
+#### misc 94: alias 'a b=c'; echo $?; alias
+alias 'a b=c'; echo $?; alias
+## skip: bash
+## stdout:
+0
+a b='c'
+
+#### misc 95: alias a/b=c; echo $?; alias
+alias a/b=c; echo $?; alias
+## skip: bash
+## stdout:
+0
+a/b='c'
+
+#### misc 96: alias a='echo hi'; eval a
+alias a='echo hi'; eval a
+## stdout:
+hi
+
+#### misc 98: alias e='echo ' w=world
+alias e='echo ' w=world
+e w
+## stdout:
+world
+
+#### misc 99: alias a=b; unalias a a; echo $?
+alias a=b; unalias a a; echo $?
+## stdout:
+1
+
+#### misc 100: unalias; echo $?; unalias -a; echo $?; unalias nosuch; ec...
+unalias; echo $?; unalias -a; echo $?; unalias nosuch; echo $?
+## skip: bash
+## stdout:
+0
+0
+1
+
+#### misc 101: unalias -x; echo $?
+unalias -x; echo $?
+## stdout:
+2
+
+#### misc 102: alias a=b c=d; unalias -a; alias; echo $?
+alias a=b c=d; unalias -a; alias; echo $?
+## stdout:
+0
+
+#### misc 104: alias a=b; unalias -- a; echo $?; alias
+alias a=b; unalias -- a; echo $?; alias
+## stdout:
+0
+
+#### misc 105: alias -- a=b; alias a
+alias -- a=b; alias a
+## stdout:
+a='b'
+
+#### misc 106: alias a='x y' ; alias b="a'b"; alias c='a"b'; alias d=; a...
+alias a='x y' ; alias b="a'b"; alias c='a"b'; alias d=; alias
+## skip: dash
+## stdout:
+a='x y'
+b='a'\''b'
+c='a"b'
+d=''
+
+#### misc 108: alias >&-; echo $?
+alias >&-; echo $?
+## stdout:
+0
+
+#### misc 109: alias a=b; alias a >&-; echo $?
+alias a=b; alias a >&-; echo $?
+## stdout:
+1
+
+#### opt 1: set -o emacs; x=$(set +o); set -o vi; eval "$x"; set -o |...
+set -o emacs; x=$(set +o); set -o vi; eval "$x"; set -o | grep -E '^(vi|emacs)' | tr -s ' \t' ' '
+## skip: dash
+## stdout:
+emacs on
+vi off
+
+#### opt 2: set -o vi; x=$(set +o); set -o emacs; eval "$x"; set -o |...
+set -o vi; x=$(set +o); set -o emacs; eval "$x"; set -o | grep -E '^(vi|emacs)' | tr -s ' \t' ' '
+## skip: dash
+## stdout:
+emacs off
+vi on
+
+#### opt 3: set -o vi; set +o vi; set -o | grep -E '^(vi|emacs)' | tr...
+set -o vi; set +o vi; set -o | grep -E '^(vi|emacs)' | tr -s ' \t' ' '
+## skip: dash
+## stdout:
+emacs off
+vi off
+
+#### opt 4: set -o vi -o emacs; set -o | grep -E '^(vi|emacs)' | tr -...
+set -o vi -o emacs; set -o | grep -E '^(vi|emacs)' | tr -s ' \t' ' '
+## skip: dash
+## stdout:
+emacs on
+vi off
+
+#### opt 7: set -o noclobber; set +o | grep noclobber; set -o | grep ...
+set -o noclobber; set +o | grep noclobber; set -o | grep noclobber | tr -s ' \t' ' '
+## stdout:
+set -o noclobber
+noclobber on
+
+#### opt 8: set -m 2>/dev/null; set +o | grep monitor
+set -m 2>/dev/null; set +o | grep monitor
+## skip: bash
+## stdout:
+set +o monitor
+
+#### opt 9: echo "$-" | grep -c i
+echo "$-" | grep -c i
+## stdout:
+0
+## status: 1
+
+#### opt 10: set -n; echo should-not-print
+set -n; echo should-not-print
+
+#### opt 11: set -v 2>/dev/null; set +v 2>/dev/null; echo ok
+set -v 2>/dev/null; set +v 2>/dev/null; echo ok
+## stdout:
+ok
+
+#### opt 12: set -x; : a 'b c' "d'e"; set +x
+set -x; : a 'b c' "d'e"; set +x
+
+#### opt 13: PS4='+$LINENO: '; set -x; : x
+PS4='+$LINENO: '; set -x; : x
+
+#### opt 14: set -o xtrace; : y; set +o xtrace; : z
+set -o xtrace; : y; set +o xtrace; : z
+
+#### opt 15: set -eu; unset x; : "${x:-}"; echo ok
+set -eu; unset x; : "${x:-}"; echo ok
+## stdout:
+ok
+
+#### opt 17: set -u; : "$@"; : "$*"; echo "ok $#"
+set -u; : "$@"; : "$*"; echo "ok $#"
+## stdout:
+ok 0
+
+#### opt 18: set -u; x=; : "$x"; : "${y-}"; : "${y+z}"; echo ok
+set -u; x=; : "$x"; : "${y-}"; : "${y+z}"; echo ok
+## stdout:
+ok
+
+#### opt 20: set -e; false || true; ! false; if false; then :; fi; whi...
+set -e; false || true; ! false; if false; then :; fi; while false; do :; done; echo ok
+## stdout:
+ok
+
+#### opt 21: set -e; f() { return 1; }; f; echo no
+set -e; f() { return 1; }; f; echo no
+## status: 1
+
+#### opt 22: set -e; (exit 2); echo no
+set -e; (exit 2); echo no
+## status: 2
+
+#### opt 23: set -e; x=$(false); echo no
+set -e; x=$(false); echo no
+## status: 1
+
+#### opt 24: set -e; export x=$(false); echo yes
+set -e; export x=$(false); echo yes
+## stdout:
+yes
+
+#### opt 25: set -e; false | true; echo yes
+set -e; false | true; echo yes
+## stdout:
+yes
+
+#### opt 26: set -e; true | false; echo no
+set -e; true | false; echo no
+## status: 1
+
+#### opt 27: set -e; { false; echo no; }
+set -e; { false; echo no; }
+## status: 1
+
+#### opt 28: set -e; eval false; echo no
+set -e; eval false; echo no
+## status: 1
+
+#### opt 29: set -e; echo 'false' > s; . ./s; echo no
+set -e; echo 'false' > s; . ./s; echo no
+## status: 1
+
+#### opt 30: set -e; read x </dev/null; echo no
+set -e; read x </dev/null; echo no
+## status: 1
+
+#### opt 31: set -e; test -f /nonexistent; echo no
+set -e; test -f /nonexistent; echo no
+## status: 1
+
+#### opt 32: set -e; [ a = b ] && echo x; echo yes
+set -e; [ a = b ] && echo x; echo yes
+## stdout:
+yes
+
+#### opt 33: set -e; cd /nonexistent 2>/dev/null; echo no
+set -e; cd /nonexistent 2>/dev/null; echo no
+## skip: dash
+## status: 1
+
+#### opt 34: set -e; unset nosuch; echo yes
+set -e; unset nosuch; echo yes
+## stdout:
+yes
+
+#### opt 35: set -e; shift 2>/dev/null; echo "maybe"
+set -e; shift 2>/dev/null; echo "maybe"
+## skip: dash
+## status: 1
+
+#### opt 36: set -e; command -v nosuch; echo no
+set -e; command -v nosuch; echo no
+## skip: dash
+## status: 1
+
+#### opt 38: set -e; wait 99999 2>/dev/null; echo no
+set -e; wait 99999 2>/dev/null; echo no
+## status: 127
+
+#### opt 39: set -e; getopts a o; echo no
+set -e; getopts a o; echo no
+## status: 1
+
+#### opt 40: set -e; alias nosuch 2>/dev/null; echo no
+set -e; alias nosuch 2>/dev/null; echo no
+## status: 1
+
+#### opt 42: set -e; printf '%d\n' x 2>/dev/null; echo no
+set -e; printf '%d\n' x 2>/dev/null; echo no
+## stdout:
+0
+## status: 1
+
+#### opt 43: set -e; trap 'echo exit-trap $?' EXIT; false
+set -e; trap 'echo exit-trap $?' EXIT; false
+## stdout:
+exit-trap 1
+## status: 1
+
+#### opt 44: set -e; trap 'echo err' EXIT; cd /nonexistent 2>/dev/null...
+set -e; trap 'echo err' EXIT; cd /nonexistent 2>/dev/null; echo no
+## skip: dash
+## stdout:
+err
+## status: 1
+
+#### out 1: echo x >&-; echo "s=$?" >&2
+echo x >&-; echo "s=$?" >&2
+
+#### out 2: printf x >&-; echo "s=$?" >&2
+printf x >&-; echo "s=$?" >&2
+
+#### out 3: pwd >&-; echo "s=$?" >&2
+pwd >&-; echo "s=$?" >&2
+
+#### out 4: export -p >&-; echo "s=$?" >&2
+export -p >&-; echo "s=$?" >&2
+
+#### out 5: readonly a; readonly -p >&-; echo "s=$?" >&2
+readonly a; readonly -p >&-; echo "s=$?" >&2
+
+#### out 6: set >&-; echo "s=$?" >&2
+set >&-; echo "s=$?" >&2
+
+#### out 7: set -o >&-; echo "s=$?" >&2
+set -o >&-; echo "s=$?" >&2
+
+#### out 8: set +o >&-; echo "s=$?" >&2
+set +o >&-; echo "s=$?" >&2
+
+#### out 9: alias a=b; alias >&-; echo "s=$?" >&2
+alias a=b; alias >&-; echo "s=$?" >&2
+
+#### out 10: trap : INT; trap >&-; echo "s=$?" >&2
+trap : INT; trap >&-; echo "s=$?" >&2
+
+#### out 26: trap '' PIPE; echo x | true; echo "s=$?" >&2
+trap '' PIPE; echo x | true; echo "s=$?" >&2
+
+#### out 32: exec >&-; echo x; echo "s=$?" >&2; printf y; echo "s=$?" >&2
+exec >&-; echo x; echo "s=$?" >&2; printf y; echo "s=$?" >&2
+
+#### out 33: exec 2>&-; echo x >&2; echo "s=$?"; cd /nonexistent; echo...
+exec 2>&-; echo x >&2; echo "s=$?"; cd /nonexistent; echo "s=$?"; printf '%d\n' x; echo "s=$?"
+## skip: dash
+## stdout:
+s=1
+s=1
+0
+s=1
+
+#### out 34: exec 2>&-; read -p prompt x </dev/null; echo "s=$?"
+exec 2>&-; read -p prompt x </dev/null; echo "s=$?"
+## stdout:
+s=1
+
+#### out 35: echo x > /dev/null/foo; echo "s=$?"
+echo x > /dev/null/foo; echo "s=$?"
+## skip: dash
+## stdout:
+s=1
+
+#### out 36: mkdir d; echo x > d; echo "s=$?"
+mkdir d; echo x > d; echo "s=$?"
+## skip: dash
+## stdout:
+s=1
+
+#### out 37: echo x 1>&9; echo "s=$?"
+echo x 1>&9; echo "s=$?"
+## skip: dash
+## stdout:
+s=1
+
+#### out 38: echo -n >&-; echo "s=$?" >&2
+echo -n >&-; echo "s=$?" >&2
+
+#### out 39: printf '' >&-; echo "s=$?" >&2
+printf '' >&-; echo "s=$?" >&2
+
+#### out 40: echo >&-; echo "s=$?" >&2
+echo >&-; echo "s=$?" >&2
+
+#### out 41: true >&-; echo "s=$?" >&2; : >&-; echo "s=$?" >&2
+true >&-; echo "s=$?" >&2; : >&-; echo "s=$?" >&2
+
+#### out 42: getopts a o -x >&-; echo "s=$?" >&2
+getopts a o -x >&-; echo "s=$?" >&2
+
+#### out 43: set -e; echo x >&-; echo "survived" >&2
+set -e; echo x >&-; echo "survived" >&2
+## status: 1
+
+#### out 44: set -e; : >&-; export -p >&-; echo "survived" >&2
+set -e; : >&-; export -p >&-; echo "survived" >&2
+## status: 1
+
+#### out 45: export -p >&-; echo "after $?" >&2
+export -p >&-; echo "after $?" >&2
+
+#### out 46: set >&-; echo "after $?" >&2
+set >&-; echo "after $?" >&2
+
+#### out 47: trap >&-; echo "after $?" >&2
+trap >&-; echo "after $?" >&2
+
+#### out 49: readonly -p >&-; echo "after $?" >&2
+readonly -p >&-; echo "after $?" >&2
+
+#### pipe 2: exit 3 | cat; echo "after $?"
+exit 3 | cat; echo "after $?"
+## stdout:
+after 0
+
+#### pipe 3: cat /dev/null | exit 3; echo "after $?"
+cat /dev/null | exit 3; echo "after $?"
+## stdout:
+after 3
+
+#### pipe 4: echo x | read y; echo "[${y-unset}]"
+echo x | read y; echo "[${y-unset}]"
+## stdout:
+[unset]
+
+#### pipe 5: export x=1 | cat; echo "[${x-unset}]"
+export x=1 | cat; echo "[${x-unset}]"
+## stdout:
+[unset]
+
+#### pipe 6: f() { return 3 | cat; echo "in $?"; }; f; echo "out $?"
+f() { return 3 | cat; echo "in $?"; }; f; echo "out $?"
+## stdout:
+in 0
+out 0
+
+#### pipe 7: f() { echo x | return 3; echo "in $?"; }; f; echo "out $?"
+f() { echo x | return 3; echo "in $?"; }; f; echo "out $?"
+## stdout:
+in 3
+out 0
+
+#### pipe 8: for i in 1 2; do break | cat; echo $i; done
+for i in 1 2; do break | cat; echo $i; done
+## stdout:
+1
+2
+
+#### pipe 9: for i in 1 2; do echo x | break; echo $i; done
+for i in 1 2; do echo x | break; echo $i; done
+## stdout:
+1
+2
+
+#### pipe 10: for i in 1 2; do echo x | continue; echo $i; done
+for i in 1 2; do echo x | continue; echo $i; done
+## stdout:
+1
+2
+
+#### pipe 11: exec true | cat; echo "after $?"
+exec true | cat; echo "after $?"
+## stdout:
+after 0
+
+#### pipe 12: echo x | exec cat; echo "after $?"
+echo x | exec cat; echo "after $?"
+## stdout:
+x
+after 0
+
+#### pipe 13: true | exec nosuchcmd; echo "after $?"
+true | exec nosuchcmd; echo "after $?"
+## stdout:
+after 127
+
+#### pipe 14: set -e | cat; false; echo "after $?"
+set -e | cat; false; echo "after $?"
+## stdout:
+after 1
+
+#### pipe 15: echo a | { read x; echo "$x"; } | cat
+echo a | { read x; echo "$x"; } | cat
+## stdout:
+a
+
+#### pipe 21: (exit 3); echo $?; (return 4) 2>/dev/null; echo $?; (brea...
+(exit 3); echo $?; (return 4) 2>/dev/null; echo $?; (break) ; echo $?
+## skip: dash slosh
+## stdout:
+3
+2
+0
+
+#### pipe 22: x=$(exit 3); echo $?; x=$(return 4 2>/dev/null); echo $?
+x=$(exit 3); echo $?; x=$(return 4 2>/dev/null); echo $?
+## skip: dash
+## stdout:
+3
+2
+
+#### pipe 23: f() { x=$(return 4); echo "in $?"; }; f; echo "out $?"
+f() { x=$(return 4); echo "in $?"; }; f; echo "out $?"
+## stdout:
+in 4
+out 0
+
+#### pipe 24: for i in 1 2; do x=$(break; echo no); echo "$i [$x]"; done
+for i in 1 2; do x=$(break; echo no); echo "$i [$x]"; done
+## stdout:
+1 []
+2 []
+
+#### pipe 25: for i in 1 2; do (break; echo no); echo "$i"; done
+for i in 1 2; do (break; echo no); echo "$i"; done
+## skip: bash
+## stdout:
+1
+2
+
+#### pipe 26: for i in 1 2; do { break; } | cat; echo "$i"; done
+for i in 1 2; do { break; } | cat; echo "$i"; done
+## stdout:
+1
+2
+
+#### pipe 27: f() { (return 3; echo no); echo "in $?"; }; f
+f() { (return 3; echo no); echo "in $?"; }; f
+## stdout:
+in 3
+
+#### pipe 28: f() { { return 3; echo no; } | cat; echo "in $?"; }; f
+f() { { return 3; echo no; } | cat; echo "in $?"; }; f
+## stdout:
+in 0
+
+#### pipe 29: trap 'echo trapped' EXIT; exit 3 | cat; echo after
+trap 'echo trapped' EXIT; exit 3 | cat; echo after
+## stdout:
+after
+trapped
+
+#### pipe 30: trap 'echo trapped' EXIT; (exit 3); echo "after $?"
+trap 'echo trapped' EXIT; (exit 3); echo "after $?"
+## stdout:
+after 3
+trapped
+
+#### pipe 31: echo a | wait; echo $?
+echo a | wait; echo $?
+## stdout:
+0
+
+#### pipe 37: echo x | getopts a o -a; echo "[${o-unset}] $OPTIND"
+echo x | getopts a o -a; echo "[${o-unset}] $OPTIND"
+## stdout:
+[unset] 1
+
+#### pipe 38: alias a=b | cat; alias a 2>/dev/null; echo $?
+alias a=b | cat; alias a 2>/dev/null; echo $?
+## stdout:
+1
+
+#### pipe 40: trap 'echo x' INT | cat; trap
+trap 'echo x' INT | cat; trap
+
+#### pipe 41: set a b | cat; echo $#
+set a b | cat; echo $#
+## stdout:
+0
+
+#### pipe 42: shift | cat; echo $?
+shift | cat; echo $?
+## stdout:
+0
+
+#### pipe 43: readonly r=1 | cat; r=2; echo $r
+readonly r=1 | cat; r=2; echo $r
+## stdout:
+2
+
+#### pipe 44: unset HOME | cat; echo "${HOME:+set}"
+unset HOME | cat; echo "${HOME:+set}"
+## stdout:
+set
+
+#### pipe 47: eval 'x=5' | cat; echo "[${x-unset}]"
+eval 'x=5' | cat; echo "[${x-unset}]"
+## stdout:
+[unset]
+
+#### pipe 48: echo 'x=5' > s; . ./s | cat; echo "[${x-unset}]"
+echo 'x=5' > s; . ./s | cat; echo "[${x-unset}]"
+## stdout:
+[unset]
+
+#### pipe 49: set -- a; echo x | shift; echo $#
+set -- a; echo x | shift; echo $#
+## stdout:
+1
+
+#### pipe 52: true | false; echo $?; false | true; echo $?
+true | false; echo $?; false | true; echo $?
+## stdout:
+1
+0
+
+#### pipe 53: ! true | false; echo $?
+! true | false; echo $?
+## stdout:
+0
+
+#### pipe 54: set -o pipefail 2>/dev/null; false | true; echo $?; exit ...
+set -o pipefail 2>/dev/null; false | true; echo $?; exit 3 | true; echo $?
+## skip: dash
+## stdout:
+1
+3
+
+#### printf 1: printf '%d\n' ''
+printf '%d\n' ''
+## skip: bash
+## stdout:
+0
+
+#### printf 2: printf '%d\n' 
+printf '%d\n' 
+## stdout:
+0
+
+#### printf 3: printf '%d %s\n' 1 a 2
+printf '%d %s\n' 1 a 2
+## stdout:
+1 a
+2 
+
+#### printf 4: printf '%5d|%-5d|%05d|%+d|% d\n' 1 2 3 4 5
+printf '%5d|%-5d|%05d|%+d|% d\n' 1 2 3 4 5
+## stdout:
+    1|2    |00003|+4| 5
+
+#### printf 5: printf '%x %X %o %u %#x %#o\n' 255 255 8 3 255 8
+printf '%x %X %o %u %#x %#o\n' 255 255 8 3 255 8
+## stdout:
+ff FF 10 3 0xff 010
+
+#### printf 6: printf '%d\n' 0x1f 010 -0x10 +5 ' 7'
+printf '%d\n' 0x1f 010 -0x10 +5 ' 7'
+## stdout:
+31
+8
+-16
+5
+7
+
+#### printf 7: printf '%d\n' 08; echo $?
+printf '%d\n' 08; echo $?
+## stdout:
+0
+1
+
+#### printf 8: printf '%d\n' 1x; echo $?
+printf '%d\n' 1x; echo $?
+## stdout:
+1
+1
+
+#### printf 9: printf '%d\n' x; echo $?
+printf '%d\n' x; echo $?
+## stdout:
+0
+1
+
+#### printf 10: printf '%d\n' -; echo $?
+printf '%d\n' -; echo $?
+## stdout:
+0
+1
+
+#### printf 11: printf '%d\n' 0x; echo $?
+printf '%d\n' 0x; echo $?
+## stdout:
+0
+1
+
+#### printf 12: printf '%d\n' '7 '; echo $?
+printf '%d\n' '7 '; echo $?
+## stdout:
+7
+1
+
+#### printf 13: printf '%d\n' "'a" '"b' "'" ; echo $?
+printf '%d\n' "'a" '"b' "'" ; echo $?
+## stdout:
+97
+98
+0
+0
+
+#### printf 14: printf '%d\n' "'ab"; echo $?
+printf '%d\n' "'ab"; echo $?
+## stdout:
+97
+0
+
+#### printf 15: printf '%d\n' 9223372036854775807 -9223372036854775808; e...
+printf '%d\n' 9223372036854775807 -9223372036854775808; echo $?
+## stdout:
+9223372036854775807
+-9223372036854775808
+0
+
+#### printf 16: printf '%d\n' 9223372036854775808; echo $?
+printf '%d\n' 9223372036854775808; echo $?
+## stdout:
+9223372036854775807
+1
+
+#### printf 17: printf '%u\n' -1 18446744073709551615; echo $?
+printf '%u\n' -1 18446744073709551615; echo $?
+## stdout:
+18446744073709551615
+18446744073709551615
+0
+
+#### printf 18: printf '%u\n' 18446744073709551616; echo $?
+printf '%u\n' 18446744073709551616; echo $?
+## stdout:
+18446744073709551615
+1
+
+#### printf 19: printf '%f %e %g %G %E\n' 1.5 1.5 1.5 0.00001 1e10
+printf '%f %e %g %G %E\n' 1.5 1.5 1.5 0.00001 1e10
+## stdout:
+1.500000 1.500000e+00 1.5 1E-05 1.000000E+10
+
+#### printf 20: printf '%.2f|%10.3f|%-10.1f|\n' 3.14159 2.5 9.99
+printf '%.2f|%10.3f|%-10.1f|\n' 3.14159 2.5 9.99
+## stdout:
+3.14|     2.500|10.0      |
+
+#### printf 21: printf '%f\n' abc; echo $?
+printf '%f\n' abc; echo $?
+## stdout:
+0.000000
+1
+
+#### printf 22: printf '%f\n' 1.5x; echo $?
+printf '%f\n' 1.5x; echo $?
+## stdout:
+1.500000
+1
+
+#### printf 23: printf '%f\n' inf -inf nan; echo $?
+printf '%f\n' inf -inf nan; echo $?
+## stdout:
+inf
+-inf
+nan
+0
+
+#### printf 24: printf '%f\n' 0x10 ; echo $?
+printf '%f\n' 0x10 ; echo $?
+## stdout:
+16.000000
+0
+
+#### printf 25: printf '%f\n' "'a"; echo $?
+printf '%f\n' "'a"; echo $?
+## stdout:
+97.000000
+0
+
+#### printf 26: printf '%f\n' ''; echo $?
+printf '%f\n' ''; echo $?
+## skip: bash
+## stdout:
+0.000000
+0
+
+#### printf 27: printf '%a\n' 1 ; echo $?
+printf '%a\n' 1 ; echo $?
+## stdout:
+0x1p+0
+0
+
+#### printf 29: printf '%5c|%-5c|\n' a b
+printf '%5c|%-5c|\n' a b
+## stdout:
+    a|b    |
+
+#### printf 30: printf '%s|%10s|%-10s|%.2s|%10.2s|\n' a b c def ghi
+printf '%s|%10s|%-10s|%.2s|%10.2s|\n' a b c def ghi
+## stdout:
+a|         b|c         |de|        gh|
+
+#### printf 33: printf '%b|' '\x41' '\e' '\"' "\\'" '\q' '\\' ; echo
+printf '%b|' '\x41' '\e' '\"' "\\'" '\q' '\\' ; echo
+## skip: bash
+## stdout:
+\x41|\e|\"|\'|\q|\|
+
+#### printf 34: printf '%5b|%-5b|%.1b|\n' a b cde
+printf '%5b|%-5b|%.1b|\n' a b cde
+## stdout:
+    a|b    |c|
+
+#### printf 36: printf 'a\cb\n'; echo; echo $?
+printf 'a\cb\n'; echo; echo $?
+## stdout:
+a\cb
+
+0
+
+#### printf 38: printf '%%|%5%|\n'; echo $?
+printf '%%|%5%|\n'; echo $?
+## skip: bash
+## stdout:
+%|2
+
+#### printf 39: printf '%'; echo " $?"
+printf '%'; echo " $?"
+## skip: bash
+## stdout:
+ 2
+
+#### printf 40: printf 'abc%'; echo " $?"
+printf 'abc%'; echo " $?"
+## skip: bash
+## stdout:
+abc 2
+
+#### printf 41: printf '%z\n' 1; echo " $?"
+printf '%z\n' 1; echo " $?"
+## skip: bash
+## stdout:
+ 2
+
+#### printf 42: printf 'a%qb\n' 1; echo " $?"
+printf 'a%qb\n' 1; echo " $?"
+## skip: bash
+## stdout:
+a 2
+
+#### printf 43: printf '%5'; echo " $?"
+printf '%5'; echo " $?"
+## skip: bash
+## stdout:
+ 2
+
+#### printf 44: printf '%-'; echo " $?"
+printf '%-'; echo " $?"
+## skip: bash
+## stdout:
+ 2
+
+#### printf 45: printf '%*d|\n' 5 1; printf '%-*d|\n' 5 1; printf '%*d|\n...
+printf '%*d|\n' 5 1; printf '%-*d|\n' 5 1; printf '%*d|\n' -5 1
+## stdout:
+    1|
+1    |
+1    |
+
+#### printf 46: printf '%.*f|\n' 2 3.14159; printf '%.*s|\n' 2 abcdef; pr...
+printf '%.*f|\n' 2 3.14159; printf '%.*s|\n' 2 abcdef; printf '%.*s|\n' -1 abcdef
+## stdout:
+3.14|
+ab|
+abcdef|
+
+#### printf 47: printf '%*.*s|\n' 6 2 abcdef
+printf '%*.*s|\n' 6 2 abcdef
+## stdout:
+    ab|
+
+#### printf 48: printf '%*d\n' x 5; echo $?
+printf '%*d\n' x 5; echo $?
+## stdout:
+5
+1
+
+#### printf 49: printf '%*s|%s\n' 3; echo $?
+printf '%*s|%s\n' 3; echo $?
+## stdout:
+   |
+0
+
+#### printf 50: printf '%s %s\n' a b c; echo $?
+printf '%s %s\n' a b c; echo $?
+## stdout:
+a b
+c 
+0
+
+#### printf 52: printf 'x\n' a b c; echo $?
+printf 'x\n' a b c; echo $?
+## stdout:
+x
+0
+
+#### printf 53: printf; echo $?
+printf; echo $?
+## stdout:
+2
+
+#### printf 54: printf --; echo $?
+printf --; echo $?
+## stdout:
+2
+
+#### printf 55: printf -- '%s\n' a; echo $?
+printf -- '%s\n' a; echo $?
+## stdout:
+a
+0
+
+#### printf 56: printf -x; echo $?
+printf -x; echo $?
+## stdout:
+2
+
+#### printf 57: printf - ; echo; echo $?
+printf - ; echo; echo $?
+## stdout:
+-
+0
+
+#### printf 58: printf '%ld %lld %hd %hhd %zd %jd %td\n' 1 2 3 4 5 6 7; e...
+printf '%ld %lld %hd %hhd %zd %jd %td\n' 1 2 3 4 5 6 7; echo $?
+## skip: dash
+## stdout:
+1 2 3 4 5 6 7
+0
+
+#### printf 59: printf '%Lf\n' 1.5; echo $?
+printf '%Lf\n' 1.5; echo $?
+## skip: dash
+## stdout:
+1.500000
+0
+
+#### printf 60: printf '%i\n' 42 ; echo $?
+printf '%i\n' 42 ; echo $?
+## stdout:
+42
+0
+
+#### printf 61: printf '%.3d|%.0d|%5.3d|\n' 5 0 7
+printf '%.3d|%.0d|%5.3d|\n' 5 0 7
+## stdout:
+005||  007|
+
+#### printf 62: printf '%#x %#X %#o %#.3g\n' 0 0 0 1
+printf '%#x %#X %#o %#.3g\n' 0 0 0 1
+## stdout:
+0 0 0 1.00
+
+#### printf 63: printf '%+5.2f|%+s|% s|%0s|%#s|\n' 1 a b c d
+printf '%+5.2f|%+s|% s|%0s|%#s|\n' 1 a b c d
+## stdout:
++1.00|a|b|c|d|
+
+#### printf 65: printf '%s\n' "a
+printf '%s\n' "a
+b"
+## stdout:
+a
+b
+
+#### printf 66: printf '%d %d\n' 1; echo $?
+printf '%d %d\n' 1; echo $?
+## stdout:
+1 0
+0
+
+#### printf 67: printf '%s' a b c; echo
+printf '%s' a b c; echo
+## stdout:
+abc
+
+#### printf 71: printf '\'; echo " $?"
+printf '\'; echo " $?"
+## stdout:
+\ 0
+
+#### printf 72: printf 'a\'; echo " $?"
+printf 'a\'; echo " $?"
+## stdout:
+a\ 0
+
+#### printf 73: printf '%b' 'a\'; echo " $?"
+printf '%b' 'a\'; echo " $?"
+## stdout:
+a\ 0
+
+#### printf 74: printf '%d\n' 1e3; echo $?
+printf '%d\n' 1e3; echo $?
+## stdout:
+1
+1
+
+#### printf 75: printf '%d\n' 1.5; echo $?
+printf '%d\n' 1.5; echo $?
+## stdout:
+1
+1
+
+#### printf 76: printf '%x\n' -1; echo $?
+printf '%x\n' -1; echo $?
+## stdout:
+ffffffffffffffff
+0
+
+#### printf 77: printf '%o\n' -1; echo $?
+printf '%o\n' -1; echo $?
+## stdout:
+1777777777777777777777
+0
+
+#### printf 78: printf '%d\n' -0; printf '%d\n' +; echo $?
+printf '%d\n' -0; printf '%d\n' +; echo $?
+## stdout:
+0
+0
+1
+
+#### printf 79: printf '%d\n' '  -5'; echo $?
+printf '%d\n' '  -5'; echo $?
+## stdout:
+-5
+0
+
+#### printf 80: printf '%d\n' '+ 5'; echo $?
+printf '%d\n' '+ 5'; echo $?
+## stdout:
+0
+1
+
+#### printf 81: printf '%d\n' '--5'; echo $?
+printf '%d\n' '--5'; echo $?
+## stdout:
+0
+1
+
+#### printf 82: printf '%d\n' '0X1F' '0xg' ; echo $?
+printf '%d\n' '0X1F' '0xg' ; echo $?
+## stdout:
+31
+0
+1
+
+#### printf 83: printf '%e\n' 1e400; echo $?
+printf '%e\n' 1e400; echo $?
+## stdout:
+inf
+1
+
+#### printf 84: printf '%e\n' 1e-400; echo $?
+printf '%e\n' 1e-400; echo $?
+## stdout:
+0.000000e+00
+1
+
+#### printf 85: printf '%g\n' ' 1.5'; echo $?
+printf '%g\n' ' 1.5'; echo $?
+## stdout:
+1.5
+0
+
+#### printf 86: printf '%g\n' '1.5 '; echo $?
+printf '%g\n' '1.5 '; echo $?
+## stdout:
+1.5
+1
+
+#### printf 87: printf '%s\n' -n; printf '%s\n' --; echo $?
+printf '%s\n' -n; printf '%s\n' --; echo $?
+## stdout:
+-n
+--
+0
+
+#### printf 88: printf '%1$s\n' a; echo $?
+printf '%1$s\n' a; echo $?
+## skip: bash
+## stdout:
+2
+
+#### printf 89: printf '%s%n\n' a; echo $?
+printf '%s%n\n' a; echo $?
+## skip: bash
+## stdout:
+a2
+
+#### printf 91: printf '%2147483648d\n' 1; echo $?
+printf '%2147483648d\n' 1; echo $?
+## skip: bash
+## stdout:
+2
+
+#### printf 92: printf '%99999999999d\n' 1; echo $?
+printf '%99999999999d\n' 1; echo $?
+## skip: bash
+## stdout:
+2
+
+#### printf 94: printf '%*d\n' 2147483648 1; echo $?
+printf '%*d\n' 2147483648 1; echo $?
+## skip: dash
+## stdout:
+1
+1
+
+#### printf 95: printf '%*d\n' -2147483649 1; echo $?
+printf '%*d\n' -2147483649 1; echo $?
+## skip: dash
+## stdout:
+1
+1
+
+#### printf 96: printf '%.*d\n' 2147483648 1; echo $?
+printf '%.*d\n' 2147483648 1; echo $?
+## skip: dash
+## stdout:
+1
+1
+
+#### printf 97: printf '%-*d|\n' -5 1; echo $?
+printf '%-*d|\n' -5 1; echo $?
+## stdout:
+1    |
+0
+
+#### printf 98: printf '%0*d|\n' -5 1; echo $?
+printf '%0*d|\n' -5 1; echo $?
+## stdout:
+1    |
+0
+
+#### printf 101: printf '%d\n' "'é"
+printf '%d\n' "'é"
+## stdout:
+195
+
+#### printf 102: printf '%3s|\n' 'é'
+printf '%3s|\n' 'é'
+## stdout:
+ é|
+
+#### printf 103: printf '%s\n' a >&-; echo $?
+printf '%s\n' a >&-; echo $?
+## stdout:
+1
+
+#### printf 104: printf '%d %d %d\n' 1 2 3 4; echo $?
+printf '%d %d %d\n' 1 2 3 4; echo $?
+## stdout:
+1 2 3
+4 0 0
+0
+
+#### printf 106: printf '%s\c%s\n' a b; echo; echo $?
+printf '%s\c%s\n' a b; echo; echo $?
+## stdout:
+a\cb
+
+0
+
+#### printf 108: printf "%d\n" 0777 -0777 00; echo $?
+printf "%d\n" 0777 -0777 00; echo $?
+## stdout:
+511
+-511
+0
+0
+
+#### printf 109: printf "%5%|\n"; echo $?
+printf "%5%|\n"; echo $?
+## skip: bash
+## stdout:
+2
+
+#### printf 110: printf "%-5%|\n"; echo $?
+printf "%-5%|\n"; echo $?
+## skip: bash
+## stdout:
+2
+
+#### printf 111: printf '%#d\n' 5; echo $?
+printf '%#d\n' 5; echo $?
+## stdout:
+5
+0
+
+#### printf 112: printf "%'d\n" 1000000; echo $?
+printf "%'d\n" 1000000; echo $?
+## skip: bash
+## stdout:
+2
+
+#### printf 113: printf '%I d\n' 5; echo $?
+printf '%I d\n' 5; echo $?
+## skip: bash
+## stdout:
+2
+
+#### printf 114: printf '%s %s %s\n' a; echo $?
+printf '%s %s %s\n' a; echo $?
+## stdout:
+a  
+0
+
+#### printf 116: printf '%5.1c|' abc; echo
+printf '%5.1c|' abc; echo
+## stdout:
+    a|
+
+#### printf 117: printf '%.0s|%.s|\n' abc def
+printf '%.0s|%.s|\n' abc def
+## stdout:
+||
+
+#### printf 118: printf '%.f %.e\n' 2.5 2.5
+printf '%.f %.e\n' 2.5 2.5
+## stdout:
+2 2e+00
+
+#### printf 119: printf '%hs\n' a; printf '%lc\n' a; echo $?
+printf '%hs\n' a; printf '%lc\n' a; echo $?
+## skip: dash
+## stdout:
+a
+a
+0
+
+#### printf 120: printf '%vd\n' 1; echo $?
+printf '%vd\n' 1; echo $?
+## skip: bash
+## stdout:
+2
+
+#### read 1: echo 'a b c' | { read x; echo "[$x]"; }
+echo 'a b c' | { read x; echo "[$x]"; }
+## stdout:
+[a b c]
+
+#### read 2: echo '  a b c  ' | { read x; echo "[$x]"; }
+echo '  a b c  ' | { read x; echo "[$x]"; }
+## stdout:
+[a b c]
+
+#### read 3: echo 'a b c' | { read x y; echo "[$x][$y]"; }
+echo 'a b c' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b c]
+
+#### read 4: echo 'a b c' | { read x y z w; echo "[$x][$y][$z][$w]"; }
+echo 'a b c' | { read x y z w; echo "[$x][$y][$z][$w]"; }
+## stdout:
+[a][b][c][]
+
+#### read 5: echo 'a   b   c   ' | { read x y; echo "[$x][$y]"; }
+echo 'a   b   c   ' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b   c]
+
+#### read 6: echo 'a:b:c' | { IFS=: read x y; echo "[$x][$y]"; }
+echo 'a:b:c' | { IFS=: read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b:c]
+
+#### read 7: echo 'a:b:c:' | { IFS=: read x y; echo "[$x][$y]"; }
+echo 'a:b:c:' | { IFS=: read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b:c:]
+
+#### read 8: echo 'a:b:' | { IFS=: read x y; echo "[$x][$y]"; }
+echo 'a:b:' | { IFS=: read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b]
+
+#### read 9: echo 'a:b::' | { IFS=: read x y; echo "[$x][$y]"; }
+echo 'a:b::' | { IFS=: read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b::]
+
+#### read 10: echo 'a::b' | { IFS=: read x y z; echo "[$x][$y][$z]"; }
+echo 'a::b' | { IFS=: read x y z; echo "[$x][$y][$z]"; }
+## stdout:
+[a][][b]
+
+#### read 11: echo ':a:b' | { IFS=: read x y z; echo "[$x][$y][$z]"; }
+echo ':a:b' | { IFS=: read x y z; echo "[$x][$y][$z]"; }
+## stdout:
+[][a][b]
+
+#### read 12: echo 'a:' | { IFS=: read x; echo "[$x]"; }
+echo 'a:' | { IFS=: read x; echo "[$x]"; }
+## stdout:
+[a]
+
+#### read 13: echo 'a::' | { IFS=: read x; echo "[$x]"; }
+echo 'a::' | { IFS=: read x; echo "[$x]"; }
+## stdout:
+[a::]
+
+#### read 14: echo ':' | { IFS=: read x; echo "[$x]"; }
+echo ':' | { IFS=: read x; echo "[$x]"; }
+## stdout:
+[]
+
+#### read 15: echo '::' | { IFS=: read x; echo "[$x]"; }
+echo '::' | { IFS=: read x; echo "[$x]"; }
+## stdout:
+[::]
+
+#### read 16: echo 'a : b : c' | { IFS=' :' read x y; echo "[$x][$y]"; }
+echo 'a : b : c' | { IFS=' :' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b : c]
+
+#### read 17: echo 'a : b : ' | { IFS=' :' read x y; echo "[$x][$y]"; }
+echo 'a : b : ' | { IFS=' :' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b]
+
+#### read 18: echo ' a : b :: ' | { IFS=' :' read x y; echo "[$x][$y]"; }
+echo ' a : b :: ' | { IFS=' :' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b ::]
+
+#### read 19: echo 'a b' | { IFS= read x y; echo "[$x][$y]"; }
+echo 'a b' | { IFS= read x y; echo "[$x][$y]"; }
+## stdout:
+[a b][]
+
+#### read 20: echo '  a b  ' | { IFS= read x; echo "[$x]"; }
+echo '  a b  ' | { IFS= read x; echo "[$x]"; }
+## stdout:
+[  a b  ]
+
+#### read 21: echo 'a\ b c' | { read x y; echo "[$x][$y]"; }
+echo 'a\ b c' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[a b][c]
+
+#### read 22: echo 'a\ b c' | { read -r x y; echo "[$x][$y]"; }
+echo 'a\ b c' | { read -r x y; echo "[$x][$y]"; }
+## stdout:
+[a\][b c]
+
+#### read 23: printf 'a\\\nb c\n' | { read x y; echo "[$x][$y]"; }
+printf 'a\\\nb c\n' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[ab][c]
+
+#### read 24: printf 'a\\\nb c\n' | { read -r x y; echo "[$x][$y]"; rea...
+printf 'a\\\nb c\n' | { read -r x y; echo "[$x][$y]"; read z; echo "[$z]"; }
+## stdout:
+[a\][]
+[b c]
+
+#### read 25: printf 'abc' | { read x; echo "$? [$x]"; }
+printf 'abc' | { read x; echo "$? [$x]"; }
+## stdout:
+1 [abc]
+
+#### read 26: printf '' | { read x; echo "$? [$x]"; }
+printf '' | { read x; echo "$? [$x]"; }
+## stdout:
+1 []
+
+#### read 27: printf 'abc\\' | { read x; echo "$? [$x]"; }
+printf 'abc\\' | { read x; echo "$? [$x]"; }
+## stdout:
+1 [abc]
+
+#### read 29: printf 'l1\nl2\nl3\n' | { read x; read y; cat; echo "[$x]...
+printf 'l1\nl2\nl3\n' | { read x; read y; cat; echo "[$x][$y]"; }
+## stdout:
+l3
+[l1][l2]
+
+#### read 30: printf 'l1\nl2\nl3\n' > f; { read x; read y; cat; echo "[...
+printf 'l1\nl2\nl3\n' > f; { read x; read y; cat; echo "[$x][$y]"; } < f
+## stdout:
+l3
+[l1][l2]
+
+#### read 31: printf 'l1\nl2\nl3\n' > f; { read x; head -1; read y; ech...
+printf 'l1\nl2\nl3\n' > f; { read x; head -1; read y; echo "[$x][$y]"; } < f
+## stdout:
+l2
+[l1][l3]
+
+#### read 34: printf 'x y\n' | { read; echo "[$REPLY]"; }
+printf 'x y\n' | { read; echo "[$REPLY]"; }
+## skip: dash
+## stdout:
+[x y]
+
+#### read 35: printf '  x y  \n' | { read; echo "[$REPLY]"; }
+printf '  x y  \n' | { read; echo "[$REPLY]"; }
+## skip: dash
+## stdout:
+[  x y  ]
+
+#### read 36: printf 'x\n' | { read 1a; echo $?; }
+printf 'x\n' | { read 1a; echo $?; }
+## skip: dash
+## stdout:
+1
+
+#### read 37: printf 'x\n' | { read a-b; echo $?; }
+printf 'x\n' | { read a-b; echo $?; }
+## skip: dash
+## stdout:
+1
+
+#### read 38: printf 'x\n' | { readonly r; read r; echo $?; }; echo after
+printf 'x\n' | { readonly r; read r; echo $?; }; echo after
+## skip: dash
+## stdout:
+1
+after
+
+#### read 40: read x < /nonexistent; echo $?
+read x < /nonexistent; echo $?
+## skip: dash
+## stdout:
+1
+
+#### read 41: read x <&-; echo $?
+read x <&-; echo $?
+## stdout:
+1
+
+#### read 42: read -z x; echo $?
+read -z x; echo $?
+## stdout:
+2
+
+#### read 43: echo abc | { read -r -- x; echo "[$x]"; }
+echo abc | { read -r -- x; echo "[$x]"; }
+## stdout:
+[abc]
+
+#### read 44: echo abc | { read -- -r; echo "$?"; }
+echo abc | { read -- -r; echo "$?"; }
+## skip: dash
+## stdout:
+1
+
+#### read 45: echo 'a b' | { read -rr x; echo "[$x]"; }
+echo 'a b' | { read -rr x; echo "[$x]"; }
+## stdout:
+[a b]
+
+#### read 46: echo 'a,b,c' | { read -d , x; echo "[$x]"; }
+echo 'a,b,c' | { read -d , x; echo "[$x]"; }
+## skip: dash
+## stdout:
+[a]
+
+#### read 49: echo 'a b c' | { read -u; echo "$?"; }
+echo 'a b c' | { read -u; echo "$?"; }
+## stdout:
+2
+
+#### read 50: echo 'a b c' | { read -p; echo "$?"; }
+echo 'a b c' | { read -p; echo "$?"; }
+## stdout:
+2
+
+#### read 51: echo 'a b c' | { read -p prompt x; echo "$? [$x]"; }
+echo 'a b c' | { read -p prompt x; echo "$? [$x]"; }
+## stdout:
+0 [a b c]
+
+#### read 53: echo 'a b c' > f; exec 3<f; read x y <&3; echo "[$x][$y]"
+echo 'a b c' > f; exec 3<f; read x y <&3; echo "[$x][$y]"
+## stdout:
+[a][b c]
+
+#### read 54: echo "a	b	c" | { IFS='	' read x y; echo "[$x][$y]"; }
+echo "a	b	c" | { IFS='	' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b	c]
+
+#### read 55: echo "a		b" | { IFS='	' read x y z; echo "[$x][$y][$z]"; }
+echo "a		b" | { IFS='	' read x y z; echo "[$x][$y][$z]"; }
+## stdout:
+[a][b][]
+
+#### read 56: echo "a b" | { IFS=x read x y; echo "[$x][$y]"; }
+echo "a b" | { IFS=x read x y; echo "[$x][$y]"; }
+## stdout:
+[a b][]
+
+#### read 57: echo 'a\:b:c' | { IFS=: read x y; echo "[$x][$y]"; }
+echo 'a\:b:c' | { IFS=: read x y; echo "[$x][$y]"; }
+## stdout:
+[a:b][c]
+
+#### read 58: echo 'a b\ ' | { read x y; echo "[$x][$y]"; }
+echo 'a b\ ' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b ]
+
+#### read 60: echo '\ a b' | { read x y; echo "[$x][$y]"; }
+echo '\ a b' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[ a][b]
+
+#### read 61: echo 'a b c d' | { read x y; echo "[$x][$y]"; }
+echo 'a b c d' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b c d]
+
+#### read 62: echo 'a  b  c  d  ' | { read x y; echo "[$x][$y]"; }
+echo 'a  b  c  d  ' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b  c  d]
+
+#### read 63: echo 'a:b:c:d' | { IFS=: read x y; echo "[$x][$y]"; }
+echo 'a:b:c:d' | { IFS=: read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b:c:d]
+
+#### read 64: echo 'a: b :c' | { IFS=: read x y z; echo "[$x][$y][$z]"; }
+echo 'a: b :c' | { IFS=: read x y z; echo "[$x][$y][$z]"; }
+## stdout:
+[a][ b ][c]
+
+#### read 65: echo 'a:b' | { IFS=: read x y z; echo "[$x][$y][$z]"; }
+echo 'a:b' | { IFS=: read x y z; echo "[$x][$y][$z]"; }
+## stdout:
+[a][b][]
+
+#### read 66: z=old; echo 'a' | { read x z; echo "[$x][$z]"; }
+z=old; echo 'a' | { read x z; echo "[$x][$z]"; }
+## stdout:
+[a][]
+
+#### read 67: echo 'x' | { x=1 read x; echo "[$x]"; }
+echo 'x' | { x=1 read x; echo "[$x]"; }
+## stdout:
+[]
+
+#### read 68: unset IFS; echo ' a  b ' | { read x y; echo "[$x][$y]"; }
+unset IFS; echo ' a  b ' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b]
+
+#### read 69: echo 'a b' | { IFS=' ' read x y z; echo "[$x][$y][$z]"; }
+echo 'a b' | { IFS=' ' read x y z; echo "[$x][$y][$z]"; }
+## stdout:
+[a][b][]
+
+#### read 70: printf 'a b\n' | { IFS='
+printf 'a b\n' | { IFS='
+' read x y; echo "[$x][$y]"; }
+## stdout:
+[a b][]
+
+#### read 71: printf '\\\n' | { read x; echo "$? [$x]"; }
+printf '\\\n' | { read x; echo "$? [$x]"; }
+## stdout:
+1 []
+
+#### read 72: printf '\\\nabc\n' | { read x; echo "$? [$x]"; }
+printf '\\\nabc\n' | { read x; echo "$? [$x]"; }
+## stdout:
+0 [abc]
+
+#### read 73: printf 'ab\\\n' | { read x; echo "$? [$x]"; }
+printf 'ab\\\n' | { read x; echo "$? [$x]"; }
+## stdout:
+1 [ab]
+
+#### read 74: printf 'a\\b\n' | { read x; echo "$? [$x]"; }
+printf 'a\\b\n' | { read x; echo "$? [$x]"; }
+## stdout:
+0 [ab]
+
+#### read 76: echo 'a b:c' | { IFS=': ' read x y z; echo "[$x][$y][$z]"; }
+echo 'a b:c' | { IFS=': ' read x y z; echo "[$x][$y][$z]"; }
+## stdout:
+[a][b][c]
+
+#### read 77: echo 'a :: b' | { IFS=': ' read x y z; echo "[$x][$y][$z]...
+echo 'a :: b' | { IFS=': ' read x y z; echo "[$x][$y][$z]"; }
+## stdout:
+[a][][b]
+
+#### read 78: echo 'a : : b' | { IFS=': ' read x y; echo "[$x][$y]"; }
+echo 'a : : b' | { IFS=': ' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][: b]
+
+#### read 79: echo ' : a' | { IFS=': ' read x y; echo "[$x][$y]"; }
+echo ' : a' | { IFS=': ' read x y; echo "[$x][$y]"; }
+## stdout:
+[][a]
+
+#### read 80: echo 'a:b:c: ' | { IFS=': ' read x y; echo "[$x][$y]"; }
+echo 'a:b:c: ' | { IFS=': ' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b:c:]
+
+#### read 81: echo 'a:b:c :' | { IFS=': ' read x y; echo "[$x][$y]"; }
+echo 'a:b:c :' | { IFS=': ' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b:c :]
+
+#### read 82: echo 'a b c:' | { IFS=': ' read x y; echo "[$x][$y]"; }
+echo 'a b c:' | { IFS=': ' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b c:]
+
+#### read 83: echo 'a:b c ' | { IFS=': ' read x y; echo "[$x][$y]"; }
+echo 'a:b c ' | { IFS=': ' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b c]
+
+#### read 84: echo 'a b:' | { IFS=': ' read x y z; echo "[$x][$y][$z]"; }
+echo 'a b:' | { IFS=': ' read x y z; echo "[$x][$y][$z]"; }
+## stdout:
+[a][b][]
+
+#### read 85: echo 'a:b\:' | { IFS=':' read x y; echo "[$x][$y]"; }
+echo 'a:b\:' | { IFS=':' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b:]
+
+#### read 86: echo 'é ü' | { read x y; echo "[$x][$y]"; }
+echo 'é ü' | { read x y; echo "[$x][$y]"; }
+## stdout:
+[é][ü]
+
+#### read 88: i=0; printf 'a\nb\nc' | { while read l; do i=$((i+1)); do...
+i=0; printf 'a\nb\nc' | { while read l; do i=$((i+1)); done; echo "$i [$l]"; }
+## stdout:
+2 [c]
+
+#### read 89: i=0; printf 'a\nb\nc' | { while read l || [ -n "$l" ]; do...
+i=0; printf 'a\nb\nc' | { while read l || [ -n "$l" ]; do i=$((i+1)); done; echo "$i"; }
+## stdout:
+3
+
+#### read 90: read x <<E
+read x <<E
+  hello  world  
+E
+echo "[$x]"
+## stdout:
+[hello  world]
+
+#### read 91: read a b <<E
+read a b <<E
+1 2 3
+E
+echo "$a|$b"
+## stdout:
+1|2 3
+
+#### read 92: while IFS= read -r line; do printf '[%s]\n' "$line"; done...
+while IFS= read -r line; do printf '[%s]\n' "$line"; done <<'E'
+ a\b 
+  c
+E
+## stdout:
+[ a\b ]
+[  c]
+
+#### read 93: echo x | read -r; echo $?
+echo x | read -r; echo $?
+## skip: dash
+## stdout:
+0
+
+#### read 94: echo x | { read -x y; echo $?; }
+echo x | { read -x y; echo $?; }
+## stdout:
+2
+
+#### read 95: echo 'a b' | { read x y z; echo "${z-unset}|${z+set}"; }
+echo 'a b' | { read x y z; echo "${z-unset}|${z+set}"; }
+## stdout:
+|set
+
+#### read 96: echo 'a b' | { read -r x x; echo "[$x]"; }
+echo 'a b' | { read -r x x; echo "[$x]"; }
+## stdout:
+[b]
+
+#### read 97: echo | { read x y; echo "$? [$x][$y]"; }
+echo | { read x y; echo "$? [$x][$y]"; }
+## stdout:
+0 [][]
+
+#### read 98: read ''; echo $?
+read ''; echo $?
+## skip: dash
+## stdout:
+1
+
+#### read 99: echo a | { read 'x y'; echo $?; }
+echo a | { read 'x y'; echo $?; }
+## skip: dash
+## stdout:
+1
+
+#### read 100: printf 'a\\\n' | { read x; echo "$? [$x]"; }
+printf 'a\\\n' | { read x; echo "$? [$x]"; }
+## stdout:
+1 [a]
+
+#### read 101: printf 'ab cd\n' | { IFS=b read x y; echo "[$x][$y]"; }
+printf 'ab cd\n' | { IFS=b read x y; echo "[$x][$y]"; }
+## stdout:
+[a][ cd]
+
+#### read 102: printf '1 2 3\n4 5 6\n' | while read a b; do echo "$b-$a"...
+printf '1 2 3\n4 5 6\n' | while read a b; do echo "$b-$a"; done
+## stdout:
+2 3-1
+5 6-4
+
+#### read 104: printf 'ab' | { read -d b x; echo "$? [$x]"; }
+printf 'ab' | { read -d b x; echo "$? [$x]"; }
+## skip: dash
+## stdout:
+0 [a]
+
+#### read 105: printf 'a\0b\0' | { read -d '' x; echo "$? [$x]"; read -d...
+printf 'a\0b\0' | { read -d '' x; echo "$? [$x]"; read -d '' y; echo "$? [$y]"; }
+## skip: dash
+## stdout:
+0 [a]
+0 [b]
+
+#### read 106: echo abc | { read -ru0 x; echo "[$x]"; }
+echo abc | { read -ru0 x; echo "[$x]"; }
+## skip: dash
+## stdout:
+[abc]
+
+#### read 107: echo abc | { read -u0 -r x; echo "[$x]"; }
+echo abc | { read -u0 -r x; echo "[$x]"; }
+## skip: dash
+## stdout:
+[abc]
+
+#### read 111: echo abc | { read -d; echo "$?"; }
+echo abc | { read -d; echo "$?"; }
+## stdout:
+2
+
+#### read 112: echo 'a b' | { set -u; read x y z; echo "[$z]"; }
+echo 'a b' | { set -u; read x y z; echo "[$z]"; }
+## stdout:
+[]
+
+#### read 113: printf '%s\n' "a 'b c' d" | { read x y; echo "[$x][$y]"; }
+printf '%s\n' "a 'b c' d" | { read x y; echo "[$x][$y]"; }
+## stdout:
+[a]['b c' d]
+
+#### read 114: printf 'x y\n' | { export x; read x y; env | grep '^[xy]=...
+printf 'x y\n' | { export x; read x y; env | grep '^[xy]='; }
+## stdout:
+x=x
+
+#### read 115: printf 'x y\n' | { set -a; read x y; env | grep '^[xy]='; }
+printf 'x y\n' | { set -a; read x y; env | grep '^[xy]='; }
+## skip: bash
+## stdout:
+x=x
+y=y
+
+#### rob 8: exec 3</dev/null; read -u3 x; echo $?
+exec 3</dev/null; read -u3 x; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 9: echo abc | read -d '\' x; echo $?
+echo abc | read -d '\' x; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 11: printf 'a\\' | { read -d '' x; echo "$? [$x]"; }
+printf 'a\\' | { read -d '' x; echo "$? [$x]"; }
+## skip: dash
+## stdout:
+1 [a]
+
+#### rob 12: set -- "$(printf '\303')"; getopts a o; echo $?
+set -- "$(printf '\303')"; getopts a o; echo $?
+## stdout:
+1
+
+#### rob 14: cd "$(printf '\377')"; echo $?
+cd "$(printf '\377')"; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 15: cd -"$(printf '\303\251')"; echo $?
+cd -"$(printf '\303\251')"; echo $?
+## stdout:
+2
+
+#### rob 16: pwd -"$(printf '\303\251')"; echo $?
+pwd -"$(printf '\303\251')"; echo $?
+## stdout:
+2
+
+#### rob 17: kill -"$(printf '\303\251')" 1; echo $?
+kill -"$(printf '\303\251')" 1; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 18: kill -s "$(printf '\303\251')" 1; echo $?
+kill -s "$(printf '\303\251')" 1; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 20: set -"$(printf '\303\251')"; echo $?
+set -"$(printf '\303\251')"; echo $?
+## status: 2
+
+#### rob 21: set +"$(printf '\303\251')"; echo $?
+set +"$(printf '\303\251')"; echo $?
+## status: 2
+
+#### rob 22: set -o "$(printf '\303\251')"; echo $?
+set -o "$(printf '\303\251')"; echo $?
+## status: 2
+
+#### rob 28: export "$(printf '\303\251')=1"; echo $?
+export "$(printf '\303\251')=1"; echo $?
+## skip: dash
+## status: 1
+
+#### rob 29: export "$(printf 'a\303\251')=1"; echo $?
+export "$(printf 'a\303\251')=1"; echo $?
+## skip: dash
+## status: 1
+
+#### rob 30: readonly "$(printf '\303\251')"; echo $?
+readonly "$(printf '\303\251')"; echo $?
+## skip: dash
+## status: 1
+
+#### rob 32: unset -"$(printf '\303\251')"; echo $?
+unset -"$(printf '\303\251')"; echo $?
+## status: 2
+
+#### rob 33: alias "$(printf '\303\251')=echo hi"; alias
+alias "$(printf '\303\251')=echo hi"; alias
+## stdout:
+é='echo hi'
+
+#### rob 34: unalias -"$(printf '\303\251')"; echo $?
+unalias -"$(printf '\303\251')"; echo $?
+## stdout:
+2
+
+#### rob 35: read "$(printf '\303\251')"; echo $?
+read "$(printf '\303\251')"; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 36: read -"$(printf '\303\251')" x; echo $?
+read -"$(printf '\303\251')" x; echo $?
+## stdout:
+2
+
+#### rob 37: read -"p$(printf '\303\251')" x </dev/null; echo $?
+read -"p$(printf '\303\251')" x </dev/null; echo $?
+## stdout:
+1
+
+#### rob 38: read -"d$(printf '\303\251')" x </dev/null; echo $?
+read -"d$(printf '\303\251')" x </dev/null; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 39: read -"u$(printf '\303\251')" x </dev/null; echo $?
+read -"u$(printf '\303\251')" x </dev/null; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 40: printf "$(printf '%%\303\251')"; echo $?
+printf "$(printf '%%\303\251')"; echo $?
+## skip: bash
+## stdout:
+2
+
+#### rob 41: printf "$(printf '%%5\303\251')"; echo $?
+printf "$(printf '%%5\303\251')"; echo $?
+## skip: bash
+## stdout:
+2
+
+#### rob 42: printf -"$(printf '\303\251')"; echo $?
+printf -"$(printf '\303\251')"; echo $?
+## stdout:
+2
+
+#### rob 43: printf '%d\n' "$(printf '\303\251')"; echo $?
+printf '%d\n' "$(printf '\303\251')"; echo $?
+## stdout:
+0
+1
+
+#### rob 44: printf '%d\n' "$(printf '1\303\251')"; echo $?
+printf '%d\n' "$(printf '1\303\251')"; echo $?
+## stdout:
+1
+1
+
+#### rob 45: printf '%d\n' "$(printf -- '-\303\251')"; echo $?
+printf '%d\n' "$(printf -- '-\303\251')"; echo $?
+## stdout:
+0
+1
+
+#### rob 46: printf '%d\n' "$(printf -- '0x\303\251')"; echo $?
+printf '%d\n' "$(printf -- '0x\303\251')"; echo $?
+## stdout:
+0
+1
+
+#### rob 47: printf '%d\n' "$(printf -- '0\303\251')"; echo $?
+printf '%d\n' "$(printf -- '0\303\251')"; echo $?
+## stdout:
+0
+1
+
+#### rob 48: printf '%f\n' "$(printf '\303\251')"; echo $?
+printf '%f\n' "$(printf '\303\251')"; echo $?
+## stdout:
+0.000000
+1
+
+#### rob 49: printf '%f\n' "$(printf '1\303\251')"; echo $?
+printf '%f\n' "$(printf '1\303\251')"; echo $?
+## stdout:
+1.000000
+1
+
+#### rob 50: printf '%*d\n' "$(printf '\303\251')" 1; echo $?
+printf '%*d\n' "$(printf '\303\251')" 1; echo $?
+## stdout:
+1
+1
+
+#### rob 55: test "$(printf '\303\251')" -eq 1; echo $?
+test "$(printf '\303\251')" -eq 1; echo $?
+## stdout:
+2
+
+#### rob 56: test -t "$(printf '\303\251')"; echo $?
+test -t "$(printf '\303\251')"; echo $?
+## stdout:
+2
+
+#### rob 57: test -"$(printf '\303\251')" x; echo $?
+test -"$(printf '\303\251')" x; echo $?
+## stdout:
+2
+
+#### rob 58: test x -"$(printf '\303\251')" y; echo $?
+test x -"$(printf '\303\251')" y; echo $?
+## stdout:
+2
+
+#### rob 59: [ "$(printf '\303\251')" ]; echo $?
+[ "$(printf '\303\251')" ]; echo $?
+## stdout:
+0
+
+#### rob 60: trap 'echo x' "$(printf '\303\251')"; echo $?
+trap 'echo x' "$(printf '\303\251')"; echo $?
+## stdout:
+1
+
+#### rob 61: trap -"$(printf '\303\251')"; echo $?
+trap -"$(printf '\303\251')"; echo $?
+## status: 2
+
+#### rob 65: command -v "$(printf '\303\251')"; echo $?
+command -v "$(printf '\303\251')"; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 73: shift "$(printf '\303\251')"; echo $?
+shift "$(printf '\303\251')"; echo $?
+## status: 2
+
+#### rob 74: exit "$(printf '\303\251')"
+exit "$(printf '\303\251')"
+## status: 2
+
+#### rob 75: f() { return "$(printf '\303\251')"; }; f; echo $?
+f() { return "$(printf '\303\251')"; }; f; echo $?
+## status: 2
+
+#### rob 76: for i in 1; do break "$(printf '\303\251')"; done; echo $?
+for i in 1; do break "$(printf '\303\251')"; done; echo $?
+## status: 2
+
+#### rob 77: f() { local "$(printf '\303\251')=1"; }; f; echo $?
+f() { local "$(printf '\303\251')=1"; }; f; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 81: getopts a "$(printf '\303\251')" -a; echo "$?"
+getopts a "$(printf '\303\251')" -a; echo "$?"
+## skip: dash
+## stdout:
+1
+
+#### rob 82: . "$(printf '\303\251')"; echo $?
+. "$(printf '\303\251')"; echo $?
+## skip: dash
+## status: 1
+
+#### rob 84: exec "$(printf '\303\251')"; echo $?
+exec "$(printf '\303\251')"; echo $?
+## status: 127
+
+#### rob 85: builtin "$(printf '\303\251')"; echo $?
+builtin "$(printf '\303\251')"; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 86: builtin; echo $?; builtin echo hi; builtin nosuch; echo $...
+builtin; echo $?; builtin echo hi; builtin nosuch; echo $?; builtin builtin echo x; echo $?
+## skip: dash
+## stdout:
+0
+hi
+1
+x
+0
+
+#### rob 87: cd /; cd "$(printf '%01100d' 0)"; echo $?
+cd /; cd "$(printf '%01100d' 0)"; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 88: cd "$(printf '%05000d' 0)"; echo $?
+cd "$(printf '%05000d' 0)"; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 90: test -e "$(printf '%05000d' 0)"; echo $?
+test -e "$(printf '%05000d' 0)"; echo $?
+## stdout:
+1
+
+#### rob 91: command -v "$(printf '%05000d' 0)"; echo $?
+command -v "$(printf '%05000d' 0)"; echo $?
+## skip: dash
+## stdout:
+1
+
+#### rob 92: . "$(printf '%05000d' 0)"; echo $?
+. "$(printf '%05000d' 0)"; echo $?
+## skip: dash
+## status: 1
+
+#### rob 101: read x <<E
+read x <<E
+$(printf '%0200000d' 0)
+E
+echo ${#x}
+## stdout:
+200000
+
+#### test 1: test; echo $?
+test; echo $?
+## stdout:
+1
+
+#### test 2: [ ]; echo $?
+[ ]; echo $?
+## stdout:
+1
+
+#### test 3: [; echo $?
+[; echo $?
+## stdout:
+2
+
+#### test 4: [ a; echo $?
+[ a; echo $?
+## stdout:
+2
+
+#### test 5: test ''; echo $?; test a; echo $?; test -n; echo $?; test...
+test ''; echo $?; test a; echo $?; test -n; echo $?; test !; echo $?; test -f; echo $?
+## stdout:
+1
+0
+0
+0
+0
+
+#### test 6: test ! ''; echo $?; test ! a; echo $?; test -n ''; echo $...
+test ! ''; echo $?; test ! a; echo $?; test -n ''; echo $?; test -z ''; echo $?
+## stdout:
+0
+1
+1
+0
+
+#### test 7: test a b; echo $?
+test a b; echo $?
+## stdout:
+2
+
+#### test 8: test -q a; echo $?
+test -q a; echo $?
+## stdout:
+2
+
+#### test 9: test a = a; echo $?; test a != a; echo $?; test a = b; ec...
+test a = a; echo $?; test a != a; echo $?; test a = b; echo $?
+## stdout:
+0
+1
+1
+
+#### test 10: test ! = !; echo $?; test -n = -n; echo $?; test '(' = ')...
+test ! = !; echo $?; test -n = -n; echo $?; test '(' = ')'; echo $?; test = = =; echo $?
+## stdout:
+0
+0
+1
+0
+
+#### test 11: test ! -n a; echo $?; test ! -z a; echo $?; test ! ! a; e...
+test ! -n a; echo $?; test ! -z a; echo $?; test ! ! a; echo $?
+## stdout:
+1
+0
+0
+
+#### test 12: test '(' a ')'; echo $?; test '(' '' ')'; echo $?
+test '(' a ')'; echo $?; test '(' '' ')'; echo $?
+## stdout:
+0
+1
+
+#### test 13: test a b c; echo $?
+test a b c; echo $?
+## stdout:
+2
+
+#### test 14: test a -a b; echo $?; test a -a ''; echo $?; test '' -o b...
+test a -a b; echo $?; test a -a ''; echo $?; test '' -o b; echo $?; test '' -o ''; echo $?
+## stdout:
+0
+1
+0
+1
+
+#### test 15: test ! -a a; echo $?; test ! -o ''; echo $?
+test ! -a a; echo $?; test ! -o ''; echo $?
+## skip: dash
+## stdout:
+0
+0
+
+#### test 16: test -f -a -d; echo $?
+test -f -a -d; echo $?
+## skip: dash
+## stdout:
+0
+
+#### test 17: test ! a = b; echo $?; test ! a = a; echo $?
+test ! a = b; echo $?; test ! a = a; echo $?
+## stdout:
+0
+1
+
+#### test 18: test '(' -n a ')'; echo $?; test '(' ! a ')'; echo $?
+test '(' -n a ')'; echo $?; test '(' ! a ')'; echo $?
+## stdout:
+0
+1
+
+#### test 19: test ! '(' a ')'; echo $?
+test ! '(' a ')'; echo $?
+## stdout:
+1
+
+#### test 20: test a = a -a b = b; echo $?; test a = a -a b = c; echo $?
+test a = a -a b = b; echo $?; test a = a -a b = c; echo $?
+## stdout:
+0
+1
+
+#### test 21: test a = b -o b = b; echo $?
+test a = b -o b = b; echo $?
+## stdout:
+0
+
+#### test 22: test '(' a = a ')' -a '(' b = b ')'; echo $?
+test '(' a = a ')' -a '(' b = b ')'; echo $?
+## stdout:
+0
+
+#### test 23: test ! '(' a = b ')' ; echo $?
+test ! '(' a = b ')' ; echo $?
+## stdout:
+0
+
+#### test 24: test ! a = b -a c = c; echo $?
+test ! a = b -a c = c; echo $?
+## stdout:
+0
+
+#### test 25: test -n a -a -n b; echo $?; test -n a -a -n ''; echo $?
+test -n a -a -n b; echo $?; test -n a -a -n ''; echo $?
+## stdout:
+0
+1
+
+#### test 26: test a -a b -a c; echo $?; test a -o b -a ''; echo $?
+test a -a b -a c; echo $?; test a -o b -a ''; echo $?
+## stdout:
+0
+0
+
+#### test 27: test 1 -eq 1; echo $?; test 1 -eq 2; echo $?; test 1 -ne ...
+test 1 -eq 1; echo $?; test 1 -eq 2; echo $?; test 1 -ne 2; echo $?; test 1 -lt 2; echo $?; test 2 -le 2; echo $?; test 3 -gt 2; echo $?; test 2 -ge 3; echo $?
+## stdout:
+0
+1
+0
+0
+0
+0
+1
+
+#### test 28: test ' 1' -eq '1 '; echo $?
+test ' 1' -eq '1 '; echo $?
+## stdout:
+0
+
+#### test 29: test +1 -eq 1; echo $?; test -1 -lt 0; echo $?; test -0 -...
+test +1 -eq 1; echo $?; test -1 -lt 0; echo $?; test -0 -eq 0; echo $?
+## stdout:
+0
+0
+0
+
+#### test 30: test 1 -eq x; echo $?
+test 1 -eq x; echo $?
+## stdout:
+2
+
+#### test 31: test '' -eq 0; echo $?
+test '' -eq 0; echo $?
+## stdout:
+2
+
+#### test 32: test 1 -eq 1x; echo $?
+test 1 -eq 1x; echo $?
+## stdout:
+2
+
+#### test 33: test 0x10 -eq 16; echo $?
+test 0x10 -eq 16; echo $?
+## stdout:
+2
+
+#### test 34: test 010 -eq 10; echo $?
+test 010 -eq 10; echo $?
+## stdout:
+0
+
+#### test 35: test 9223372036854775807 -eq 9223372036854775807; echo $?
+test 9223372036854775807 -eq 9223372036854775807; echo $?
+## stdout:
+0
+
+#### test 36: test 9223372036854775808 -eq 9223372036854775808; echo $?
+test 9223372036854775808 -eq 9223372036854775808; echo $?
+## stdout:
+2
+
+#### test 37: test 99999999999999999999 -gt 1; echo $?
+test 99999999999999999999 -gt 1; echo $?
+## stdout:
+2
+
+#### test 38: test -9223372036854775808 -lt 0; echo $?
+test -9223372036854775808 -lt 0; echo $?
+## stdout:
+0
+
+#### test 39: test 1.0 -eq 1; echo $?
+test 1.0 -eq 1; echo $?
+## stdout:
+2
+
+#### test 40: test '1 2' -eq 1; echo $?
+test '1 2' -eq 1; echo $?
+## stdout:
+2
+
+#### test 41: test -- -eq 1; echo $?
+test -- -eq 1; echo $?
+## stdout:
+2
+
+#### test 42: test - -eq 0; echo $?
+test - -eq 0; echo $?
+## stdout:
+2
+
+#### test 43: test + -eq 0; echo $?
+test + -eq 0; echo $?
+## stdout:
+2
+
+#### test 44: test "	1" -eq 1; echo $?
+test "	1" -eq 1; echo $?
+## stdout:
+0
+
+#### test 45: touch f; mkdir d; ln -s f l; ln -s nowhere dang; test -e ...
+touch f; mkdir d; ln -s f l; ln -s nowhere dang; test -e f; echo $?; test -f f; echo $?; test -d d; echo $?; test -f d; echo $?; test -h l; echo $?; test -L l; echo $?; test -f l; echo $?; test -e dang; echo $?; test -L dang; echo $?; test -h f; echo $?
+## stdout:
+0
+0
+0
+1
+0
+0
+0
+1
+0
+1
+
+#### test 46: touch f; test -s f; echo $?; echo x > f; test -s f; echo ...
+touch f; test -s f; echo $?; echo x > f; test -s f; echo $?; test -s nofile; echo $?
+## stdout:
+1
+0
+1
+
+#### test 47: touch f; chmod 000 f; test -r f; echo $?; test -w f; echo...
+touch f; chmod 000 f; test -r f; echo $?; test -w f; echo $?; test -x f; echo $?; chmod 755 f; test -r f; echo $?; test -w f; echo $?; test -x f; echo $?
+## stdout:
+1
+1
+1
+0
+0
+0
+
+#### test 48: mkdir d; test -x d; echo $?; test -x /; echo $?; test -x ...
+mkdir d; test -x d; echo $?; test -x /; echo $?; test -x ''; echo $?; test -e ''; echo $?; test -d ''; echo $?
+## stdout:
+0
+0
+1
+1
+1
+
+#### test 49: test -p /dev/null; echo $?; test -c /dev/null; echo $?; t...
+test -p /dev/null; echo $?; test -c /dev/null; echo $?; test -b /dev/null; echo $?; test -S /dev/null; echo $?
+## stdout:
+1
+0
+1
+1
+
+#### test 50: mkfifo p; test -p p; echo $?; test -f p; echo $?
+mkfifo p; test -p p; echo $?; test -f p; echo $?
+## stdout:
+0
+1
+
+#### test 52: test -t 0; echo $?; test -t 99; echo $?; test -t; echo $?
+test -t 0; echo $?; test -t 99; echo $?; test -t; echo $?
+## stdout:
+1
+1
+0
+
+#### test 53: test -t x; echo $?
+test -t x; echo $?
+## stdout:
+2
+
+#### test 54: test -t ''; echo $?
+test -t ''; echo $?
+## stdout:
+2
+
+#### test 55: test -t 99999999999; echo $?
+test -t 99999999999; echo $?
+## stdout:
+1
+
+#### test 56: test -t -1; echo $?
+test -t -1; echo $?
+## stdout:
+1
+
+#### test 58: touch a; test a -nt nofile; echo $?; test nofile -nt a; e...
+touch a; test a -nt nofile; echo $?; test nofile -nt a; echo $?; test a -ot nofile; echo $?; test nofile -ot a; echo $?; test no1 -nt no2; echo $?
+## skip: dash
+## stdout:
+0
+1
+1
+0
+1
+
+#### test 59: touch a; ln a b; ln -s a c; test a -ef b; echo $?; test a...
+touch a; ln a b; ln -s a c; test a -ef b; echo $?; test a -ef c; echo $?; test a -ef nofile; echo $?; test a -ef a; echo $?
+## stdout:
+0
+0
+1
+0
+
+#### test 60: test a '<' b; echo $?; test b '<' a; echo $?; test a '>' ...
+test a '<' b; echo $?; test b '<' a; echo $?; test a '>' b; echo $?; test b '>' a; echo $?
+## stdout:
+0
+1
+1
+0
+
+#### test 61: test a == a; echo $?
+test a == a; echo $?
+## skip: dash
+## stdout:
+0
+
+#### test 62: x=1; test -v x; echo $?; test -v nosuch; echo $?
+x=1; test -v x; echo $?; test -v nosuch; echo $?
+## skip: dash
+## stdout:
+0
+1
+
+#### test 64: test -o nosuch; echo $?
+test -o nosuch; echo $?
+## skip: dash
+## stdout:
+1
+
+#### test 65: [ a = a ]; echo $?; [ a = a; echo $?
+[ a = a ]; echo $?; [ a = a; echo $?
+## stdout:
+0
+2
+
+#### test 66: [ a = a ] ]; echo $?
+[ a = a ] ]; echo $?
+## stdout:
+2
+
+#### test 67: [ ] ]; echo $?; [ ] = ] ]; echo $?
+[ ] ]; echo $?; [ ] = ] ]; echo $?
+## stdout:
+0
+0
+
+#### test 68: test a = ; echo $?
+test a = ; echo $?
+## stdout:
+2
+
+#### test 69: test = a; echo $?
+test = a; echo $?
+## stdout:
+2
+
+#### test 70: test a =; echo $?
+test a =; echo $?
+## stdout:
+2
+
+#### test 71: test -f; echo $?; test -f ''; echo $?
+test -f; echo $?; test -f ''; echo $?
+## stdout:
+0
+1
+
+#### test 72: test a -a; echo $?
+test a -a; echo $?
+## skip: dash
+## stdout:
+2
+
+#### test 73: test -a a; echo $?
+test -a a; echo $?
+## skip: dash
+## stdout:
+1
+
+#### test 74: test -o a; echo $?
+test -o a; echo $?
+## skip: dash
+## stdout:
+1
+
+#### test 75: test ! ; echo $?; test ! ! ; echo $?; test ! ! ! ; echo $...
+test ! ; echo $?; test ! ! ; echo $?; test ! ! ! ; echo $?; test ! ! ! !; echo $?
+## skip: dash
+## stdout:
+0
+1
+0
+1
+
+#### test 76: test ! ! ! a; echo $?; test ! ! ! ! a; echo $?; test ! ! ...
+test ! ! ! a; echo $?; test ! ! ! ! a; echo $?; test ! ! ! ! ! a; echo $?
+## skip: dash
+## stdout:
+1
+0
+1
+
+#### test 77: test '(' ')'; echo $?
+test '(' ')'; echo $?
+## skip: dash
+## stdout:
+2
+
+#### test 78: test '(' a; echo $?
+test '(' a; echo $?
+## stdout:
+2
+
+#### test 79: test a ')'; echo $?
+test a ')'; echo $?
+## stdout:
+2
+
+#### test 80: test '(' '(' a ')' ')'; echo $?
+test '(' '(' a ')' ')'; echo $?
+## skip: bash
+## stdout:
+0
+
+#### test 81: test '(' a ')' ')'; echo $?
+test '(' a ')' ')'; echo $?
+## stdout:
+2
+
+#### test 82: test '(' a -a b ')'; echo $?
+test '(' a -a b ')'; echo $?
+## stdout:
+0
+
+#### test 83: test -n a -o; echo $?
+test -n a -o; echo $?
+## skip: dash
+## stdout:
+2
+
+#### test 84: test a -eq b -a c; echo $?
+test a -eq b -a c; echo $?
+## stdout:
+2
+
+#### test 85: test 1 -eq 1 -a 2 -eq 2 -a 3 -eq 4; echo $?
+test 1 -eq 1 -a 2 -eq 2 -a 3 -eq 4; echo $?
+## stdout:
+1
+
+#### test 86: test -z '' -a -z '' ; echo $?
+test -z '' -a -z '' ; echo $?
+## stdout:
+0
+
+#### test 87: test -d / -a -d /tmp -o -f /; echo $?
+test -d / -a -d /tmp -o -f /; echo $?
+## stdout:
+0
+
+#### test 88: test ! -d / -o -d /; echo $?
+test ! -d / -o -d /; echo $?
+## stdout:
+0
+
+#### test 89: test '(' 1 -eq 1 ')' ; echo $?
+test '(' 1 -eq 1 ')' ; echo $?
+## stdout:
+0
+
+#### test 90: test x = x -a '(' y = y -o z = w ')'; echo $?
+test x = x -a '(' y = y -o z = w ')'; echo $?
+## stdout:
+0
+
+#### test 91: test -e / -a ! -e /nonexist; echo $?
+test -e / -a ! -e /nonexist; echo $?
+## stdout:
+0
+
+#### test 92: test a = a b; echo $?
+test a = a b; echo $?
+## stdout:
+2
+
+#### test 93: test a b c d; echo $?
+test a b c d; echo $?
+## stdout:
+2
+
+#### test 94: test a b c d e; echo $?
+test a b c d e; echo $?
+## stdout:
+2
+
+#### test 95: test -n a b; echo $?
+test -n a b; echo $?
+## stdout:
+2
+
+#### test 96: test ! -n; echo $?
+test ! -n; echo $?
+## stdout:
+1
+
+#### test 97: test ! = ; echo $?
+test ! = ; echo $?
+## stdout:
+1
+
+#### test 99: test -f = -f; echo $?
+test -f = -f; echo $?
+## stdout:
+0
+
+#### test 100: test -a = -a; echo $?; test -o = -o; echo $?
+test -a = -a; echo $?; test -o = -o; echo $?
+## stdout:
+0
+0
+
+#### test 101: test '(' = '(' ; echo $?
+test '(' = '(' ; echo $?
+## stdout:
+0
+
+#### test 102: test ! '(' = '('; echo $?
+test ! '(' = '('; echo $?
+## stdout:
+1
+
+#### test 104: test ! -f /nonexist -a ! -d /nonexist; echo $?
+test ! -f /nonexist -a ! -d /nonexist; echo $?
+## stdout:
+0
+
+#### test 105: test -n "" -o -n "x" -a -n ""; echo $?
+test -n "" -o -n "x" -a -n ""; echo $?
+## stdout:
+1
+
+#### test 107: test a \< b -a b \> a; echo $?
+test a \< b -a b \> a; echo $?
+## stdout:
+0
+
+#### test 109: test -N .; echo "ok"
+test -N .; echo "ok"
+## stdout:
+ok
+
+#### test 110: test 5 -eq 5 ]; echo $?
+test 5 -eq 5 ]; echo $?
+## stdout:
+2
+
+#### test 111: [ -n a -a ]; echo $?
+[ -n a -a ]; echo $?
+## skip: dash
+## stdout:
+2
+
+#### test 112: [ "(" -n a ]; echo $?
+[ "(" -n a ]; echo $?
+## stdout:
+2
+
+#### test 113: [ ! ]; echo $?; [ ! ! ]; echo $?
+[ ! ]; echo $?; [ ! ! ]; echo $?
+## stdout:
+0
+1
+
+#### test 114: [ -z ]; echo $?; [ = ]; echo $?; [ -eq ]; echo $?
+[ -z ]; echo $?; [ = ]; echo $?; [ -eq ]; echo $?
+## stdout:
+0
+0
+0
+
+#### test 115: [ a -eq ]; echo $?
+[ a -eq ]; echo $?
+## stdout:
+2
+
+#### test 116: [ -eq 1 ]; echo $?
+[ -eq 1 ]; echo $?
+## stdout:
+2
+
+#### test 117: test 1 -eq 1 -eq 1; echo $?
+test 1 -eq 1 -eq 1; echo $?
+## stdout:
+2
+
+#### test 118: test -1 -eq '-1'; echo $?; test ' -1 ' -eq -1; echo $?
+test -1 -eq '-1'; echo $?; test ' -1 ' -eq -1; echo $?
+## stdout:
+0
+0
+
+#### test 119: test '- 1' -eq -1; echo $?
+test '- 1' -eq -1; echo $?
+## stdout:
+2
+
+#### test 120: test "$(printf '1\n')" -eq 1; echo $?
+test "$(printf '1\n')" -eq 1; echo $?
+## stdout:
+0
+
+#### test 121: test "1
+test "1
+" -eq 1; echo $?
+## stdout:
+0
+
+#### test 122: test abc -nt; echo $?
+test abc -nt; echo $?
+## stdout:
+2
+
+#### test 123: test -e . -ef . ; echo $?
+test -e . -ef . ; echo $?
+## stdout:
+2
+
+#### test 124: test ! ! -e /; echo $?
+test ! ! -e /; echo $?
+## skip: dash
+## stdout:
+0
+
+#### test 125: test ! ! ! -e /; echo $?
+test ! ! ! -e /; echo $?
+## stdout:
+1
+
+#### test 126: test '' -a '' -o x; echo $?
+test '' -a '' -o x; echo $?
+## stdout:
+0
+
+#### test 127: test x -o '' -a ''; echo $?
+test x -o '' -a ''; echo $?
+## stdout:
+0
+
+#### test 128: test "é" = "é"; echo $?; test "é" \< "f"; echo $?
+test "é" = "é"; echo $?; test "é" \< "f"; echo $?
+## stdout:
+0
+1
+
+#### test 129: test -n "$(printf '\377')"; echo $?
+test -n "$(printf '\377')"; echo $?
+## stdout:
+0
+
+#### test 131: test ! x -o x; echo $?
+test ! x -o x; echo $?
+## stdout:
+1
+
+#### test 132: test ! '' -a ''; echo $?
+test ! '' -a ''; echo $?
+## stdout:
+0
+
+#### test 133: test '(' ! '' ')' -a x; echo $?
+test '(' ! '' ')' -a x; echo $?
+## stdout:
+0
+
+#### test 134: test '(' x ')' -o '(' '' ')'; echo $?
+test '(' x ')' -o '(' '' ')'; echo $?
+## stdout:
+0
+
+#### test 135: test -h; echo $?; test -h /nonexistent; echo $?
+test -h; echo $?; test -h /nonexistent; echo $?
+## stdout:
+0
+1
+
+#### test 136: test -e /etc/passwd/; echo $?; test -d /tmp/; echo $?; te...
+test -e /etc/passwd/; echo $?; test -d /tmp/; echo $?; test -f /etc/passwd/; echo $?
+## stdout:
+1
+0
+1
+
+#### vars 2: export 1a=1; echo $?; echo after
+export 1a=1; echo $?; echo after
+## skip: dash
+## status: 1
+
+#### vars 3: export a-b; echo $?; echo after
+export a-b; echo $?; echo after
+## skip: dash
+## status: 1
+
+#### vars 4: export =x; echo $?; echo after
+export =x; echo $?; echo after
+## skip: dash
+## status: 1
+
+#### vars 5: export ''; echo $?; echo after
+export ''; echo $?; echo after
+## skip: dash
+## status: 1
+
+#### vars 6: export -x a; echo $?; echo after
+export -x a; echo $?; echo after
+## status: 2
+
+#### vars 7: export -p >/dev/null; echo $?
+export -p >/dev/null; echo $?
+## stdout:
+0
+
+#### vars 8: export -- a=1; echo $a $?
+export -- a=1; echo $a $?
+## stdout:
+1 0
+
+#### vars 12: readonly a=1; export a; env | grep '^a='; echo $?
+readonly a=1; export a; env | grep '^a='; echo $?
+## stdout:
+a=1
+0
+
+#### vars 13: readonly a=1; export a=2; echo "$? $a"; echo after
+readonly a=1; export a=2; echo "$? $a"; echo after
+## skip: dash
+## status: 1
+
+#### vars 14: a=1; export a; unset a; env | grep -c '^a='
+a=1; export a; unset a; env | grep -c '^a='
+## stdout:
+0
+## status: 1
+
+#### vars 15: export a; echo "${a-unset}"; a=1; env | grep '^a='
+export a; echo "${a-unset}"; a=1; env | grep '^a='
+## stdout:
+unset
+a=1
+
+#### vars 16: export a; unset a; a=1; env | grep -c '^a='
+export a; unset a; a=1; env | grep -c '^a='
+## stdout:
+0
+## status: 1
+
+#### vars 18: readonly a=1; unset a; echo "$? $a"; echo after
+readonly a=1; unset a; echo "$? $a"; echo after
+## skip: dash
+## status: 1
+
+#### vars 19: readonly a=1; unset -v a; echo "$? $a"; echo after
+readonly a=1; unset -v a; echo "$? $a"; echo after
+## skip: dash
+## status: 1
+
+#### vars 20: readonly a=1; a() { :; }; unset -f a; echo "$? $a"
+readonly a=1; a() { :; }; unset -f a; echo "$? $a"
+## stdout:
+0 1
+
+#### vars 21: readonly 1a; echo $?; echo after
+readonly 1a; echo $?; echo after
+## skip: dash
+## status: 1
+
+#### vars 22: readonly a-b=1; echo $?; echo after
+readonly a-b=1; echo $?; echo after
+## skip: dash
+## status: 1
+
+#### vars 23: readonly -x; echo $?; echo after
+readonly -x; echo $?; echo after
+## status: 2
+
+#### vars 24: readonly a=1 b; readonly -p | grep ' [ab]'; readonly | gr...
+readonly a=1 b; readonly -p | grep ' [ab]'; readonly | grep ' [ab]'
+## skip: bash
+## stdout:
+readonly a='1'
+readonly b
+readonly a='1'
+readonly b
+
+#### vars 27: readonly -- a=1; echo "$a"
+readonly -- a=1; echo "$a"
+## stdout:
+1
+
+#### vars 29: readonly a=1; readonly a=2; echo "$? $a"; echo after
+readonly a=1; readonly a=2; echo "$? $a"; echo after
+## skip: dash
+## status: 1
+
+#### vars 30: readonly a=1; readonly a; echo $?
+readonly a=1; readonly a; echo $?
+## stdout:
+0
+
+#### vars 31: readonly a=1; (a=2; echo sub); echo "main $?"
+readonly a=1; (a=2; echo sub); echo "main $?"
+# An assignment error is status 2, as dash (bash: 1).
+## skip: bash
+## stdout:
+main 2
+
+#### vars 32: readonly a=1; a=2 true; echo "after $?"
+readonly a=1; a=2 true; echo "after $?"
+## skip: dash
+## status: 1
+
+#### vars 34: readonly a=1; f() { :; }; a=2 f; echo "after $?"
+readonly a=1; f() { :; }; a=2 f; echo "after $?"
+## skip: dash
+## status: 1
+
+#### vars 37: readonly a=1; echo x | read a; echo "after $?"
+readonly a=1; echo x | read a; echo "after $?"
+## skip: dash
+## stdout:
+after 1
+
+#### vars 38: readonly a=1; : ${a:=5}; echo "after $?"
+readonly a=1; : ${a:=5}; echo "after $?"
+## stdout:
+after 0
+
+#### vars 41: readonly a=1; f() { local a=3; echo "in $a"; }; f; echo "...
+readonly a=1; f() { local a=3; echo "in $a"; }; f; echo "after $? $a"
+## skip: dash
+## stdout:
+in 1
+after 0 1
+
+#### vars 42: unset a; echo $?; unset -v a; echo $?; unset -f a; echo $?
+unset a; echo $?; unset -v a; echo $?; unset -f a; echo $?
+## stdout:
+0
+0
+0
+
+#### vars 43: unset; echo $?
+unset; echo $?
+## stdout:
+0
+
+#### vars 44: unset -x a; echo $?; echo after
+unset -x a; echo $?; echo after
+## status: 2
+
+#### vars 47: unset -f a-b; echo $?
+unset -f a-b; echo $?
+## stdout:
+0
+
+#### vars 48: unset -v 'a b'; echo $?; echo after
+unset -v 'a b'; echo $?; echo after
+## skip: dash
+## status: 1
+
+#### vars 50: a=1; a() { echo fn; }; unset a; echo "${a-unset}"; a
+a=1; a() { echo fn; }; unset a; echo "${a-unset}"; a
+## stdout:
+unset
+fn
+
+#### vars 51: a() { echo fn; }; unset a; a; echo $?
+a() { echo fn; }; unset a; a; echo $?
+## skip: dash
+## stdout:
+127
+
+#### vars 52: a=1; a() { echo fn; }; unset -f a; echo "${a-unset}"; a; ...
+a=1; a() { echo fn; }; unset -f a; echo "${a-unset}"; a; echo $?
+## stdout:
+1
+127
+
+#### vars 53: a=1; a() { echo fn; }; unset -v a; echo "${a-unset}"; a; ...
+a=1; a() { echo fn; }; unset -v a; echo "${a-unset}"; a; echo $?
+## stdout:
+unset
+fn
+0
+
+#### vars 55: a=1; unset -v -f a; echo "$? ${a-unset}"
+a=1; unset -v -f a; echo "$? ${a-unset}"
+## skip: bash
+## stdout:
+0 1
+
+#### vars 56: a=1 b=2; unset a b; echo "${a-unset} ${b-unset}"
+a=1 b=2; unset a b; echo "${a-unset} ${b-unset}"
+## stdout:
+unset unset
+
+#### vars 57: a=1; unset -- a; echo "${a-unset}"
+a=1; unset -- a; echo "${a-unset}"
+## stdout:
+unset
+
+#### vars 59: unset IFS; set -- a b; echo "$*"
+unset IFS; set -- a b; echo "$*"
+## stdout:
+a b
+
+#### vars 61: set a b c; shift; echo "$# $1"; shift 2; echo "$# $?"
+set a b c; shift; echo "$# $1"; shift 2; echo "$# $?"
+## stdout:
+2 b
+0 0
+
+#### vars 62: set a b c; shift 4; echo "$? $#"; echo after
+set a b c; shift 4; echo "$? $#"; echo after
+## skip: dash
+## stdout:
+1 3
+after
+
+#### vars 63: set a b c; shift 0; echo "$? $#"
+set a b c; shift 0; echo "$? $#"
+## stdout:
+0 3
+
+#### vars 64: set a b c; shift -1; echo "$? $#"; echo after
+set a b c; shift -1; echo "$? $#"; echo after
+## skip: dash
+## stdout:
+1 3
+after
+
+#### vars 65: set a b c; shift x; echo "$? $#"; echo after
+set a b c; shift x; echo "$? $#"; echo after
+## status: 2
+
+#### vars 67: set a b c; shift ''; echo "$? $#"; echo after
+set a b c; shift ''; echo "$? $#"; echo after
+## status: 2
+
+#### vars 68: set a b c; shift ' 2 '; echo "$? $#"; echo after
+set a b c; shift ' 2 '; echo "$? $#"; echo after
+## stdout:
+0 1
+after
+
+#### vars 69: set a b c; shift +1; echo "$? $#"; echo after
+set a b c; shift +1; echo "$? $#"; echo after
+## stdout:
+0 2
+after
+
+#### vars 70: set a b c; shift 99999999999999999999; echo "$? $#"; echo...
+set a b c; shift 99999999999999999999; echo "$? $#"; echo after
+## status: 2
+
+#### vars 71: set a b c; shift 9223372036854775807; echo "$? $#"; echo ...
+set a b c; shift 9223372036854775807; echo "$? $#"; echo after
+## skip: dash
+## stdout:
+1 3
+after
+
+#### vars 72: set a b c; shift 0x1; echo "$? $#"; echo after
+set a b c; shift 0x1; echo "$? $#"; echo after
+## status: 2
+
+#### vars 73: set a b c; shift 010; echo "$? $#"; echo after
+set a b c; shift 010; echo "$? $#"; echo after
+## skip: dash
+## stdout:
+1 3
+after
+
+#### vars 74: set a b c; shift -- 1; echo "$? $#"; echo after
+set a b c; shift -- 1; echo "$? $#"; echo after
+## skip: dash
+## stdout:
+0 2
+after
+
+#### vars 75: shift; echo "$?"; echo after
+shift; echo "$?"; echo after
+## skip: dash
+## stdout:
+1
+after
+
+#### vars 76: set -- a b; set --; echo $#
+set -- a b; set --; echo $#
+## stdout:
+0
+
+#### vars 77: set -- a b; set -; echo $#
+set -- a b; set -; echo $#
+## stdout:
+2
+
+#### vars 78: set -- a b; set - c; echo "$# $1"
+set -- a b; set - c; echo "$# $1"
+## stdout:
+1 c
+
+#### vars 79: set -- a b; set +; echo "$#"
+set -- a b; set +; echo "$#"
+## stdout:
+2
+
+#### vars 80: set -- a b; set -e; echo "$# $-"
+set -- a b; set -e; echo "$# $-"
+## skip-mode: stdin
+## skip: bash
+## stdout:
+2 e
+
+#### vars 81: set -- a b; set -e c; echo "$# $1"
+set -- a b; set -e c; echo "$# $1"
+## stdout:
+1 c
+
+#### vars 82: set -- a b; set -- -e; echo "$# $1"
+set -- a b; set -- -e; echo "$# $1"
+## stdout:
+1 -e
+
+#### vars 83: set -x -- a 2>/dev/null; echo "$# $1" 2>/dev/null
+set -x -- a 2>/dev/null; echo "$# $1" 2>/dev/null
+## stdout:
+1 a
+
+#### vars 84: set -z; echo $?; echo after
+set -z; echo $?; echo after
+## status: 2
+
+#### vars 85: set +z; echo $?; echo after
+set +z; echo $?; echo after
+## status: 2
+
+#### vars 86: set -o nosuch; echo $?; echo after
+set -o nosuch; echo $?; echo after
+## status: 2
+
+#### vars 93: set -e; x=$(set +o); set +e; eval "$x"; echo $-
+set -e; x=$(set +o); set +e; eval "$x"; echo $-
+## skip-mode: stdin
+## skip: bash
+## stdout:
+e
+
+#### vars 94: set -C; echo a > f; echo b > f; echo $?; echo c >| f; cat f
+set -C; echo a > f; echo b > f; echo $?; echo c >| f; cat f
+## skip: dash
+## stdout:
+1
+c
+
+#### vars 95: set -f; echo *; set +f; touch q; echo *
+set -f; echo *; set +f; touch q; echo *
+## stdout:
+*
+q
+
+#### vars 96: set -a; x=1; env | grep '^x='; set +a; y=2; env | grep -c...
+set -a; x=1; env | grep '^x='; set +a; y=2; env | grep -c '^y='
+## stdout:
+x=1
+0
+## status: 1
+
+#### vars 98: set -u; echo ${nosuch-d} "$@" $*; echo after
+set -u; echo ${nosuch-d} "$@" $*; echo after
+## stdout:
+d
+after
+
+#### vars 99: set -n; echo no; 
+set -n; echo no; 
+
+#### vars 100: set -v; echo hi
+set -v; echo hi
+## stdout:
+hi
+
+#### vars 104: set -b; echo $-; set -m 2>/dev/null; echo $-
+set -b; echo $-; set -m 2>/dev/null; echo $-
+## skip-mode: stdin
+## skip: bash
+## stdout:
+b
+b
+
+#### vars 105: set -o vi; echo $?; set -o emacs; echo $?
+set -o vi; echo $?; set -o emacs; echo $?
+## stdout:
+0
+0
+
+#### vars 106: set -o ignoreeof; set -o nolog; echo $?
+set -o ignoreeof; set -o nolog; echo $?
+## stdout:
+0
+
+#### vars 107: set -o posix; echo $?
+set -o posix; echo $?
+## skip: bash
+## status: 2
+
+#### vars 108: a='x y'; b="it's"; c='$d'; set | grep '^[abc]='
+a='x y'; b="it's"; c='$d'; set | grep '^[abc]='
+## skip: dash
+## stdout:
+a='x y'
+b='it'\''s'
+c='$d'
+
+#### vars 109: a='line1
+a='line1
+line2'; set | grep -A1 '^a='
+## stdout:
+a='line1
+line2'
+
+#### vars 110: x=$(set); eval "$x" 2>&1 | head -3; echo $?
+x=$(set); eval "$x" 2>&1 | head -3; echo $?
+## skip: bash
+## stdout:
+0
+
+#### vars 112: set -e -- a; echo "$1 $-"
+set -e -- a; echo "$1 $-"
+## skip-mode: stdin
+## skip: bash
+## stdout:
+a e
+
+#### vars 113: set -- -o; echo "$1"
+set -- -o; echo "$1"
+## stdout:
+-o
+
+#### vars 114: set -o -e; echo $?
+set -o -e; echo $?
+## skip: bash
+## status: 2
+
+#### vars 115: set -e +e; echo "[$-]"
+set -e +e; echo "[$-]"
+## skip-mode: stdin
+## skip: bash
+## stdout:
+[]
+
+#### vars 116: set -ee; set +e; echo "[$-]"
+set -ee; set +e; echo "[$-]"
+## skip-mode: stdin
+## skip: bash
+## stdout:
+[]
+
+#### vars 117: set - -e; echo "$1"
+set - -e; echo "$1"
+## skip: bash
+## stdout:
+-e
+
+#### vars 118: set -- -; echo "$1"
+set -- -; echo "$1"
+## stdout:
+-
+
+#### vars 119: set a -e; echo "$2 [$-]"
+set a -e; echo "$2 [$-]"
+## skip-mode: stdin
+## skip: bash
+## stdout:
+-e []
+
+#### vars 120: set +x a b; echo $#
+set +x a b; echo $#
+## stdout:
+2
+
+#### vars 121: set -o errexit a b; echo "$# $-"
+set -o errexit a b; echo "$# $-"
+## skip-mode: stdin
+## skip: bash
+## stdout:
+2 e
+
+#### vars 123: (set -e; false; echo no); echo $?
+(set -e; false; echo no); echo $?
+## stdout:
+1
+
+#### vars 124: set -e; f() { false; echo in-f; }; f || echo "f failed"; ...
+set -e; f() { false; echo in-f; }; f || echo "f failed"; echo end
+## stdout:
+in-f
+end
+
+#### L7: command's options as getopts reads them (-pp), and -- before a name with a dash
+command -pp echo hi; echo "st $?"
+command -p -p echo hi2
+command -- -p 2>/dev/null; echo "st $?"
+## stdout:
+hi
+st 0
+hi2
+st 127
+
+#### L18: wait and jobs take --; wait has no options
+sleep 0 & wait --; echo "wait $?"
+jobs -- >/dev/null; echo "jobs $?"
+wait -x 2>/dev/null; echo "wait -x $?"
+## stdout:
+wait 0
+jobs 0
+wait -x 2
+
+#### L18: kill -sKILL, the signal in the option's word
+sleep 5 & p=$!
+kill -sKILL $p; echo "kill $?"
+wait $p 2>/dev/null; echo "wait $?"
+## stdout:
+kill 0
+wait 137
+
+#### L18: umask ignores words after the mode; unalias -a ignores names after it
+umask 027 extra; echo "umask $?"; umask
+alias a=b; unalias -a name; echo "unalias $?"
+alias a 2>/dev/null; echo "alias $?"
+## stdout:
+umask 0
+0027
+unalias 0
+alias 1
+
+#### L19: kill -l lists the bare signal names
+kill -l | tr ' ' '\n' | grep -c 'SIG\|)'
+kill -l | tr ' ' '\n' | grep -x KILL
+## stdout:
+0
+KILL
+
+#### L20: the 0 flag pads %s and %c as the C library does: zeros on macOS, spaces with glibc
+# (As bash and dash on each system: POSIX leaves it undefined.)
+out=$(printf '%05s|%-05s|%05c|% 5s|' ab cd e f)
+case $(uname) in
+  Linux) want='   ab|cd   |    e|    f|' ;;
+  *) want='000ab|cd   |0000e|    f|' ;;
+esac
+[ "$out" = "$want" ] && echo ok || echo "[$out]"
+## stdout:
+ok
+
+#### L20: test -o is true for an option that is on
+set -e; test -o errexit; echo "e $?"; set +e
+test -o errexit; echo "+e $?"
+set -C; [ -o noclobber ]; echo "C $?"
+test -o nosuchoption; echo "bogus $?"
+## skip: dash
+## stdout:
+e 0
++e 1
+C 0
+bogus 1
+
+#### L20: cd with HOME empty does nothing, successfully
+HOME=; cd; echo "cd $?"
+## stdout:
+cd 0
+
+#### L20: trap takes 00 for EXIT, and lists a trap on KILL
+trap 'echo x' 00; echo "trap $?"
+trap 'echo k' KILL
+trap
+## stdout:
+trap 0
+trap -- 'echo x' EXIT
+trap -- 'echo k' KILL
+x
+
+#### L20: getopts after set -- in the middle of a cluster starts the new word over
+set -- -ab; getopts ab o; set -- -c; getopts abc o; echo "$? $o $OPTIND"
+## stdout:
+0 c 2
+
+#### L20: getopts after set -- in the middle of a cluster keeps its place in a long word
+# (dash starts it over: x.)
+set -- -ab; getopts ab o; set -- -xy; getopts xy o; echo "$? $o $OPTIND"
+## skip: dash
+## stdout:
+0 y 2
+
+#### L20: read -d '' drops an escaped NUL, as every NUL
+printf 'a\\\0b\0' | { read -d '' x; echo "[$x] $?"; }
+## skip: dash
+## stdout:
+[ab] 0
+
+#### L20: read's last field: one field and its delimiter, or the rest less trailing blanks
+printf 'a b \\ \n' | { read x y; echo "[$x][$y]"; }
+printf 'a b\\ \n' | { read x y; echo "[$x][$y]"; }
+printf 'a b \\  \n' | { read x; echo "[$x]"; }
+printf 'a b,\n' | { IFS=' ,' read x y; echo "[$x][$y]"; }
+## stdout:
+[a][b]
+[a][b ]
+[a b]
+[a][b]
+
+#### L20: read's last field keeps an escaped character after a blank
+# (dash loses it: [b].)
+printf 'a b \\x\n' | { read x y; echo "[$x][$y]"; }
+## skip: dash
+## stdout:
+[a][b x]
+
+#### L16: read splits on a multi-byte IFS character, as on any other
+# (As bash in a UTF-8 locale; the tests run it in C, where it splits bytes, as dash.)
+echo 'aébéc' | { IFS=é read p q r; echo "[$p][$q][$r]"; }
+echo 'aébéc' | { IFS=é read p q; echo "[$p][$q]"; }
+## skip: dash bash
+## stdout:
+[a][b][c]
+[a][béc]
+
+#### I10: a printf field over 64 MiB is an error, not gigabytes in memory
+# (bash and dash print it: half a gigabyte here.)
+printf '%500000000d' 1 2>/dev/null; echo "st $?"
+printf '%.500000000d' 1 2>/dev/null; echo "st $?"
+printf '%.500000000s|\n' ab
+## skip: bash dash
+## stdout:
+st 2
+st 2
+ab|
+
+#### L15: cd past PATH_MAX goes by the relative operand, as bash
+# (dash fails at PATH_MAX.)
+cd -P .; n=$(printf '%0200d' 0); i=0; s=${#PWD}
+while [ $i -lt 26 ]; do mkdir $n && cd $n || break; i=$((i+1)); done
+echo "depth $i $((${#PWD} - s))"
+cd ..; echo "up $? $((${#PWD} - s))"
+cd $n; echo "down $? $((${#PWD} - s))"
+## skip: dash
+## stdout:
+depth 26 5226
+up 0 5025
+down 0 5226
+
+#### L30: an inherited PWD with . or .. in it is replaced by the physical directory
+# (POSIX, bash --posix; dash keeps it.)
+mkdir d; cd -P d; here=$PWD
+PWD=$here/../d $SH -c 'echo "$PWD" "$(pwd)"' | sed "s|$here|HERE|g"
+PWD=$here/./ $SH -c 'echo "$PWD"' | sed "s|$here|HERE|g"
+## skip: dash
+## stdout:
+HERE HERE
+HERE
+
+#### L30: PS4 is a variable in any shell; PS1 and PS2 are in an interactive one
+unset PS1 PS2 PS4
+$SH -c 'echo "[${PS1-unset}][${PS2-unset}][$PS4]"; env | grep -c "^PS"'
+printf 'echo "[$PS1][$PS2]"\nPS1="(x) $PS1"; echo "[$PS1]"\n' | $SH -i 2>/dev/null
+## skip: dash bash
+## stdout:
+[unset][unset][+ ]
+0
+[$ ][> ]
+[(x) $ ]
+
+#### A PS4 whose expansion fails is reported for each traced command, and the shell goes on
+$SH -c 'PS4="\${x?boom} "; set -x; echo a; echo b' 2>&1 | grep -c 'x: boom'
+$SH -c 'PS4="\${x?boom} "; set -x; echo a; echo b' 2>/dev/null
+## stdout:
+2
+a
+b
+
+#### A script whose last line (no newline) appends to it reads the new text, from a file or stdin
+printf 'echo one\nprintf "\\necho two\\n" >> s.sh' > s.sh
+$SH s.sh
+printf 'echo three\nprintf "\\necho four\\n" >> s.sh' > s.sh
+$SH < s.sh
+## stdout:
+one
+two
+three
+four
+
+#### A here-document body at the end of a file with no newline gets one, as bash
+# (dash leaves it without.)
+printf 'cat <<E\nab $((1+1))' > h.sh
+$SH h.sh 2>/dev/null | wc -l | tr -d ' '
+printf "cat <<'E'\nab" > h.sh
+$SH h.sh 2>/dev/null | wc -l | tr -d ' '
+## skip: dash
+## stdout:
+1
+1
+
+#### A here-document body ending at the end of the file in a backslash keeps it, with no newline
+printf 'cat <<E\nfoo\\' > u.sh; $SH u.sh 2>/dev/null | od -An -c | tr -d ' \n'; echo
+printf 'cat <<-E\n\tfoo\\' > u.sh; $SH u.sh 2>/dev/null | od -An -c | tr -d ' \n'; echo
+printf 'cat <<E\nfoo\\\\' > u.sh; $SH u.sh 2>/dev/null | od -An -c | tr -d ' \n'; echo
+## skip: dash
+## stdout:
+foo\
+foo\
+foo\\n
+
+#### set -x with PS4 unset traces with no prefix
+( unset PS4; set -x; : x ) 2>&1
+## stdout:
+: x
+
+#### L15: cd past PATH_MAX through a symbolic link: $PWD is the physical directory, as bash
+# (dash fails at PATH_MAX.)
+cd -P .; S=$PWD; mkdir -p other/inner; n=$(printf '%0200d' 0); i=0
+while [ $i -lt 26 ]; do mkdir $n && cd $n || break; i=$((i+1)); done
+ln -s "$S/other/inner" link
+cd link; echo "cd $? ${PWD#$S}"
+[ "$PWD" = "$(pwd)" ] && echo same
+## skip: dash
+## stdout:
+cd 0 /other/inner
+same
+
+#### command -p looks only on the standard PATH: a program only in $PATH is not found
+mkdir d1; printf '#!/bin/sh\necho d1\n' > d1/foo; chmod +x d1/foo
+PATH=$PWD/d1:$PATH
+command -p foo 2>/dev/null; echo "st $?"
+command -p ls -d /
+## stdout:
+st 127
+/
+
+#### A file with a NUL before its first newline is a binary: 126, not given to sh (as bash)
+printf '\0\0\0\0binary' > bin; chmod +x bin; ./bin 2>/dev/null; echo "st $?"
+( ./bin 2>/dev/null; echo "sub $?" )
+printf 'echo line1\n\0\n' > s2; chmod +x s2; ./s2 2>/dev/null; echo "s2 $?"
+# (dash gives the file to /bin/sh, so it depends on that.)
+## skip: dash
+## stdout:
+st 126
+sub 126
+line1
+s2 0
+
+#### A binary given as the script is "cannot execute binary file", 126, whatever its name
+# (slosh: a .slosh name or none, and no #!, would have been read as Lisp.)
+printf '\0\0\0\0binary' > b.slosh; printf '\0\0\0\0binary' > b.sh
+$SH b.slosh 2>err; echo "st $?"; grep -c 'cannot execute binary file' err
+$SH b.sh 2>err; echo "st $?"; grep -c 'cannot execute binary file' err
+## skip: dash
+## stdout:
+st 126
+1
+st 126
+1

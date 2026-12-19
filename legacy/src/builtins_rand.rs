@@ -1,5 +1,5 @@
-use rand::distributions::{Alphanumeric, Distribution};
-use rand::Rng;
+use rand::distr::{Alphanumeric, Distribution};
+use rand::{Rng, RngExt};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::iter;
@@ -18,18 +18,18 @@ fn builtin_random(
 ) -> Result<Expression, LispError> {
     let next_arg = param_eval(environment, args, "random")?;
     let next_arg_d = next_arg.get();
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     params_done(args, "random")?;
     match &next_arg_d.data {
         ExpEnum::Int(i) => match i {
             positive if positive > &0 => {
-                Ok(Expression::alloc_data(ExpEnum::Int(rng.gen_range(0..*i))))
+                Ok(Expression::alloc_data(ExpEnum::Int(rng.random_range(0..*i))))
             }
             _ => Err(LispError::new("Expected positive number")),
         },
         ExpEnum::Float(f) => match f {
             positive if positive > &0.0 => Ok(Expression::alloc_data(ExpEnum::Float(
-                rng.gen_range(0.0..*f),
+                rng.random_range(0.0..*f),
             ))),
             _ => Err(LispError::new("Expected positive number")),
         },
@@ -68,7 +68,7 @@ fn get_random_str(
 ) -> Result<Expression, LispError> {
     let charset_arg = param_eval(environment, args, "random-str")?;
     let charset_arg_d = charset_arg.get();
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     params_done(args, "random-str")?;
     match &charset_arg_d.data {
         ExpEnum::Symbol(sym, _) => match *sym {
@@ -171,7 +171,7 @@ impl UserProvidedGraphemes {
 impl Distribution<String> for UserProvidedGraphemes {
     fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> String {
         self.sample_space
-            .get(rng.gen_range(0..self.len))
+            .get(rng.random_range(0..self.len))
             .unwrap()
             .to_owned()
     }
@@ -198,7 +198,7 @@ fn builtin_probool(
         Some((_, 0)) => Err(LispError::new("Denominator can not be zero")),
         Some((i, j)) => match i / j {
             improper if improper > 1 => Ok(Expression::alloc_data(ExpEnum::True)),
-            _ => match rand::thread_rng().gen_ratio(i, j) {
+            _ => match rand::rng().random_ratio(i, j) {
                 true => Ok(Expression::alloc_data(ExpEnum::True)),
                 false => Ok(Expression::alloc_data(ExpEnum::Nil)),
             },

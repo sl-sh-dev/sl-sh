@@ -1,129 +1,29 @@
-use sl_liner::{
-    Buffer, DefaultEditorRules, EditorRules, NewlineRule, WordDivideRule,
-    last_non_ws_char_was_not_backslash,
-};
-
-/// ensures all provided delimiters are balanced for a lisp sexp.
-fn check_balanced_delimiters_lisp(input: &str) -> bool {
-    let mut parens: i32 = 0;
-    let mut brackets: i32 = 0;
-    let mut braces: i32 = 0;
-    let mut double_quote = false;
-    let mut escape = false;
-    // TODO, should probably handle multiline comments #|...|#, docstrings #!...!# and string literals #"X...X"
-    for ch in input.chars() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if double_quote && ch == '"' {
-            double_quote = false;
-            continue;
-        }
-        if double_quote && ch != '\\' {
-            continue;
-        }
-        match ch {
-            '(' => parens += 1,
-            ')' => parens -= 1,
-            '[' => brackets += 1,
-            ']' => brackets -= 1,
-            '{' => braces += 1,
-            '}' => braces -= 1,
-            '"' => double_quote = true,
-            '\\' => escape = true,
-            _ => {}
-        }
-    }
-
-    parens <= 0 && brackets <= 0 && braces <= 0 && !double_quote
-}
-
-/// ensures all provided delimiters are balanced for a shell line.
-fn check_balanced_delimiters_shell(input: &str) -> bool {
-    let mut parens: i32 = 0;
-    let mut braces: i32 = 0;
-    let mut single_quote = false;
-    let mut double_quote = false;
-    let mut escape = false;
-    for ch in input.chars() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if double_quote && ch == '"' {
-            double_quote = false;
-            continue;
-        }
-        if single_quote && ch == '\'' {
-            single_quote = false;
-            continue;
-        }
-        if double_quote || single_quote {
-            continue;
-        }
-        match ch {
-            '(' => parens += 1,
-            ')' => parens -= 1,
-            '{' => braces += 1,
-            '}' => braces -= 1,
-            '"' => double_quote = true,
-            '\'' => single_quote = true,
-            '\\' => escape = true,
-            _ => {}
-        }
-    }
-
-    parens <= 0 && braces <= 0 && !single_quote && !double_quote
-}
-
-/// If first non-whitespace char is '(' assume this is an sexp.
-fn is_sexp(input: &str) -> bool {
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        return ch == '(';
-    }
-    false
-}
-/// ensures all provided delimiters are balanced.
-fn check_balanced_delimiters(input: &str) -> bool {
-    if is_sexp(input) {
-        check_balanced_delimiters_lisp(input)
-    } else {
-        check_balanced_delimiters_shell(input)
-    }
-}
+use crate::mode;
+use sl_liner::{Buffer, DefaultEditorRules, EditorRules, NewlineRule, WordDivideRule};
 
 // Like the liner default but make '(' and ')' their own words for cleaner completions.
+// Words are split on any whitespace (a newline of a multi-line buffer, a tab),
+// a backslash escapes a space or paren (not a newline or tab).
 fn get_liner_words(buf: &Buffer) -> Vec<(usize, usize)> {
     let mut res = Vec::new();
 
     let mut word_start = None;
-    let mut just_had_backslash = false;
+    let mut escaped = false;
 
-    for (i, str) in buf.range_graphemes_all().enumerate() {
-        if str == "\\" {
-            just_had_backslash = true;
-            continue;
-        }
-
-        if let Some(start) = word_start {
-            if (str == " " || str == "(" || str == ")") && !just_had_backslash {
+    for (i, g) in buf.range_graphemes_all().enumerate() {
+        let is_space = !g.is_empty() && g.chars().all(char::is_whitespace);
+        let is_paren = (g == "(" || g == ")") && !escaped;
+        if (is_space && !(escaped && g == " ")) || is_paren {
+            if let Some(start) = word_start.take() {
                 res.push((start, i));
-                if str == "(" || str == ")" {
-                    res.push((i, i + 1));
-                }
-                word_start = None;
             }
-        } else if str == "(" || str == ")" {
-            res.push((i, i + 1));
-        } else if str != " " {
+            if is_paren {
+                res.push((i, i + 1));
+            }
+        } else if word_start.is_none() {
             word_start = Some(i);
         }
-
-        just_had_backslash = false;
+        escaped = g == "\\" && !escaped;
     }
 
     if let Some(start) = word_start {
@@ -135,10 +35,25 @@ fn get_liner_words(buf: &Buffer) -> Vec<(usize, usize)> {
 
 pub struct NewlineForBackSlashAndSlShSyntaxRule {}
 
+/// Enter runs the buffer when it is complete (balanced Lisp, or a complete shell command; see
+/// mode::input_complete), otherwise it inserts a newline.
 impl NewlineRule for NewlineForBackSlashAndSlShSyntaxRule {
     fn evaluate_on_newline(&self, buf: &Buffer) -> bool {
-        last_non_ws_char_was_not_backslash(buf)
-            && check_balanced_delimiters(buf.range_graphemes_all().slice())
+        mode::input_complete(buf.range_graphemes_all().slice())
+    }
+}
+
+/// POSIX first (see make_posix_editor_rules): Enter runs the buffer when it is a complete shell
+/// command, `(` included (a subshell, not Lisp).
+pub struct PosixNewlineRule {}
+
+impl NewlineRule for PosixNewlineRule {
+    fn evaluate_on_newline(&self, buf: &Buffer) -> bool {
+        let text = buf.range_graphemes_all().slice();
+        // Trailing blanks matter ("ls \ " is complete).
+        text.trim().is_empty()
+            || crate::mode::shell_completeness(text.trim_start())
+                != shell::posix::Completeness::Incomplete
     }
 }
 
@@ -156,4 +71,44 @@ pub fn make_editor_rules() -> Box<dyn EditorRules> {
         NewlineForBackSlashAndSlShSyntaxRule {},
     );
     Box::new(editor_rules)
+}
+
+/// The editor rules of POSIX-first mode: Enter goes by shell syntax only.
+pub fn make_posix_editor_rules() -> Box<dyn EditorRules> {
+    Box::new(DefaultEditorRules::custom(
+        LinerWordDividerRule {},
+        PosixNewlineRule {},
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(s: &str) -> Vec<String> {
+        let buf = Buffer::from(s);
+        get_liner_words(&buf)
+            .into_iter()
+            .map(|(a, b)| buf.range(a, b).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn liner_words() {
+        assert_eq!(words("(ls -l)"), ["(", "ls", "-l", ")"]);
+        assert_eq!(words("  a  b "), ["a", "b"]);
+        // Any whitespace splits, the lines of a multi-line buffer.
+        assert_eq!(words("(if x\n\tfoo)"), ["(", "if", "x", "foo", ")"]);
+        assert_eq!(words("a\r\nb"), ["a", "b"]);
+        // A backslash escapes a space or paren.
+        assert_eq!(words("cd my\\ dir"), ["cd", "my\\ dir"]);
+        assert_eq!(words("\\ a"), ["\\ a"]);
+        assert_eq!(words("f\\(x"), ["f\\(x"]);
+        // But not a newline (line continuation) or a tab.
+        assert_eq!(words("ls \\\nfoo"), ["ls", "\\", "foo"]);
+        assert_eq!(words("a\\\tb"), ["a\\", "b"]);
+        // An escaped backslash does not escape.
+        assert_eq!(words("a\\\\ b"), ["a\\\\", "b"]);
+        assert!(words("").is_empty());
+    }
 }

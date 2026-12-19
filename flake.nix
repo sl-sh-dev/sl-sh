@@ -25,15 +25,15 @@
 
           slosh = pkgs.rustPlatform.buildRustPackage {
             pname = "slosh";
-            version = "0.11.1";
+            version = "0.13.2";
 
             src = ./.;
 
             cargoLock = {
               lockFile = ./Cargo.lock;
               outputHashes = {
-                "sl-console-0.10.1" = "sha256-vsmqQFaVKGB4/pa0flHTcj4aCxIdRgtw336+nHGOWhM=";
-                "sl-liner-0.7.0" = "sha256-+cHY4UlVmL2BbPkh17QFI/pzOs+xBQm+s1nCRU4T5YI=";
+                "sl-console-0.11.0" = "sha256-v6LXWYhbypepjQ6c+ytsCBYpaiPPOYMDykboz1vFNWI=";
+                "sl-liner-0.8.0" = "sha256-uTd5KnwaeNtQT+oIf6AA2ClVUFCuqG9629NVEJucWDI=";
               };
             };
 
@@ -44,9 +44,6 @@
 
             buildInputs = with pkgs; [
               openssl
-            ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
-              pkgs.darwin.apple_sdk.frameworks.Security
-              pkgs.darwin.apple_sdk.frameworks.SystemConfiguration
             ];
 
             cargoBuildFlags = [ "-p" "slosh" ];
@@ -78,9 +75,6 @@
             rustToolchain
             pkg-config
             openssl
-          ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
-            pkgs.darwin.apple_sdk.frameworks.Security
-            pkgs.darwin.apple_sdk.frameworks.SystemConfiguration
           ];
 
           shellHook = ''

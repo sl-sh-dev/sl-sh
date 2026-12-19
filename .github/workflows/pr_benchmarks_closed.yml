@@ -1,0 +1,23 @@
+name: Bencher archive
+
+# A closed (or merged) PR's branch is archived in Bencher instead of benchmarked again: it
+# drops out of the branch lists and its data stays.  A merge's results come from the push to
+# main (pr_benchmarks.yml).
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  archive_pr_branch:
+    name: Archive closed PR branch with Bencher
+    # PRs from forks get no secrets.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: bencherdev/bencher@main
+      - name: Archive the PR branch
+        run: |
+          bencher archive \
+          --project sl-sh \
+          --token "${{ secrets.BENCHER_API_TOKEN }}" \
+          --branch "$GITHUB_HEAD_REF"

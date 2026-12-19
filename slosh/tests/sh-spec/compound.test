@@ -1,0 +1,371 @@
+#### brace group
+{ echo a; echo b; }
+## stdout:
+a
+b
+
+#### brace group runs in this shell
+x=1
+{ x=2; }
+echo $x
+## stdout: 2
+
+#### subshell
+(echo in sub)
+## stdout: in sub
+
+#### subshell does not change this shell
+x=1
+(x=2; cd /)
+echo $x
+## stdout: 1
+
+#### subshell cd does not change the directory
+mkdir d
+(cd d)
+test -d d && echo still here
+## stdout: still here
+
+#### subshell status
+(exit 3)
+## status: 3
+
+#### if then
+if true; then echo yes; fi
+## stdout: yes
+
+#### if else
+if false; then echo yes; else echo no; fi
+## stdout: no
+
+#### if elif
+if false; then echo 1; elif true; then echo 2; else echo 3; fi
+## stdout: 2
+
+#### if on several lines
+if true
+then
+  echo yes
+fi
+## stdout: yes
+
+#### if with a test
+x=5
+if [ "$x" -gt 3 ]; then echo big; fi
+## stdout: big
+
+#### if with no branch taken has status 0
+if false; then echo no; fi
+## status: 0
+
+#### while loop
+i=0
+while [ $i -lt 3 ]; do echo $i; i=$((i + 1)); done
+## stdout:
+0
+1
+2
+
+#### until loop
+i=0
+until [ $i -ge 2 ]; do echo $i; i=$((i + 1)); done
+## stdout:
+0
+1
+
+#### for loop
+for x in a b c; do echo $x; done
+## stdout:
+a
+b
+c
+
+#### for loop over a glob
+touch f1 f2
+for f in f*; do echo $f; done
+## stdout:
+f1
+f2
+
+#### for loop over positional parameters
+set -- p q
+for x; do echo $x; done
+## stdout:
+p
+q
+
+#### break and continue
+for x in 1 2 3 4; do
+  if [ $x = 2 ]; then continue; fi
+  if [ $x = 4 ]; then break; fi
+  echo $x
+done
+## stdout:
+1
+3
+
+#### case
+x=foo.c
+case $x in
+  *.h) echo header;;
+  *.c) echo source;;
+  *) echo other;;
+esac
+## stdout: source
+
+#### case with alternatives
+case b in a|b) echo ab;; esac
+## stdout: ab
+
+#### case with no match
+case z in a) echo a;; esac
+echo $?
+## stdout: 0
+
+#### nested loops
+for a in 1 2; do for b in x y; do echo $a$b; done; done
+## stdout:
+1x
+1y
+2x
+2y
+
+#### loop output into a pipe
+for x in b a; do echo $x; done | sort
+## stdout:
+a
+b
+
+#### while read loop
+printf 'one\ntwo\n' | while read line; do echo "got $line"; done
+## stdout:
+got one
+got two
+
+#### keywords are only keywords as the first word
+echo if then fi
+## stdout: if then fi
+
+#### continue in a nested loop goes to the outer loop
+for a in 1 2; do for b in x y; do echo $a$b; continue 2; done; done
+## stdout:
+1x
+2x
+
+#### break leaves several loops, and has status 0
+for a in 1 2; do for b in x y; do echo $a$b; false; break 2; done; done
+echo $?
+## stdout:
+1x
+0
+
+#### break outside a loop does nothing
+break
+echo after
+## stdout: after
+
+#### until and while with no pass have status 0
+false
+until true; do echo no; done
+echo $?
+while false; do echo no; done
+echo $?
+## stdout:
+0
+0
+
+#### a while loop ended by break
+while true; do echo once; break; done
+## stdout: once
+
+#### for without in, on several lines
+for x
+do
+  echo $x
+done
+echo end
+## stdout: end
+
+#### for with an empty list
+for x in; do echo no; done
+echo $?
+## stdout: 0
+
+#### a loop variable stays set after the loop
+for x in a b; do :; done
+echo $x
+## stdout: b
+
+#### case patterns: parenthesis, quoting, and an expanded pattern
+case x in (x) echo paren;; esac
+case 'a*' in 'a*') echo quoted;; esac
+y='a*'
+case abc in $y) echo pattern;; esac
+case abc in "$y") echo no;; *) echo literal;; esac
+## stdout:
+paren
+quoted
+pattern
+literal
+
+#### case with an empty arm and the last arm without ;;
+case a in a) ;; esac
+echo $?
+case b in a) echo a;; b) echo b
+esac
+## stdout:
+0
+b
+
+#### case on several lines
+case foo in
+  f*)
+    echo starts with f
+    ;;
+  *)
+    echo other
+    ;;
+esac
+## stdout: starts with f
+
+#### case inside a command substitution
+echo $(case a in a) echo yes;; esac)
+## stdout: yes
+
+#### a here-document inside if
+if true; then
+cat <<EOF
+in if
+EOF
+fi
+## stdout: in if
+
+#### redirect and pipe a loop
+for x in b a; do echo $x; done > out
+cat out
+while true; do echo w; break; done | cat
+## stdout:
+b
+a
+w
+
+#### a group in the background
+{ echo bg; } &
+wait
+## stdout: bg
+
+#### an if condition is a list
+if false; true; then echo yes; fi
+## stdout: yes
+
+#### reserved words are plain words as arguments
+echo if then fi do done { } case esac in
+## stdout: if then fi do done { } case esac in
+
+#### a reserved word out of place is a syntax error
+fi
+## status: 2
+## stderr: nonempty
+
+#### an empty body is a syntax error
+if true; then fi
+## status: 2
+## stderr: nonempty
+
+#### a bad for variable is a syntax error
+for 1 in a; do :; done
+## status: 2
+## stderr: nonempty
+
+
+#### a reserved word after a compound command needs no separator
+if (true) then echo a; fi
+if { true; } then (echo b) fi
+{ { echo c; } }
+for i in d; do for j in e; do echo $i$j; done done
+case f in f) case g in g) echo fg;; esac esac
+## stdout:
+a
+b
+c
+de
+fg
+
+#### a reserved word that doesn't end the list is still an error
+{ echo a; } if
+## status: 2
+## stderr: nonempty
+
+#### an alias can stand for a reserved word
+alias end=fi
+alias d='do echo'
+if true; then echo y; end
+for i in a; d $i; done
+## stdout:
+y
+a
+
+#### esac can be a pattern
+case esac in (esac) echo e;; esac
+## stdout: e
+
+#### a command that exits 130 doesn't stop a loop
+for i in 1 2; do sh -c 'exit 130'; echo i=$i; done
+echo rest
+## stdout:
+i=1
+i=2
+rest
+
+#### a loop with stdin redirected
+printf 'x\ny\n' > in
+for i in 1 2; do head -1; done < in
+## stdout:
+x
+y
+
+#### break in a subshell inside a loop ends the subshell (as dash; bash ignores it)
+for i in 1 2; do (break; echo no); echo i=$i; done
+for i in 1 2; do (for j in a; do break 2; done; echo no); echo j=$i; done
+for i in 1 2; do echo x | while read x; do break 2; done; echo k=$i; done
+## skip: bash
+## stdout:
+i=1
+i=2
+j=1
+j=2
+k=1
+k=2
+
+#### a bad loop count is an error and leaves the loops (dash exits the shell)
+for i in 1 2; do for j in a b; do continue 0; echo no; done; echo no; done
+echo $?
+## skip: dash
+## stdout: 1
+## stderr: nonempty
+
+#### a reserved word after a redirection is an error
+if (true) >/dev/null then echo y; fi
+## status: 2
+## stderr: nonempty
+
+#### case: ;& runs the next arm's body too, ;;& tries the next patterns
+case 1 in
+  0) echo no;;
+  1) echo m1;&
+  2) echo m2; (exit 42);&
+esac
+echo st=$?
+false
+case i in i) ;& j) echo "kept $?"; esac
+case ab in a*) echo A;;& *b) echo B;;& x) echo X;; *) echo Z;; esac
+# dash has neither.
+## skip: dash
+## stdout:
+m1
+m2
+st=42
+kept 1
+A
+B
+Z

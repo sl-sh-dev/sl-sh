@@ -14,5 +14,3 @@ compile_state = { workspace = true }
 [dev-dependencies]
 compiler_test_utils = { workspace = true }
 
-[build-dependencies]
-chrono = { workspace = true }

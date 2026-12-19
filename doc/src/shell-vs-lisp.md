@@ -34,16 +34,17 @@ $(echo ~v)
 
    - ($sh ) - like backticks, call to shell, and get back a slosh string, e.g. run this command and give me the output
       but we do not have a reader macro yet.
-           - this is not implemented w/ a reader macro but could be something like $(( )) except that might be ugly
-           - ($sh "git rev-parse --abbrev-ref HEAD 2>/dev/null")
-                - this returns a string, does more work for you
-                - (sh "git rev-parse --abbrev-ref HEAD 2>/dev/null")
-                  - Returns the exit status if foreground and the PID if background. Add the '&' to the string to background it.
+       - this is not implemented w/ a reader macro but could be something like $(( )) except that might be ugly
+       - ($sh "git rev-parse --abbrev-ref HEAD 2>/dev/null")
+         - this returns a string, does more work for you
+       - (sh "git rev-parse --abbrev-ref HEAD 2>/dev/null")
+         - Returns the exit status if foreground and the PID if background. Add the '&' to the string to background it.
 
 ```
 NOTE:
-on the CLI typing $() directly on the REPL, but if you wrapped it in say a (do $()) it would work, REPL isn't smart enough yet to
-pass the $() to the LISP repl 
+At the prompt, a line that starts with $( is a shell command (command substitution, as in sh).
+To use the Lisp $() reader macro at the prompt, wrap it in a form: (do $(...)).
+See "Shell or Lisp: How Slosh Reads a Line".
 ```
 
 ### bash precedent

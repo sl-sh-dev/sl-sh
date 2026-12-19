@@ -1,0 +1,210 @@
+# Error messages.  The cases pass with any sh (status and stdout); `## our-stderr:` checks
+# the exact first line of stderr from slosh and shell only (bash and dash word theirs
+# differently), so a change to a message shows up here.
+
+#### a command that isn't found
+nosuch_cmd_x
+## status: 127
+## our-stderr: sh: line 1: nosuch_cmd_x: command not found
+
+#### a syntax error names the token
+echo a; fi
+## status: 2
+## our-stderr: sh: line 1: syntax error near unexpected token `fi'
+
+#### a redirection that can't open its file
+echo hi > /nonexistent_dir/x
+## status: nonzero
+## our-stderr: sh: line 1: /nonexistent_dir/x: No such file or directory
+
+#### a substitution the shell doesn't know
+echo ${x!y}
+## status: nonzero
+## our-stderr: sh: line 1: ${x!y}: bad substitution
+
+#### assigning a readonly variable
+readonly r=1; r=2; echo after
+## status: nonzero
+## our-stderr: sh: line 1: r: readonly variable
+
+#### set -u and an unset variable
+set -u; echo $unset_var; echo after
+## status: nonzero
+## our-stderr: sh: line 1: unset_var: unbound variable
+
+#### cd to a missing directory
+cd /nonexistent_dir
+## status: nonzero
+## our-stderr: sh: line 1: cd: /nonexistent_dir: No such file or directory
+
+#### division by zero
+echo $((1/0))
+## status: nonzero
+## our-stderr: sh: line 1: 1/0: division by 0 (error token is "0")
+
+#### an arithmetic syntax error
+echo $((1 +))
+## status: nonzero
+## our-stderr: sh: line 1: 1 +: arithmetic syntax error: operand expected (error token is "+")
+
+#### exit with a word
+exit foo
+## status: 2
+## our-stderr: sh: line 1: exit: foo: numeric argument required
+
+#### . of a missing file
+. /nonexistent_file
+## status: nonzero
+## our-stderr: sh: line 1: /nonexistent_file: No such file or directory
+
+#### a file that isn't executable
+printf 'echo hi\n' > f; ./f
+## status: 126
+## our-stderr: sh: line 1: ./f: Permission denied
+
+#### trap with an unknown signal
+trap x BADSIG
+## status: 1
+## our-stderr: sh: line 1: trap: BADSIG: invalid signal specification
+
+#### kill with an unknown signal
+kill -BADSIG $$
+## status: nonzero
+## our-stderr: sh: line 1: kill: BADSIG: invalid signal specification
+
+#### [ with a word for a number
+[ 1 -eq a ]
+## status: 2
+## our-stderr: sh: line 1: [: a: integer expected
+
+#### wait for a job that doesn't exist
+wait %9
+## status: nonzero
+## our-stderr: sh: line 1: wait: %9: no such job
+
+#### printf with a word for a number
+printf '%d\n' abc
+## stdout:
+0
+## status: 1
+## our-stderr: sh: line 1: printf: abc: invalid number
+
+#### alias of a name that isn't one
+alias nosuch
+## status: 1
+## our-stderr: sh: line 1: alias: nosuch: not found
+
+#### ulimit with a word for a number
+ulimit -n abc
+## status: nonzero
+## our-stderr: sh: line 1: ulimit: abc: invalid number
+
+#### the line number of an error on line 3
+echo a
+echo b
+nosuch_on_line_3
+## stdout:
+a
+b
+## status: 127
+## our-stderr: sh: line 3: nosuch_on_line_3: command not found
+
+#### an error in a function names the line in the function
+f() {
+  nosuch_in_f
+}
+f
+## status: 127
+## our-stderr: sh: line 2: nosuch_in_f: command not found
+
+#### an input redirection from a missing file
+cat < /nonexistent_file
+## status: nonzero
+## our-stderr: sh: line 1: /nonexistent_file: No such file or directory
+
+#### for with a name that isn't a name
+for 1 in a; do :; done
+## status: 2
+## our-stderr: sh: line 1: `1': not a valid identifier
+
+#### export of a name that isn't a name
+export 'a b=1'
+## status: nonzero
+## our-stderr: sh: line 1: export: `a b=1': not a valid identifier
+
+#### getopts with an unknown option
+getopts ab o -x
+## our-stderr: sh: illegal option -- x
+
+#### umask with a mode that isn't octal
+umask 999
+## status: nonzero
+## our-stderr: sh: line 1: umask: 999: octal number out of range
+
+#### a syntax error on line 4
+echo a
+if true; then
+  echo b
+fi fi
+## stdout:
+a
+## status: 2
+## our-stderr: sh: line 4: syntax error near unexpected token `fi'
+
+#### shift past the parameters
+shift 3
+## status: nonzero
+## our-stderr: sh: line 1: shift: 3: shift count out of range
+
+#### an arithmetic syntax error after a name
+echo $((x+))
+## status: nonzero
+## our-stderr: sh: line 1: x+: arithmetic syntax error: operand expected (error token is "+")
+
+#### unset of a name that isn't a name
+unset -v 'a b'
+## status: nonzero
+## our-stderr: sh: line 1: unset: `a b': not a valid identifier
+
+#### test with an operator and no operand
+test 1 -gt
+## status: 2
+## our-stderr: sh: line 1: test: 1: unary operator expected
+
+#### an unterminated if is an error at the end of the text
+if true; then echo a
+## skip-mode: file stdin
+# (-c's text has no final newline: line 1; a file's or stdin's is on line 2.)
+## status: 2
+## our-stderr: sh: line 1: syntax error: unexpected end of file
+
+#### an unterminated quote is an error at the end of a file, on the line it opens on (bash)
+echo 'abc
+## skip-mode: c
+## status: 2
+## our-stderr: sh: line 1: unexpected EOF while looking for matching `''
+
+#### ${x:?word} writes the word
+x=; echo ${x:?custom message}; echo after
+## status: nonzero
+## our-stderr: sh: line 1: x: custom message
+
+#### a quote or ${ that a file ends in is an error on the line it opens on (bash)
+printf 'echo a\necho "x\n' > s.sh
+$SH s.sh 2>&1; echo "status $?"
+printf 'echo a\necho ${x\n' > s.sh
+$SH s.sh 2>&1; echo "status $?"
+printf 'echo a\n\necho `x\n\n' > s.sh
+$SH s.sh 2>&1; echo "status $?"
+# dash reports other lines, in its own words.
+## skip: dash
+## stdout:
+a
+s.sh: line 2: unexpected EOF while looking for matching `"'
+status 2
+a
+s.sh: line 2: unexpected EOF while looking for matching `}'
+status 2
+a
+s.sh: line 3: unexpected EOF while looking for matching ``'
+status 2
