@@ -333,13 +333,20 @@ fn exec_at_the_prompt_gives_the_terminal_back() {
     let script = format!("'{}' -i; echo back; read x; echo got-$x", shell_path());
     let mut term = Term::start("l25", "/bin/sh", &["-c", &script], &[]);
     term.sync();
-    // An exec that fails leaves the shell with the terminal, reading and running jobs.
+    // An exec that fails leaves the shell with the terminal, reading and running jobs: it is
+    // still its process group's leader.  (getpgid from here: the nix build sandbox has no ps.)
     term.send("exec /nonexistent/x\r");
     term.sync();
-    term.run(
-        "[ $(ps -o pgid= -p $$) = $$ ] && echo own-$((2+2))",
-        "own-4\r\n",
-    );
+    let pid: i32 = term
+        .output_of("echo pid-$$-")
+        .split("pid-")
+        .filter_map(|rest| rest.split('-').next()?.parse().ok())
+        .next()
+        .expect("the shell's pid");
+    // SAFETY: getpgid only takes an integer.
+    let pgid = unsafe { libc::getpgid(pid) };
+    assert_eq!(pgid, pid, "the shell is not its process group's leader");
+    term.run("echo own-$((2+2))", "own-4\r\n");
     term.send("exec true\r");
     term.expect("back\r\n");
     term.pause(Duration::from_millis(300));

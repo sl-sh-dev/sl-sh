@@ -297,11 +297,11 @@ x
 #### with stdin closed, pipelines, background jobs and $(...) still get their fds
 exec <&-
 echo a | cat
-/bin/echo b | tr b B
+echo b | tr b B
 cat </dev/null & wait $!
 echo "bg $?"
 exec 3>&1 1>&-
-x=$(/bin/echo c)
+x=$(echo c)
 exec 1>&3
 echo "x=$x"
 # (Closing stdin closes a script read from it.)

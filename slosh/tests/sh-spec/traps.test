@@ -146,7 +146,7 @@ trap -p INT
 
 #### a CHLD trap doesn't run again for its own commands
 trap 'echo c' CHLD
-/usr/bin/true
+sleep 0
 :
 trap - CHLD
 ## stdout: c

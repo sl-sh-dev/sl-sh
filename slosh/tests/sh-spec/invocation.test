@@ -116,7 +116,7 @@ rc=126
 #### with PATH unset, a name without / is not found
 unset PATH
 ls /dev/null 2>/dev/null; echo "rc=$?"
-/bin/echo slash runs
+/bin/sh -c 'echo slash runs'
 ## stdout:
 rc=127
 slash runs

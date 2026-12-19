@@ -583,7 +583,9 @@ SHLVL=3
 1
 
 #### a PATH the shell supplies itself isn't exported (bash, dash)
-env -u PATH $SH -c 'case $PATH in */bin*) echo has-path;; esac; /usr/bin/env | /usr/bin/grep -c "^PATH="; exit 0'
+E=$(command -v env)
+env -u PATH $SH -c 'case $PATH in */bin*) echo has-path;; esac'
+env -u PATH $SH -c "$E" | grep -c "^PATH=" || true
 ## stdout:
 has-path
 0
