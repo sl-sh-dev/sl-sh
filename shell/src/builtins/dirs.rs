@@ -403,15 +403,22 @@ mod tests {
 
     #[test]
     fn logical_paths() {
-        assert_eq!(
-            canonical_logical(Path::new("/usr/./bin/../bin/.."), true).unwrap(),
-            PathBuf::from("/usr")
-        );
+        // The test makes the directories it needs: the nix build sandbox has no /usr/bin.
+        let base = std::env::temp_dir().join(format!("sl-sh-logical-paths-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("bin")).expect("make the test's bin dir");
+        std::fs::write(base.join("file"), b"").expect("make the test's file");
+
+        // . is dropped and .. removes the name before it, which is a directory.
+        assert_eq!(canonical_logical(&base.join("./bin/../bin/.."), true).unwrap(), base);
         assert_eq!(
             canonical_logical(Path::new("/../.."), true).unwrap(),
             PathBuf::from("/")
         );
         // .. after a name that isn't a directory is an error (as cd file/.. in sh).
+        assert!(canonical_logical(&base.join("file/.."), true).is_err());
+        // A missing name is an error too.
         assert!(canonical_logical(Path::new("/no-such-dir-here/.."), true).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
