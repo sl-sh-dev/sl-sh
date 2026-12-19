@@ -409,7 +409,10 @@ mod tests {
         std::fs::write(base.join("file"), b"").expect("make the test's file");
 
         // . is dropped and .. removes the name before it, which is a directory.
-        assert_eq!(canonical_logical(&base.join("./bin/../bin/.."), true).unwrap(), base);
+        assert_eq!(
+            canonical_logical(&base.join("./bin/../bin/.."), true).unwrap(),
+            base
+        );
         assert_eq!(
             canonical_logical(Path::new("/../.."), true).unwrap(),
             PathBuf::from("/")
