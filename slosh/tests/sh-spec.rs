@@ -39,6 +39,9 @@
 //! ## skip-mode: stdin      (SH_SPEC_MODEs that do not run this case)
 //! ## requires: ps          (programs the case needs on PATH; it is skipped where any is
 //!                           missing, as the nix build sandbox's PATH has none by default)
+//! ## requires-standard: cat (programs command -p must find on the standard PATH, /bin and
+//!                           /usr/bin; skipped where any is missing, as the nix build sandbox
+//!                           has no /bin and no /usr/bin)
 //! ## slosh-fails: reason   (slosh does not pass this yet)
 //! # a comment              (between directives)
 //! ```
@@ -85,6 +88,8 @@ struct Case {
     skip_mode: Vec<String>,
     /// Programs the case needs on PATH: it is skipped where any is missing.
     requires: Vec<String>,
+    /// Programs command -p must find on the standard PATH: skipped where any is missing.
+    requires_standard: Vec<String>,
     slosh_fails: Option<String>,
     /// Line number (from 0) of the slosh-fails line.
     slosh_fails_line: Option<usize>,
@@ -152,6 +157,7 @@ fn parse_file(path: &Path) -> Result<CaseFile, String> {
             skip: Vec::new(),
             skip_mode: Vec::new(),
             requires: Vec::new(),
+            requires_standard: Vec::new(),
             slosh_fails: None,
             slosh_fails_line: None,
         };
@@ -200,6 +206,9 @@ fn parse_file(path: &Path) -> Result<CaseFile, String> {
                 "our-stderr" => case.our_stderr = Some(value.to_string()),
                 "skip" => case.skip = value.split_whitespace().map(String::from).collect(),
                 "requires" => case.requires = value.split_whitespace().map(String::from).collect(),
+                "requires-standard" => {
+                    case.requires_standard = value.split_whitespace().map(String::from).collect()
+                }
                 "skip-mode" => {
                     case.skip_mode = value.split_whitespace().map(String::from).collect();
                     if let Some(mode) = case.skip_mode.iter().find(|m| Mode::from(m).is_none()) {
@@ -249,6 +258,15 @@ fn have_tool(name: &str) -> bool {
     let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     std::env::split_paths(&path).any(|dir| {
         fs::metadata(dir.join(name))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// Whether `command -p` would find a program: on the standard PATH (confstr's _CS_PATH), whose
+/// directories are /bin and /usr/bin on Linux and macOS.
+fn have_standard_tool(name: &str) -> bool {
+    ["/bin", "/usr/bin"].iter().any(|dir| {
+        fs::metadata(format!("{dir}/{name}"))
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
 }
@@ -564,6 +582,13 @@ fn main() {
                 continue;
             }
             if case.requires.iter().any(|tool| !have_tool(tool)) {
+                continue;
+            }
+            if case
+                .requires_standard
+                .iter()
+                .any(|tool| !have_standard_tool(tool))
+            {
                 continue;
             }
             cases.push(case);
