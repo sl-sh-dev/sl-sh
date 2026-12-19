@@ -1,0 +1,650 @@
+# Running script files and -c with arguments: $SH is the shell under test.
+
+#### a #!/bin/sh script gets $0 and its arguments
+printf '#!/bin/sh\necho "0=$0 1=$1 #=$#"\n' > s
+$SH ./s a b
+## stdout: 0=./s 1=a #=2
+
+#### -c's operands are $0 and the positional parameters
+$SH -c 'echo "0=$0 1=$1 #=$#"' name a b
+## stdout: 0=name 1=a #=2
+
+#### a script's commands run in order, functions and loops included
+cat > s <<'EOF'
+#!/bin/sh
+# a comment
+f() { echo "f: $*"; }
+f x y
+for i in 1 2; do
+  echo "loop $i"
+done
+( echo sub )
+EOF
+$SH ./s
+## stdout:
+f: x y
+loop 1
+loop 2
+sub
+
+#### a script's status is its last command's, or exit's
+printf 'true\nfalse\n' > a.sh
+$SH a.sh; echo "st=$?"
+printf 'echo hi\nexit 7\necho no\n' > b.sh
+$SH b.sh; echo "st=$?"
+## stdout:
+st=1
+hi
+st=7
+
+#### a script can use fds 3-9
+printf 'exec 3>out\necho three >&3\nexec 3>&-\ncat out\n' > s.sh
+$SH s.sh
+## stdout: three
+
+#### a missing script is status 127
+$SH ./nosuch.sh 2>/dev/null; echo "st=$?"
+## skip: dash
+## stdout: st=127
+
+#### a command reading stdin doesn't read the script
+printf 'read line\necho "got $line"\necho after\n' > r.sh
+echo input | $SH r.sh
+## stdout:
+got input
+after
+
+#### a syntax error ends the script after the commands before it
+printf 'echo one\nif then\necho two\n' > e.sh
+$SH e.sh 2>/dev/null; echo "st=$?"
+## stdout:
+one
+st=2
+
+#### #!/usr/bin/env bash, a .sh name, or --posix make a POSIX script
+printf '#!/usr/bin/env bash\n( echo env )\n' > e1
+printf '( echo ext )\n' > e2.sh
+printf '( echo flag )\n' > e3
+$SH ./e1; $SH e2.sh; $SH --posix e3
+## skip: bash dash
+## stdout:
+env
+ext
+flag
+
+#### a script without those is Lisp
+printf '(prn "lisp")\n' > l
+$SH l
+## skip: bash dash shell
+## stdout: lisp
+
+#### a POSIX script doesn't load init.slosh
+echo '(prn "from init")' > .config/slosh/init.slosh
+printf '#!/bin/sh\necho script\n' > s
+$SH ./s
+## skip: bash dash
+## stdout: script
+
+#### --posix stdin runs every line as shell commands
+printf '(echo sub)\n' | $SH --posix
+## skip: bash dash
+## stdout: sub
+
+#### errors that end a script (POSIX 2.8.1)
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'echo ${x?}'
+t 'echo $((1/0))'
+t 'readonly r=1; r=2'
+t 'readonly r=1
+r=2 :'
+t 'export 1x=2'
+t 'unset -Z'
+t '. ./nosuch'
+t "eval 'if'"
+t 'return 1'
+t ': < nosuch'
+## stdout:
+ended
+ended
+ended
+ended
+ended
+ended
+ended
+ended
+ended
+ended
+
+#### errors that don't end a script
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'nosuchcmd'
+t 'cat < nosuch'
+t '{ echo in; } < nosuch'
+t 'cd /nosuch'
+t 'command export 1x=2'
+t '( echo ${x?} ) || echo "sub failed"'
+t 'y=$(echo ${x?})'
+## stdout:
+after
+after
+after
+after
+after
+sub failed
+after
+after
+
+#### shift past the end and (( )) errors don't end a script (bash)
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'shift 3'
+t '((1 +))'
+## skip: dash
+## stdout:
+after
+after
+
+#### an assignment error before a command ends a script (POSIX, dash)
+printf 'readonly r=1; r=2 true\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+## skip: bash
+## stdout: ended
+
+#### an error in Lisp's sh doesn't end a Lisp script
+printf '(sh "readonly zz=1; zz=2")\n(prn "after")\n' > l
+$SH l 2>/dev/null
+## skip: bash dash shell
+## stdout: after
+
+
+#### ... nor one read from stdin or given with -c
+printf '(sh "readonly zz=1; zz=2")\n(prn "after")\necho shell\n' | $SH 2>/dev/null
+$SH -c '(sh "readonly zz=1; zz=2") (prn "after-c")' 2>/dev/null
+## skip: bash dash shell
+## stdout:
+2
+after
+shell
+2
+after-c
+
+#### $LINENO counts the script's lines
+cat > l.sh <<'EOF'
+echo "line $LINENO"
+f() {
+  echo "in f $LINENO"
+}
+
+f
+x=$(
+  echo sub $LINENO)
+echo $x
+cat <<END
+doc $LINENO
+END
+EOF
+$SH l.sh
+## skip: dash
+## stdout:
+line 1
+in f 3
+sub 8
+doc 10
+
+#### eval counts lines from its own
+printf 'echo a\neval "echo ev \\$LINENO\necho ev2 \\$LINENO"\n' > l.sh
+$SH l.sh
+## skip: dash
+## stdout:
+a
+ev 2
+ev2 3
+
+#### error messages say the script and line
+printf 'echo a\n\nnosuchcmd\n' > l.sh
+$SH ./l.sh 2>&1 >/dev/null | sed 's/: [^:]*$//'
+## skip: dash
+## stdout: ./l.sh: line 3: nosuchcmd
+
+#### a . file's errors say its name and line
+printf 'echo in\nnosuchsrc\n' > inc.sh
+printf '. ./inc.sh\n' > l.sh
+$SH l.sh 2>&1 >/dev/null | sed 's/: [^:]*$//'
+## skip: dash
+## stdout: ./inc.sh: line 2: nosuchsrc
+
+#### sh-source runs a shell file in this shell from Lisp
+printf 'X_IN="$1 $#"\nf_in() { echo "f_in $X_IN"; }\nreturn 3\necho not reached\n' > src.sh
+printf '(prn "st" (sh-source "./src.sh" "a" "b"))\n(sh "f_in; echo args=$#")\n' > l
+$SH l
+## skip: bash dash shell
+## stdout:
+st3
+f_in a 2
+args=0
+
+#### sh-source looks for a name without a / in PATH only, as .
+mkdir -p d
+printf 'echo from-path\n' > d/inpath.sh
+printf 'echo from-here\n' > here.sh
+printf '(prn "st" (sh-source "here.sh"))\n(sh "PATH=$PWD/d:$PATH")\n(prn "st" (sh-source "inpath.sh"))\n(prn "st" (sh-source "./here.sh"))\n' > l
+$SH l 2>&1 | sed 's/^[^:]*: //'
+## skip: bash dash shell
+## stdout:
+.: here.sh: file not found
+st1
+from-path
+st0
+from-here
+st0
+
+#### an error that ends a script ends only the sh-source file
+printf 'echo in\necho ${x?}\necho not reached\n' > src.sh
+printf '(prn "st" (sh-source "./src.sh"))\n(prn "after")\n' > l
+$SH l 2>/dev/null
+## skip: bash dash shell
+## stdout:
+in
+st2
+after
+
+#### a script's background jobs ignore SIGINT and read /dev/null
+cat > bg.sh <<'EOF'
+sh -c 'kill -INT $$; echo simple-survived' & wait
+( sh -c 'kill -INT $$; echo sub-survived' ) & wait
+{ sh -c 'kill -INT $$; echo brace-survived'; } & wait
+sh -c 'kill -INT $$; echo pipe-survived' | cat & wait
+( cat; echo "cat st=$?" ) & wait
+exec 3<&0
+cat <&3 & wait
+echo end
+EOF
+echo from-stdin | $SH bg.sh
+## stdout:
+simple-survived
+sub-survived
+brace-survived
+pipe-survived
+cat st=0
+from-stdin
+end
+
+#### an error under ! still ends a script, with a failing status
+printf '! echo ${u?}\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+printf 'f() { ! echo ${u?}; }; f\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+## stdout:
+ended
+ended
+
+#### exec's redirection and assignment errors end a script, but not under command
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'exec 3</nonexistent'
+t 'readonly r=1; r=2 exec'
+t 'exec >/nonexistent/x /bin/echo hi'
+t 'f() { exec 3</nonexistent; echo in-f; }; f'
+t 'command exec 3</nonexistent'
+t 'readonly r=1; for r in 1; do :; done'
+## stdout:
+ended
+ended
+ended
+ended
+after
+ended
+
+#### a count that isn't a number ends a script; one out of range doesn't (bash)
+t() { printf '%s\necho after\n' "$1" > e.sh; $SH e.sh 2>/dev/null || echo "ended"; }
+t 'shift abc'
+t 'for i in 1; do continue abc; done'
+t 'f() { return abc; }; f'
+t 'for i in 1; do break 0; done'
+t 'for i in 1; do break 1 2; done'
+t 'f() { return 1 2; }; f'
+## skip: dash
+## stdout:
+ended
+ended
+ended
+after
+after
+after
+
+#### -c's errors are named by its $0
+$SH -c 'echo a
+nosuchcmd' myname 2>&1 >/dev/null | sed 's/: [^:]*$//'
+## skip: dash
+## stdout: myname: line 2: nosuchcmd
+
+#### a script from a pipe or /dev/stdin is read whole
+echo 'echo hi' | $SH --posix /dev/stdin
+## skip: dash
+## stdout: hi
+
+#### a script can use fd 10
+printf 'exec 10>f10\necho ten >&10\nexec 10>&-\ncat f10\n' > fd.sh
+$SH fd.sh
+## skip: dash
+## stdout: ten
+
+#### a directory is not a script
+mkdir -p d.sh
+$SH d.sh 2>/dev/null
+echo st=$?
+## skip: dash
+## stdout: st=126
+
+#### a function's errors name the file it was defined in
+printf 'g() {\n  echo "in g $LINENO"\n  nosuchcmd_g\n}\n' > b.sh
+printf '. ./b.sh\ng\n' > a.sh
+$SH a.sh 2>&1 | sed 's/: [^:]*$//'
+## skip: dash
+## stdout:
+in g 2
+./b.sh: line 3: nosuchcmd_g
+
+#### an alias's newlines are not lines of the script
+cat > al.sh <<'EOF'
+alias nl3='echo a
+echo b
+'
+if true; then nl3
+fi
+echo "l6 $LINENO"
+EOF
+$SH al.sh
+## skip: dash
+## stdout:
+a
+b
+l6 6
+
+#### a . file and eval run the lines before a syntax error
+printf 'echo s1\n\nfi\necho s2\n' > syn.sh
+. ./syn.sh 2>/dev/null
+echo "after $?"
+(eval 'echo e1
+(') 2>/dev/null || :
+## skip: dash
+## stdout:
+s1
+after 2
+e1
+
+#### the end of a script ends a here-document, and a backslash at the end is itself
+printf 'cat <<EOF\nhello\n' > h.sh
+$SH h.sh 2>/dev/null
+printf 'echo a \\' > b.sh
+$SH b.sh
+printf 'echo a \\\n' > b.sh
+$SH b.sh
+## stdout:
+hello
+a \
+a
+
+#### $LINENO in Lisp's sh is the line of the form
+printf 'echo a\n\n(do (sh "echo l3 $LINENO") nil)\n' | $SH
+## skip: bash dash shell
+## stdout:
+a
+l3 3
+
+#### a long script is read as it runs, not again for each line
+{ echo 'cat <<EOF'; i=0; while [ $i -lt 3000 ]; do echo "line $i"; i=$((i + 1)); done; echo EOF; echo 'echo done'; } > long.sh
+$SH long.sh | tail -2
+## stdout:
+line 2999
+done
+
+#### a line cut where a read of the script stops is still one line
+{ printf '#'; head -c 65526 /dev/zero | tr '\0' x; printf '\necho a > o.txt; cat o.txt\n'; } > cut.sh
+$SH cut.sh
+{ printf '#'; head -c 65530 /dev/zero | tr '\0' x; printf '\nfinish() { echo F; }; finish\n'; } > cut.sh
+$SH cut.sh
+{ printf '#'; head -c 65524 /dev/zero | tr '\0' x; printf '\ncat <<EOF\nx\nEOFX\ny\nEOF\n'; } > cut.sh
+$SH cut.sh
+## stdout:
+a
+F
+x
+EOFX
+y
+
+#### a script from a pipe that pauses mid-line
+{ printf 'echo a >'; sleep 0.2; printf ' p.out\ncat p.out\n'; } | $SH --posix /dev/stdin
+## skip: dash
+## stdout: a
+
+#### too many arguments is status 2
+printf 'for i in 1; do continue 1 2; done\necho $?\nf() { return 1 2; }\nf\necho $?\n' > m.sh
+$SH m.sh 2>/dev/null
+## skip: dash
+## stdout:
+2
+2
+
+#### a directory is not a script, whatever its name
+mkdir -p dd
+$SH dd 2>/dev/null
+echo st=$?
+## skip: dash
+## stdout: st=126
+
+#### the end-of-file here-document warning is printed once
+printf 'echo `cat <<E\nx`' > w.sh
+$SH w.sh 2>&1 | grep -c warning
+## skip: dash
+## stdout: 1
+
+#### a program last in -c text doesn't replace slosh after Lisp ran (its files are written)
+$SH -c '(def f (fopen "x.txt" :create :truncate)) (fpr f "data")
+/usr/bin/true' >/dev/null
+cat x.txt; echo
+## skip: bash dash shell
+## stdout: data
+
+#### Lisp's cd takes no options and doesn't use CDPATH
+mkdir -p -- -foo src cp/src
+printf '(prn (cd "-foo"))\n(cd "..")\n(prn (cd ""))\n(cd "src")\n(prn (str (fs-base (env "PWD"))) (fs-exists? "../cp"))\n' > l
+CDPATH=$PWD/cp $SH l
+## skip: bash dash shell
+## stdout:
+true
+true
+srctrue
+
+#### a long here-document read from a pipe and from -c isn't parsed again for every line
+i=0; { echo 'cat <<EOF | wc -l'; while [ $i -lt 6000 ]; do echo "line $i"; i=$((i+1)); done; echo EOF; } > big.sh
+cat big.sh | $SH | tr -d ' '
+$SH -c "$(cat big.sh)" | tr -d ' '
+## stdout:
+6000
+6000
+
+#### long continued, quoted and chained commands read from a pipe aren't parsed again for every line
+i=0; { printf '%s\n' 'set -- \'; while [ $i -lt 3000 ]; do printf '%s\n' 'a \'; i=$((i+1)); done; printf '%s\n' b 'echo $#'; } > cont.sh
+i=0; { printf '%s\n' "x='"; while [ $i -lt 3000 ]; do printf '%s\n' line; i=$((i+1)); done; printf '%s\n' "'" 'echo ${#x}'; } > quote.sh
+i=0; { while [ $i -lt 3000 ]; do printf '%s\n' 'true &&'; i=$((i+1)); done; printf '%s\n' 'echo chain'; } > chain.sh
+i=0; { printf '%s\n' 'case a in'; while [ $i -lt 3000 ]; do printf '%s\n' "p$i) echo $i;;"; i=$((i+1)); done; printf '%s\n' 'a) echo case;;' esac; } > case.sh
+i=0; { printf '%s\n' 'if false; then :'; while [ $i -lt 1000 ]; do printf '%s\n' "elif [ $i = x ]; then echo $i"; i=$((i+1)); done; printf '%s\n' 'else echo elif' fi; } > elif.sh
+i=0; { printf '%s\n' 'if true; then'; while [ $i -lt 3000 ]; do printf '%s\n' 'true &&'; i=$((i+1)); done; printf '%s\n' 'echo nested' fi; } > nested.sh
+for f in cont quote chain case elif nested; do cat $f.sh | $SH; done
+## stdout:
+3001
+15001
+chain
+case
+elif
+nested
+
+#### a syntax error found while a command read from a pipe waits for a quote or a continuation
+printf 'echo one\necho "$(\nfi\n)"\necho two\n' | $SH 2>err
+sed -n '1s/.*line \([0-9]*\).*/error on line \1/p' err
+printf 'echo one\necho a \\\n) \\\nb\necho two\n' | $SH 2>err
+sed -n '1s/.*line \([0-9]*\).*/error on line \1/p' err
+# dash: the same, its messages don't say "line".
+## skip: dash
+## stdout:
+one
+error on line 3
+one
+error on line 3
+
+#### Lisp output to a closed pipe is a Lisp error, not a panic
+printf '(loop (i) (0) (do (prn "y") (recur (+ i 1))))\n' > l
+$SH l 2>err | head -1
+grep -q panicked err || echo no-panic
+## skip: bash dash shell
+## stdout:
+y
+no-panic
+
+#### a Lisp error in -c text doesn't start the debugger
+$SH -c '(err "boom")
+echo after' </dev/null 2>/dev/null
+ls history_debug 2>/dev/null; echo done
+## skip: bash dash shell
+## stdout:
+after
+done
+
+#### sh -i goes on after the line a syntax error is on, not the whole command
+printf 'if true; then\n  : 1\n  echo ) ; echo dropped\nfi\necho c1\necho c2\n' > typed.sh
+$SH -i typed.sh 2>/dev/null
+## stdout:
+c1
+c2
+## skip: bash dash slosh
+
+#### a binary file given as the script is refused, as in bash
+printf 'ec\0ho hi\n' > nul.sh
+$SH nul.sh 2>err
+echo "status $?"
+grep -c 'cannot execute binary file' err
+printf '\177ELF\1\1\1\0' > elf.sh
+$SH elf.sh 2>/dev/null
+echo "status $?"
+printf '#!/bin/sh\necho a\0\n' > bang.sh
+$SH bang.sh 2>/dev/null
+echo "status $?"
+printf 'echo text\n' > ok.sh
+$SH ok.sh
+# dash parses it as text.
+## skip: dash
+## stdout:
+status 126
+1
+status 126
+status 126
+text
+
+#### a script name that isn't in the current directory is looked for in PATH, as in bash
+mkdir p
+echo 'echo "from path $0"' > p/inpath.sh
+PATH=$PWD/p:$PATH $SH inpath.sh
+echo 'echo from here' > p/both.sh
+echo 'echo "from here $0"' > both.sh
+PATH=$PWD/p:$PATH $SH both.sh
+$SH nosuch.sh 2>/dev/null
+echo "status $?"
+# dash doesn't look in PATH.
+## skip: dash
+## stdout:
+from path inpath.sh
+from here both.sh
+status 127
+
+#### an inherited LINENO doesn't stop $LINENO counting, as in bash
+printf 'echo "$LINENO"\necho "$LINENO"\n' > l.sh
+LINENO=50 $SH l.sh
+# dash keeps the inherited value.
+## skip: dash
+## stdout:
+1
+2
+
+#### SHLVL counts nested shells, and exec doesn't, as in bash
+SHLVL=3 $SH -c 'echo "$SHLVL"; env | grep "^SHLVL="'
+SHLVL=3 $SH -c 'exec env' | grep '^SHLVL='
+SHLVL=x $SH -c 'echo "$SHLVL"'
+SHLVL=-5 $SH -c 'echo "$SHLVL"'
+env -u SHLVL $SH -c 'echo "$SHLVL"'
+SHLVL=999 $SH -c 'echo "$SHLVL"' 2>/dev/null
+# dash doesn't count.
+## skip: dash
+## stdout:
+4
+SHLVL=4
+SHLVL=3
+1
+0
+1
+1
+
+#### a PATH the shell supplies itself isn't exported (bash, dash)
+E=$(command -v env)
+env -u PATH $SH -c 'case $PATH in */bin*) echo has-path;; esac'
+env -u PATH $SH -c "$E" | grep -c "^PATH=" || true
+## stdout:
+has-path
+0
+
+#### an expansion error ends a script with status 2, as in dash
+$SH -c 'echo ${x?}; echo after' 2>/dev/null
+echo "unset $?"
+$SH -c 'echo $((1/0)); echo after' 2>/dev/null
+echo "arith $?"
+$SH -c 'set -u; echo "$nope"; echo after' 2>/dev/null
+echo "nounset $?"
+$SH -c 'readonly r=1; r=2; echo after' 2>/dev/null
+echo "readonly $?"
+$SH -c 'echo hi > ${x?}; echo after' 2>/dev/null
+echo "target $?"
+# bash --posix: 127 (or 1).
+## skip: bash
+## stdout:
+unset 2
+arith 2
+nounset 2
+readonly 2
+target 2
+
+#### an assignment error before a special built-in or in for is status 2 too
+$SH -c 'readonly r=1; r=2 :; echo after' 2>/dev/null
+echo "special $?"
+$SH -c 'readonly r=1; for r in 1; do :; done; echo after' 2>/dev/null
+echo "for $?"
+$SH -c 'readonly r=1; r=2 true; echo after' 2>/dev/null
+echo "regular $?"
+# bash --posix: 127, 127 and 1; dash: 2 for the regular built-in too.
+## skip: bash dash
+## stdout:
+special 2
+for 2
+regular 1
+
+#### exec lowers SHLVL except in a ( ) subshell, and sets it even if unset (bash)
+SHLVL=3 $SH -c 'exec env | grep "^SHLVL="'
+SHLVL=3 $SH -c 'x=$(exec env); echo "$x" | grep "^SHLVL="'
+SHLVL=3 $SH -c '(exec env) | grep "^SHLVL="'
+SHLVL=3 $SH -c 'unset SHLVL; exec env' | grep '^SHLVL='
+## skip: dash
+## stdout:
+SHLVL=3
+SHLVL=3
+SHLVL=4
+SHLVL=0
+
+#### long && chains in ( ) and $( ), and a long $(( )), read from a pipe
+{ echo 'x=$(echo start &&'; i=0; while [ $i -lt 3000 ]; do echo "  : $i &&"; i=$((i+1)); done
+  echo '  echo end)'; echo 'echo "$x" | wc -l'
+  echo '((cd / ) &&'; i=0; while [ $i -lt 3000 ]; do echo "  : $i &&"; i=$((i+1)); done
+  echo '  echo sub)'
+  echo 'echo $((1 +'; i=0; while [ $i -lt 3000 ]; do echo "  1 +"; i=$((i+1)); done
+  echo '  1))'; } > s.txt
+cat s.txt | $SH | tr -d ' '
+## stdout:
+2
+sub
+3002

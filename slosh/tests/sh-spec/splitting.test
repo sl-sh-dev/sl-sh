@@ -1,0 +1,84 @@
+#### unquoted variable is split
+x='a   b c'
+printf '[%s]\n' $x
+## stdout:
+[a]
+[b]
+[c]
+
+#### quoted variable is not split
+x='a   b c'
+printf '[%s]\n' "$x"
+## stdout: [a   b c]
+
+#### command substitution is split
+printf '[%s]\n' $(echo a b)
+## stdout:
+[a]
+[b]
+
+#### quoted command substitution is not split
+printf '[%s]\n' "$(echo a b)"
+## stdout: [a b]
+
+#### IFS changes splitting
+x=a:b::c
+IFS=:
+printf '[%s]\n' $x
+## stdout:
+[a]
+[b]
+[]
+[c]
+
+#### leading and trailing blanks are dropped
+x='  a b  '
+printf '[%s]\n' $x
+## stdout:
+[a]
+[b]
+
+#### positional parameters
+set -- 'a b' c
+printf '[%s]\n' "$@"
+echo $#
+## stdout:
+[a b]
+[c]
+2
+
+#### $* joins with the first IFS character
+set -- a b c
+IFS=,
+echo "$*"
+## stdout: a,b,c
+
+#### $@ unquoted is split
+set -- 'a b' c
+printf '[%s]\n' $@
+## stdout:
+[a]
+[b]
+[c]
+
+#### empty $@ is no arguments
+set --
+printf '[%s]\n' "$@" end
+## stdout: [end]
+
+#### split words are not split again by globbing
+touch 'a b'
+x='a*'
+printf '[%s]\n' $x
+## stdout: [a b]
+
+#### "$@" with no parameters is no argument, "" still is one
+printf '[%s]' "$@" "" ''"$@"
+echo
+## stdout: [][]
+
+#### the count and default of $@ with no parameters
+printf '[%s]' ${#@} "${@-unset}"
+echo
+## skip: dash
+## stdout: [0][unset]

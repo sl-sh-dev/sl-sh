@@ -1,0 +1,399 @@
+#### simple variable
+x=abc
+echo $x ${x}
+## stdout: abc abc
+
+#### braces separate the name
+x=abc
+echo ${x}def
+## stdout: abcdef
+
+#### unset variable is empty
+unset nosuch
+echo "[$nosuch]"
+## stdout: []
+
+#### default value
+unset x
+echo ${x:-dflt} ${x-dflt2}
+x=
+echo "[${x:-dflt}]" "[${x-dflt2}]"
+## stdout:
+dflt dflt2
+[dflt] []
+
+#### assign default
+unset x
+echo ${x:=set}
+echo $x
+## stdout:
+set
+set
+
+#### alternate value
+x=1
+echo "[${x:+alt}]"
+unset x
+echo "[${x:+alt}]"
+## stdout:
+[alt]
+[]
+
+#### error if unset
+unset x
+echo ${x:?is unset}
+echo not reached
+## status: nonzero
+## stderr: nonempty
+
+#### length
+x=hello
+echo ${#x}
+## stdout: 5
+
+#### remove prefix and suffix
+x=dir/sub/file.tar.gz
+echo ${x#*/} ${x##*/} ${x%.*} ${x%%.*}
+## stdout: sub/file.tar.gz file.tar.gz dir/sub/file.tar dir/sub/file
+
+#### command substitution
+echo $(echo hi) "$(echo there)"
+## stdout: hi there
+
+#### backquote substitution
+echo `echo hi`
+## stdout: hi
+
+#### nested command substitution
+echo $(echo $(echo deep))
+## stdout: deep
+
+#### command substitution drops trailing newlines
+x=$(printf 'a\n\n\n')
+echo "[$x]"
+## stdout: [a]
+
+#### command substitution keeps inner newlines
+x=$(printf 'a\nb')
+echo "$x"
+## stdout:
+a
+b
+
+#### command substitution with a paren in a string
+echo $(echo ')')
+## stdout: )
+
+#### arithmetic
+echo $((1 + 2 * 3)) $(( (1 + 2) * 3 )) $((7 / 2)) $((7 % 3)) $((-5 + 2))
+## stdout: 7 9 3 1 -3
+
+#### arithmetic with variables
+x=4
+y=5
+echo $((x * y)) $(($x + $y))
+## stdout: 20 9
+
+#### arithmetic comparisons
+echo $((3 > 2)) $((3 < 2)) $((2 == 2)) $((1 && 0)) $((1 || 0))
+## stdout: 1 0 1 0 1
+
+#### arithmetic assignment
+x=1
+: $((x = x + 5))
+echo $x
+## stdout: 6
+
+#### tilde expands to HOME
+test ~ = "$HOME" && echo home
+test ~/x = "$HOME/x" && echo home/x
+## stdout:
+home
+home/x
+
+#### tilde in an assignment
+x=~/y
+test "$x" = "$HOME/y" && echo yes
+## stdout: yes
+
+#### tilde not at the start is literal
+echo a~ a/~
+## stdout: a~ a/~
+
+#### a ~ after an expansion in an assignment is literal (unless after a :)
+d=/t
+f=$d/a~
+tmp=$d.tmp~
+x=$d:~
+echo "$f $tmp"
+test "$x" = "/t:$HOME" && echo yes
+## stdout:
+/t/a~ /t.tmp~
+yes
+
+#### a ~ before a } outside ${...} is literal
+set -- ~} ${u-~} ${u-~}x
+echo "$1"
+test "$2 $3" = "$HOME ${HOME}x" && echo yes
+## stdout:
+~}
+yes
+
+#### dollar at the end is literal
+echo a$ $
+## stdout: a$ $
+
+#### special parameter $$ is a number
+case $$ in *[!0-9]*) echo bad;; *) echo ok;; esac
+## stdout: ok
+
+#### variable in a double quoted command substitution
+x='a  b'
+echo "$(echo "$x")"
+## stdout: a  b
+
+#### brace expansion
+echo a{b,c}d {x,y{1,2}} {1..3} {c..a}
+## stdout: abd acd x y1 y2 1 2 3 c b a
+# Brace expansion is a bash extension (still on with --posix).
+## skip: dash
+
+#### braces that are not expanded
+echo {} {a} '{a,b}' {a\,b} "x{a,b}"
+## stdout: {} {a} {a,b} {a,b} x{a,b}
+
+#### a variable is expanded when the command runs
+x=1; echo $x; x=2; echo $x
+## stdout:
+1
+2
+
+#### a here string
+x='a  b'
+cat <<<"some $x"
+## skip: dash
+## stdout: some a  b
+
+#### a quote inside "${u:-...}" is an ordinary character
+printf '%s %s\n' "${u:-it's}" "${u:-\a\$}"
+## stdout: it's \a$
+
+#### an unquoted expansion in a pattern is a pattern
+x=abc y='a*'
+echo ${x#$y} "${x#"$y"}" ${x#[!a]} ${x%?}
+## stdout: bc abc abc ab
+
+#### $? after a command substitution
+false; echo $(true) $?
+$(false); echo $?
+x=$(exit 3); echo $?
+## stdout:
+1
+1
+3
+
+#### a backquote inside double quotes removes the backslash before "
+echo "`echo \"a\"`"
+## stdout: a
+
+#### $( (subshell)) is a command substitution
+echo $((echo a) )
+## skip: dash
+## stdout: a
+
+#### "${*-x}" joins with the first IFS character, as "$*"
+set -- a 'b c'
+IFS=
+echo "${*-x}" "${*:-x}"
+IFS=:
+echo "${*-x}"
+unset IFS
+printf '[%s]' "${@-x}"; echo
+## stdout:
+ab c ab c
+a:b c
+[a][b c]
+
+#### ~ in ${x-word}, and after : in an assignment
+HOME=/hh
+echo ${z-~} ${z-~/a}
+y=${z-~:~}
+echo "$y"
+# bash expands only the first ~ in y=.
+## skip: bash
+## stdout:
+/hh /hh/a
+/hh:/hh
+
+#### HOME ending in / doesn't double the slash
+HOME=/h/
+printf '[%s]' ~ ~/x ~/~; echo
+HOME=/
+printf '[%s]' ~ ~/x; echo
+# POSIX 2024; bash and dash keep both slashes.
+## skip: bash dash
+## stdout:
+[/h/][/h/x][/h/~]
+[/][/x]
+
+#### an expansion error in a redirection ends a script
+printf 'cat < ${nosuch?}\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+printf 'echo x > f$((1/0))\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo ended
+# bash goes on after the first.
+## skip: bash
+## stdout:
+ended
+ended
+
+#### ${#-word} and the like are $# with an operator
+b() { printf '[%s]' "$@"; echo; }
+b ${#-""} ${#?X} ${#+""} "${#:+}" ${#=""} "${#:=}"
+set -- a b; b ${#} ${##} ${#?} ${##2} ${#x}
+## stdout:
+[0][0][][][0][0]
+[2][1][1][0]
+
+#### an unknown ${...} is an error only when it is expanded
+if false; then echo ${x//a/b} ${a[0]} ${!x} ${x:0:1} "${y/"}"/a}" ${}; fi
+echo ok
+(echo ${x!y}; echo no) 2>/dev/null
+[ $? -ne 0 ] && echo failed
+f() { echo "${a b}"; }
+(f) 2>/dev/null || echo failed
+echo ${x!y}
+echo not reached
+## status: nonzero
+## stdout:
+ok
+failed
+failed
+
+#### the message for an unknown ${...} gives its text
+(echo ${x!y}) 2>&1 | sed 's/.*: \${/${/'
+(echo "${a  b}") 2>&1 | sed 's/.*: \${/${/'
+# dash: "Bad substitution", without the text.
+## skip: dash
+## stdout:
+${x!y}: bad substitution
+${a  b}: bad substitution
+
+#### a ~ that is / does not take the / of the next word
+printf 'echo ~ /tmp\nset -- ~ /etc; echo "[$2]"\necho ${u-~}/b\n' > t.sh
+HOME=/ $SH t.sh
+## stdout:
+/ /tmp
+[/etc]
+//b
+
+#### assignments before a program are expanded by the shell, in order
+x=${y=5} /usr/bin/true; echo "y=$y"
+x=$((z=3)) /usr/bin/true; echo "z=$z"
+x=old
+f=1 x=$f sh -c 'echo "[$x]"'
+echo "x=$x f=${f-unset}"
+## stdout:
+y=5
+z=3
+[1]
+x=old f=unset
+
+#### an expansion error in an assignment before a program ends a script
+printf 'x=${u?oops} /usr/bin/true\necho after\n' > a.sh
+$SH a.sh 2>/dev/null; [ $? -ne 0 ] && echo ended
+printf 'set -u; x=$u /usr/bin/true\necho after\n' > b.sh
+$SH b.sh 2>/dev/null; [ $? -ne 0 ] && echo ended
+## stdout:
+ended
+ended
+
+#### quoted !, ^ and - in a bracket expression are the characters
+case b in ["!"a]) echo m1;; *) echo n1;; esac
+case b in [a"-"c]) echo m2;; *) echo n2;; esac
+case - in [a\-z]) echo m3;; *) echo n3;; esac
+case ^ in [\^a]) echo m4;; *) echo n4;; esac
+## stdout:
+n1
+n2
+m3
+m4
+
+#### ~ uses the shell's HOME, exported or not
+env -i PATH=/bin:/usr/bin $SH -c 'HOME=/x/home; echo ~ ~/a'
+## skip: bash
+## stdout: /x/home /x/home/a
+
+#### the PATH search uses the shell's PATH, exported or not
+mkdir -p bin; printf '#!/bin/sh\necho ran\n' > bin/tool; chmod +x bin/tool
+echo 'echo sourced' > bin/lib.sh
+P=$PWD/bin
+unset HOME PATH
+PATH=$P:/bin:/usr/bin
+tool; . lib.sh; command -v tool >/dev/null && echo found
+sh -c 'echo "${HOME-no-home}"'
+## stdout:
+ran
+sourced
+found
+no-home
+
+#### set -u allows ${#@} and ${@#x} with no parameters; ${@#x} works on each parameter
+set -- xa "xb c" xd; printf '[%s]' "${@#x}"; echo
+set -- a/ b// c; printf '[%s]' "${@%/}"; echo
+set -u; set --; echo "${#@} [${@#x}] [${*%y}]"
+## skip: dash
+## stdout:
+[a][b c][d]
+[a][b/][c]
+0 [] []
+
+#### removing a prefix or suffix from a long value is quick
+x=$(printf '%010000d' 0)/a/b
+i=0; while [ $i -lt 20 ]; do y=${x#*/}; z=${x##*z}; w=${x%%/*}; i=$((i+1)); done
+echo ${#y} ${#z} ${#w}
+## skip: dash
+## stdout: 3 10004 10000
+
+#### a brace range too big to expand stays as it is
+echo {1..99999999999} {-9223372036854775808..9223372036854775807}
+## stdout:
+{1..99999999999} {-9223372036854775808..9223372036854775807}
+## skip: bash dash
+
+#### a later assignment's expansion can change an earlier one before a program
+x=0; x=1 y=$((x=5)) sh -c 'echo $x $y'
+echo "after $x"
+## stdout:
+5 5
+after 0
+## skip: bash
+
+#### a brace word that would make too many words stays as it is
+echo {1..2000}{1..2000}{1..2000} | wc -w | tr -d ' '
+## stdout:
+1
+## skip: bash dash
+
+#### a brace word that would make too much text stays as it is, without first making it
+w=$(awk 'BEGIN { for (i = 0; i < 19; i++) printf "{a,b}"; for (i = 0; i < 200; i++) printf "x" }')
+eval "echo $w" | wc -w | tr -d ' '
+## stdout:
+1
+## skip: bash dash
+
+#### the text before a brace that expands isn't looked at again, as in bash
+echo {1..{3,5}} x{{a,b}}y {a..{c,e}} {a,{b,c}d}e
+## stdout: {1..3} {1..5} x{a}y x{b}y {a..c} {a..e} ae bde cde
+## skip: dash
+
+#### braces nested too deeply are an error, not a crash
+w=$(awk 'BEGIN { for (i = 0; i < 100000; i++) printf "{a,"; printf "b"; for (i = 0; i < 100000; i++) printf "}" }')
+x=$(eval "echo $w" 2>err)
+echo "status $?"
+grep -c 'nesting too deep' err
+# (bash runs out of stack: a segmentation fault.)
+## skip: bash dash
+## stdout:
+status 2
+1

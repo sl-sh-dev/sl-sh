@@ -1,0 +1,197 @@
+#### background command runs
+echo bg > out &
+wait
+cat out
+## stdout: bg
+
+#### wait for a pid
+sleep 0.1 &
+pid=$!
+wait $pid
+echo $?
+## stdout: 0
+
+#### wait returns the job status
+sh -c 'exit 3' &
+wait $!
+echo $?
+## stdout: 3
+
+#### wait's status is the last operand's: 127 for a pid that isn't a child, 1 for no pid
+sh -c 'exit 3' &
+p=$!
+wait $p 99999 2>/dev/null
+echo "unknown last $?"
+sh -c 'exit 4' &
+p=$!
+wait 99999 $p 2>/dev/null
+echo "unknown first $?"
+sh -c 'exit 5' &
+wait %1 %9 2>/dev/null
+echo "no such job $?"
+sleep 0 &
+wait $! x 2>/dev/null
+echo "not a pid $?"
+# dash: the status of the last job it waited for, and 2 for bad operands.
+## skip: dash
+## stdout:
+unknown last 127
+unknown first 4
+no such job 127
+not a pid 1
+
+#### background then foreground output order
+sleep 0.5 && echo second &
+sleep 0.2
+echo first
+wait
+## stdout:
+first
+second
+
+#### kill a background job
+sleep 10 &
+kill $!
+wait $!
+echo $?
+## stdout: 143
+
+#### background pipeline
+echo piped | tr a-z A-Z > out &
+wait
+cat out
+## stdout: PIPED
+
+#### background subshell
+(echo sub > out) &
+wait
+cat out
+## stdout: sub
+
+#### and list in the background
+true && echo yes > out &
+wait
+cat out
+## stdout: yes
+
+#### several background jobs
+echo a > a &
+echo b > b &
+wait
+cat a b
+## stdout:
+a
+b
+
+#### no job notices in a script
+sleep 0 &
+sleep 0.2
+echo done
+## stdout: done
+## stderr: empty
+
+#### quick children don't hang a wait (one that ends before the shell blocks still wakes it)
+i=0
+while [ $i -lt 300 ]; do x=$(echo $i); (:) & wait; : | :; i=$((i+1)); done
+echo $x
+## stdout: 299
+
+#### set -m without a terminal turns job control off and says so
+$SH -c 'set -m; case $- in *m*) echo on;; *) echo off;; esac' </dev/null 2>err | cat
+grep -c "job control turned off" err
+## stdout:
+off
+1
+## skip: bash
+
+#### kill -STOP on a stopped job leaves it stopped (CONT follows only TERM and HUP)
+sleep 5 &
+kill -STOP %1; sleep 0.2
+kill -STOP %1; sleep 0.2
+ps -o stat= -p $! | cut -c1
+kill -KILL %1; wait 2>/dev/null
+echo done
+## skip: dash
+## requires: ps
+## stdout:
+T
+done
+
+#### a command a signal killed is reported, but not for SIGINT
+{ sh -c 'kill -9 $$'; } 2>err; echo st=$?
+grep -c Killed err
+{ sh -c 'kill -INT $$'; } 2>err; echo st=$?; wc -c < err | tr -d ' '
+## skip: bash
+## stdout:
+st=137
+1
+st=130
+0
+
+#### a subshell lists the parent's running jobs, but can't wait for them
+sleep 3 & p=$!
+n=$(jobs -p | wc -l)
+echo "listed $((n))"
+(wait $p; echo "wait $?") 2>/dev/null
+kill $p
+# dash lists no jobs in a subshell.
+## skip: dash
+## stdout:
+listed 1
+wait 127
+
+#### $(jobs -p) counts the jobs still running, so a throttle loop ends
+n=0
+for i in 1 2 3 4; do
+    while [ "$(jobs -p | wc -l)" -ge 2 ]; do
+        sleep 0.1
+        n=$((n + 1))
+        [ $n -gt 60 ] && { echo stuck; exit 9; }
+    done
+    sleep 0.3 &
+done
+wait
+echo done
+## stdout: done
+
+#### wait collects a finished job's status once, after jobs reported it
+{ exit 4; } & p=$!
+sleep 0.2
+jobs >/dev/null
+wait $p
+echo "first $?"
+wait $p 2>/dev/null
+echo "again $?"
+# dash forgets it once jobs has reported it.
+## skip: dash
+## stdout:
+first 4
+again 127
+
+#### wait looks up each operand in turn: a repeated job spec, a repeated pid (bash)
+sh -c 'exit 3' &
+wait %1 99999 %1 2>/dev/null
+echo "spec again $?"
+sh -c 'exit 4' &
+p=$!
+wait $p $p 2>/dev/null
+echo "pid again $?"
+sh -c 'exit 6' &
+p=$!
+wait %1 $p
+echo "spec then pid $?"
+## skip: dash
+## stdout:
+spec again 3
+pid again 127
+spec then pid 6
+
+#### M20: a child killed by a real-time signal (Linux) gives 128 plus its number
+# Signal 34 is SIGRTMIN on Linux.  Elsewhere it doesn't exist: the case then checks nothing.
+# (dash's kill takes -34 for an option.)
+sleep 5 & p=$!
+if kill -34 $p 2>/dev/null; then wait $p; s=$?; else kill $p; wait $p; s=162; fi
+echo "status $s"
+## skip: dash
+## stdout:
+status 162

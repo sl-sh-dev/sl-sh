@@ -1,0 +1,583 @@
+#### output to a file
+echo hi > out
+cat out
+## stdout: hi
+
+#### append to a file
+echo a > out
+echo b >> out
+cat out
+## stdout:
+a
+b
+
+#### input from a file
+printf 'x\n' > in
+tr x y < in
+## stdout: y
+
+#### redirect with no space
+echo hi >out
+cat <out
+## stdout: hi
+
+#### stderr to a file
+ls /nonexistent_xyz 2> err
+test -s err && echo has error
+## stdout: has error
+
+#### stderr to stdout
+ls /nonexistent_xyz 2>&1 | grep -c nonexistent_xyz
+## stdout: 1
+
+#### stdout to stderr
+echo to-err >&2
+## stderr: nonempty
+
+#### redirect order matters
+ls /nonexistent_xyz 2>&1 > /dev/null | wc -l | tr -d ' '
+## stdout: 1
+
+#### redirect before the command
+> out echo first
+cat out
+## stdout: first
+
+#### redirect in the middle of the arguments
+echo a > out b
+cat out
+## stdout: a b
+
+#### clobber operator
+echo a > out
+echo b >| out
+cat out
+## stdout: b
+
+#### read and write open
+echo abc > f
+cat <> f
+## stdout: abc
+
+#### here document
+cat <<EOF
+line 1
+line 2
+EOF
+## stdout:
+line 1
+line 2
+
+#### here document expands variables
+x=val
+cat <<EOF
+x is $x and $(echo sub)
+EOF
+## stdout: x is val and sub
+
+#### quoted here document delimiter does not expand
+x=val
+cat <<'EOF'
+x is $x
+EOF
+## stdout: x is $x
+
+#### here document with tabs stripped
+cat <<-EOF
+	indented
+	EOF
+## stdout: indented
+
+#### here document then more commands
+cat <<EOF
+doc
+EOF
+echo after
+## stdout:
+doc
+after
+
+#### redirect to a file that cannot be opened
+echo hi > /nonexistent_dir_xyz/f
+## status: 1
+## skip: dash
+## stderr: nonempty
+
+#### redirect error skips the command
+echo hi > /nonexistent_dir_xyz/f && echo no
+echo next
+## stdout: next
+## stderr: nonempty
+
+#### input from a missing file
+cat < /nonexistent_xyz
+## status: 1
+## skip: dash
+## stderr: nonempty
+
+#### close stdout
+echo hi >&-
+echo $? > /dev/null
+echo ok
+## stdout: ok
+## stderr: nonempty
+
+#### a file descriptor number
+echo three 3>&1 1>&2 2>&3 | cat
+## stderr: nonempty
+
+#### redirect a group
+{ echo a; echo b; } > out
+cat out
+## stdout:
+a
+b
+
+#### redirect a variable target
+f=out.txt
+echo hi > $f
+cat out.txt
+## stdout: hi
+
+#### redirect to a quoted name with a space
+echo hi > 'a file'
+cat 'a file'
+## stdout: hi
+
+#### read write open does not append or truncate
+echo abc > f
+echo X 1<> f
+cat f
+## stdout:
+X
+c
+
+#### a builtin's redirection is undone after it
+cd / >out.txt
+echo after
+## stdout: after
+
+#### a builtin's output into a file
+export -p >vars.txt
+grep -c HOME vars.txt
+## stdout: 1
+
+#### redirect stdout and stderr together
+ls / /nonexistent-dir &>both.txt
+grep -c nonexistent both.txt
+## stdout: 1
+## skip: dash
+
+#### close stdout of a command
+echo hidden >&-
+echo shown
+## stdout: shown
+
+#### a built-in's redirection to a closed fd is undone
+: 3>f
+echo x >&3 2>/dev/null
+echo $?
+## skip: dash
+## stdout: 1
+
+#### a here-document inside a here-document's $(...)
+cat <<EOF
+a $(cat <<X
+inner
+X
+) b
+EOF
+## stdout: a inner b
+
+#### here-documents nested three deep, and <<- bodies nested
+cat <<A
+1 $(cat <<B
+2 $(cat <<C
+3
+C
+)
+B
+) 4
+A
+printf 'cat <<-A\n\tx $(cat <<-B\n\t\ty\n\t\tB\n\t)\n\tA\necho done\n' > t.sh
+$SH t.sh
+## stdout:
+1 2 3 4
+x y
+done
+
+#### a here-document after a line with $( on it
+cat <<EOF; echo $(echo x
+echo y)
+body
+EOF
+## stdout:
+body
+x y
+
+#### backslash-newline joins lines before the delimiter is found
+cat <<EOF
+a\
+EOF
+EOF
+## stdout: aEOF
+
+#### an expansion in the delimiter does not quote it
+x=1 y=2
+cat <<$x
+$y
+$x
+## stdout: 2
+
+#### a directory is not a command
+mkdir d
+./d 2>/dev/null
+echo $?
+## stdout: 126
+
+#### a script whose interpreter is missing
+printf '#!/nonexistent/sh\n' > s
+chmod +x s
+./s 2>/dev/null
+echo $?
+## skip: dash
+## stdout: 126
+
+#### a script doesn't glob a redirection's word
+echo one > in1
+cat <in* 2>/dev/null || echo "no in*"
+echo x > out*
+ls
+## stdout:
+no in*
+in1
+out*
+
+#### a redirection without a command runs in a subshell
+unset x
+: <${y=/dev/null}
+<${x=/dev/null}
+echo "x=${x-unset} y=$y"
+# POSIX 2.9.1.3 (slosh does > the same way; bash runs > in the shell); dash sets x.
+## skip: dash
+## stdout: x=unset y=/dev/null
+
+#### an expansion error in a redirection without a command ends a script
+printf '>f$((1/0))\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo failed
+printf '>${y=1}${zz?boom}\necho after\n' > e.sh
+$SH e.sh 2>/dev/null || echo failed
+## stdout:
+failed
+failed
+
+#### a here-document line ending in a backslash joins the next, read from a pipe too
+printf 'cat <<E\nE\\\nx\nE\necho next\n' > hd.sh
+$SH hd.sh
+cat hd.sh | $SH
+## stdout:
+Ex
+next
+Ex
+next
+
+#### a long here-document whose lines end in backslashes is read quickly from a pipe
+{ echo 'cat <<E | wc -l'; i=0; while [ $i -lt 3000 ]; do echo "a$i \\"; echo "b$i"; i=$((i+1)); done; echo E; echo 'echo done'; } > hd.sh
+cat hd.sh | $SH | tr -d ' '
+## stdout:
+3000
+done
+
+#### a <<- body whose last line is joined and has no newline, read from a pipe
+printf 'cat <<-E\n\t\t\\\nx' | $SH 2>/dev/null
+## stdout:
+x
+## skip: dash
+
+#### with stdin closed, pipelines, background jobs and $(...) still get their fds
+exec <&-
+echo a | cat
+echo b | tr b B
+cat </dev/null & wait $!
+echo "bg $?"
+exec 3>&1 1>&-
+x=$(echo c)
+exec 1>&3
+echo "x=$x"
+# (Closing stdin closes a script read from it.)
+## skip-mode: stdin
+## stdout:
+a
+B
+bg 0
+x=c
+
+#### with stdin closed, a pipeline's first command gets SIGPIPE when the reader is done
+exec <&-
+while :; do echo y; done | { read x; echo "got $x"; }
+echo done
+# (Closing stdin closes a script read from it.)
+## skip-mode: stdin
+## stdout:
+got y
+done
+
+#### the EXIT trap writes where the shell does, not into the exiting command's redirection
+trap 'echo bye' EXIT
+{ exit; } >/dev/null
+# (bash writes it into the redirection when it runs a file or stdin, not -c.)
+## skip: bash:file bash:stdin
+## stdout: bye
+
+#### the EXIT trap after set -e in a redirected group, and one reading after exit in a loop
+printf '1\n2\n' > in
+$SH -c 'trap "echo bye" EXIT; set -e; { false; } >/dev/null'
+$SH -c 'trap "echo bye; read x; echo \"x=\$x\"" EXIT; while read l; do exit 3; done < in > out' </dev/null
+echo "st=$?"
+## stdout:
+bye
+bye
+x=
+st=3
+
+#### a large here-document works without a usable TMPDIR, and is not writable
+b=$(printf '%5000s' x)
+TMPDIR=/nonexistent
+export TMPDIR
+{ wc -c | tr -d ' '; echo hi >&0 2>/dev/null && echo writable || echo read-only; } <<END
+$b
+END
+## stdout:
+5001
+read-only
+
+#### >&word: digits too large for an fd are an error, a sign makes it a file
+echo a >&+1
+cat ./+1
+echo b >&99999999999999999999
+echo "st=$?"
+# dash: a syntax error.
+## skip: dash
+## stdout:
+a
+st=1
+
+#### digits too large for an fd before > are a word; an fd number can't be a target
+echo a 99999999999>f
+cat f
+(eval 'echo hi 2>2>g') 2>/dev/null
+echo "st=$?"
+[ -e 2 ] || [ -e g ] || echo no files
+## stdout:
+a 99999999999
+st=2
+no files
+
+#### an fd number right after >& or <& is the target, then another redirection
+{ echo out; echo err >&2; } 2>&1>/dev/null
+echo hi >&2>/dev/null
+echo data > f
+cat <&0<f
+# dash: a syntax error.
+## skip: dash
+## stdout:
+err
+data
+
+#### an fd number too large to open names itself in the error
+{ echo b 2147483647>f; } 2>&1 | sed 's/.*: 2147/2147/'
+# dash: one-digit fds only, so 2147483647 is a word.
+## skip: dash
+## stdout: 2147483647: Bad file descriptor
+
+#### redirections on built-ins work with a low limit on open files
+ulimit -n 10
+echo hi > f
+cat f
+{ echo grp; } > g
+cat g
+read x < f
+echo "x=$x"
+# dash: it keeps saved fds at 10 and above only.
+## skip: dash
+## stdout:
+hi
+grp
+x=hi
+
+#### a failed system call says what failed, in the system's words
+exec 2>err
+ulimit -n 10
+exec 3</dev/null 4</dev/null 5</dev/null 6</dev/null 7</dev/null 8</dev/null 9</dev/null
+x=$(echo hi)
+exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
+[ -s err ] && echo error
+grep -q 'os error' err || echo clean
+## skip: dash bash:stdin
+# (bash reading the script from stdin on Linux can't read it with ulimit -n 10: status 128.)
+## stdout:
+error
+clean
+
+#### a redirection's target isn't split into fields (POSIX, dash, bash --posix)
+f="a b"; echo hi > $f; cat "a b"
+IFS=:; g="c:d"; echo there > $g; cat c:d
+IFS=' '; set -- x y; echo all > "$@"; cat "x y"
+cat < $f
+f=" a  b "; exec 3> $f; echo spaces >&3; exec 3>&-; cat " a  b "
+## stdout:
+hi
+there
+all
+hi
+spaces
+
+#### an empty redirection target is an error, not a file
+f=
+{ echo hi > $f; } 2>/dev/null
+[ $? -ne 0 ] && echo failed
+set --
+{ echo hi > "$@"; } 2>/dev/null
+[ $? -ne 0 ] && echo failed
+## stdout:
+failed
+failed
+
+#### braces that make two targets are ambiguous; one is fine
+{ echo hi > {a,b}; } 2>/dev/null
+echo "status $?"
+echo there > x{1..1}y
+cat x1y
+# dash has no brace expansion.
+## skip: dash
+## stdout:
+status 1
+there
+
+#### &>file can start a command, as in bash
+&>f echo one; cat f
+echo a; &>>f echo two; cat f
+! &>f echo three; cat f
+echo x | &>f cat; cat f
+true & &>f echo four; wait; cat f
+## skip: dash
+## stdout:
+one
+a
+one
+two
+three
+x
+four
+
+#### |& and ;& are single tokens: not | or ; then &>file (bash)
+$SH -c 'echo a |&>o cat' 2>/dev/null
+echo "pipe $?"
+$SH -c 'echo a;&>o echo b' 2>/dev/null
+echo "semi $?"
+[ -e o ] || echo "no file"
+# bash has |& (stdout and stderr into the pipe); dash has neither.
+## skip: bash dash
+## stdout:
+pipe 2
+semi 2
+no file
+
+#### a brace word that expands to nothing is dropped from a target, as in bash
+echo one > {a,}
+cat a
+e=
+echo two > {$e,b}
+cat b
+## skip: dash
+## stdout:
+one
+two
+
+#### $@ and $* in a target are joined with the first IFS character (dash, bash)
+set -- a b
+IFS=:
+echo one > $@
+echo two > "$@"
+IFS=
+echo three > $*
+cat a:b ab
+# bash joins $* with a space when IFS is empty.
+## skip: bash
+## stdout:
+two
+three
+
+#### a here-document in $( ) whose body starts after the line is read after it (bash)
+echo $(cat <<E)
+body
+E
+x=$(cat <<E) y=2
+two
+E
+echo "x=$x y=$y"
+# dash reads the body differently.
+## skip: dash
+## stdout:
+body
+x=two y=2
+
+#### warnings for a here-document left open, with their lines (bash)
+printf 'echo $(cat <<E)\nb\nE\n' > s.sh
+$SH s.sh 2>&1
+printf 'echo a\ncat <<E\nbody\n' > s.sh
+$SH s.sh 2>&1
+# dash warns about neither.
+## skip: dash
+## stdout:
+s.sh: line 1: warning: command substitution: 1 unterminated here-document
+b
+a
+s.sh: line 3: warning: here-document at line 2 delimited by end-of-file (wanted `E')
+body
+
+#### a function's here-document keeps its delimiter when written back
+f() {
+  cat <<END
+hi $x
+END
+  cat <<E
+E1
+E
+}
+type f | tail -n +2
+# bash and dash write functions differently.
+## skip: bash dash
+## stdout:
+f() { cat <<END; cat <<E; }
+hi $x
+END
+E1
+E
+
+#### a here-document left open in nested $( ) is warned about once (bash)
+printf 'echo $(echo $(cat <<E) )\nbody\nE\n' > s.sh
+$SH s.sh 2>&1
+## skip: dash
+## stdout:
+s.sh: line 1: warning: command substitution: 1 unterminated here-document
+body
+
+#### a delimiter that starts with - is written back so that it reads back the same
+f() {
+  cat << -E
+	E
+x
+-E
+  echo two
+}
+type f | sed 1d > g.sh
+unset -f f
+. ./g.sh
+f
+# (bash writes `<<-E`, which reads back as the other operator.)
+## skip: bash dash
+## stdout:
+	E
+x
+two

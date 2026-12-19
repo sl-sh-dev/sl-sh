@@ -461,15 +461,10 @@ impl<'vm> Reader<'vm> {
             nibbles += 1;
             let nib = char_to_hex_num(&ch)?;
             char_u32 = (char_u32 << 4) | nib as u32;
-            if let Some(pch) = self.chars().peek() {
-                match pch {
-                    Ok(pch) => {
-                        if !has_bracket && is_whitespace(pch) {
-                            return finish(char_u32);
-                        }
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+            match self.chars().peek() {
+                Some(Ok(pch)) if !has_bracket && is_whitespace(pch) => return finish(char_u32),
+                Some(Err(e)) => return Err(e.into()),
+                _ => {}
             }
         }
         if has_bracket {
@@ -1191,12 +1186,7 @@ impl<'vm> Reader<'vm> {
             let line = self.line() as u32;
             let column = self.column() as u32;
             match &*ch {
-                "\"" => {
-                    match self.read_string(buffer, false) {
-                        Ok(s) => return Ok(Some(s)),
-                        Err(e) => return Err(e),
-                    };
-                }
+                "\"" => return Ok(Some(self.read_string(buffer, false)?)),
                 "'" => match self.read_inner(buffer, in_back_quote, ReadReturn::None) {
                     Ok(Some(exp)) => {
                         let cdr = self.alloc_pair(exp, Value::Nil, line, column);

@@ -1,0 +1,147 @@
+# How other programs start the shell: $SH is the shell being tested.
+
+#### -c runs a command
+$SH -c 'echo hi'
+## stdout: hi
+
+#### options after -c
+$SH -c -l 'echo login'
+## stdout: login
+
+#### combined options
+$SH -lc 'echo lc'
+## stdout: lc
+
+#### -c passes stdin through
+echo abc | $SH -c cat
+## stdout: abc
+
+#### -c exit status
+$SH -c false || echo failed
+## stdout: failed
+
+#### -c prints nothing else and reads no startup file
+$SH -c 'echo only'
+## stdout: only
+## stderr: empty
+
+#### commands from a pipe
+echo 'echo from-pipe' | $SH
+## stdout: from-pipe
+## stderr: empty
+
+#### -s reads commands from stdin
+echo 'echo from-s' | $SH -s
+## stdout: from-s
+
+#### a command in a piped script reads the next line
+echo "sh -c 'read x'" > s.txt
+echo hello >> s.txt
+echo 'echo after' >> s.txt
+cat s.txt | $SH
+## stdout: after
+# POSIX requires this (the sh utility, STDIN); dash reads ahead.
+## skip: dash
+## stderr: empty
+
+#### a command in a script read from a file on stdin reads the next line
+echo "sh -c 'read x'" > s.txt
+echo hello >> s.txt
+echo 'echo after' >> s.txt
+$SH < s.txt
+## stdout: after
+# POSIX requires this (the sh utility, STDIN); dash reads ahead.
+## skip: dash
+## stderr: empty
+
+#### read in a long compound command on stdin from a file gets the line after it
+{ echo 'if true; then'; i=0; while [ $i -lt 10000 ]; do echo "  : $i"; i=$((i+1)); done
+  echo '  read x'; echo 'fi'; echo 'echo "x=$x"'; echo 'echo "after $x"'; } > s.txt
+$SH < s.txt
+## stdout: after echo "x=$x"
+# dash reads ahead.
+## skip: dash
+
+#### read on stdin from a file after a line that isn't UTF-8 and has a NUL
+printf 'read x\nthe line\n: \377\000 z\necho "x=$x"\n' > s.txt
+$SH < s.txt
+## stdout: x=the line
+# dash reads ahead.
+## skip: dash
+
+#### several commands read stdin from a file in turn, and the script goes on after them
+printf 'sh -c "read y; echo child \\$y"\necho one\nread z\necho two\necho "z=$z"\n' > s.txt
+$SH < s.txt
+# dash reads ahead.
+## skip: dash
+## stdout:
+child echo one
+z=echo two
+
+#### exec <file in a script on stdin from a file goes on reading the new file
+echo 'echo in f2' > f2
+printf 'exec <f2\necho after\n' > s.txt
+$SH < s.txt
+## stdout: in f2
+# dash reads ahead, so it runs echo after first.
+## skip: dash
+
+#### a NUL byte in script text is dropped (dash, bash after its first line)
+printf 'echo one\necho a\000b\n' > s.sh
+$SH s.sh
+$SH < s.sh
+printf 'echo a\000b\n' | $SH
+. ./s.sh
+## stdout:
+one
+ab
+one
+ab
+ab
+one
+ab
+
+#### an invalid option
+$SH -Z -c true
+## status: 2
+## stderr: nonempty
+
+#### a file that isn't executable on an unexported PATH is Permission denied
+mkdir -p pd && echo 'echo ran' > pd/only
+unset PATH; PATH=$PWD/pd:/bin:/usr/bin
+only 2>/dev/null; echo "rc=$?"
+## stdout:
+rc=126
+
+#### with PATH unset, a name without / is not found
+unset PATH
+ls /dev/null 2>/dev/null; echo "rc=$?"
+/bin/sh -c 'echo slash runs'
+## stdout:
+rc=127
+slash runs
+
+#### sh -i with ignoreeof ignores ten end-of-files without a terminal
+$SH -i -o ignoreeof </dev/null 2>&1 | grep -c 'Use "exit"'
+## stdout:
+10
+## skip: dash
+
+#### a script on stdin that closes stdin ends there, quietly (bash)
+printf 'echo a\nexec <&-\necho b\n' > s.sh
+$SH < s.sh; echo "status $?"
+# (dash goes on to the next line.)
+## skip: dash
+## stdout:
+a
+status 0
+
+#### -i from a file prompts once for a line longer than a read
+{ printf 'echo '; i=0; while [ $i -lt 1000 ]; do printf xxxxxxxxxx; i=$((i+1)); done; printf ' | wc -c\necho done\n'; } > s.sh
+PS1='P1> ' PS2='P2> ' $SH -i < s.sh 2>&1 >/dev/null | grep -o 'P[12]>'
+# (slosh -i reads stdin as its own REPL does.)
+## skip: slosh
+## stdout:
+P1>
+P1>
+P1>

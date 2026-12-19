@@ -35,6 +35,15 @@ jobs:
       run: cargo test --verbose
     - name: Run lisp integration tests
       run: cargo test --workspace
+    - name: Shell spec tests with the shell binary, and with a script file and stdin
+      run: |
+          cargo build -p shell
+          for mode in c file stdin; do
+              SH_SPEC_MODE=$mode SH_SPEC_SHELL=$PWD/target/debug/shell cargo test -p slosh --test sh-spec || exit 1
+          done
+          for mode in file stdin; do
+              SH_SPEC_MODE=$mode cargo test -p slosh --test sh-spec || exit 1
+          done
 
 
   build-macos:
@@ -52,6 +61,15 @@ jobs:
       run: cargo test --verbose
     - name: Run lisp integration tests
       run: cargo test --workspace
+    - name: Shell spec tests with the shell binary, and with a script file and stdin
+      run: |
+          cargo build -p shell
+          for mode in c file stdin; do
+              SH_SPEC_MODE=$mode SH_SPEC_SHELL=$PWD/target/debug/shell cargo test -p slosh --test sh-spec || exit 1
+          done
+          for mode in file stdin; do
+              SH_SPEC_MODE=$mode cargo test -p slosh --test sh-spec || exit 1
+          done
 
 # if this gets too slow consider
 # https://github.com/Swatinem/rust-cache

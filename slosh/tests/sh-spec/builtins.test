@@ -1,0 +1,1212 @@
+#### cd and pwd
+mkdir -p a/b
+cd a/b
+pwd | sed 's|.*/||'
+## stdout: b
+
+#### cd with no argument goes home
+mkdir sub
+cd sub
+cd
+test "$PWD" = "$HOME" && echo home
+## stdout: home
+
+#### cd dash goes back and prints
+mkdir x
+cd x
+cd - > /dev/null
+cd - | sed 's|.*/||'
+## stdout: x
+
+#### cd sets PWD and OLDPWD
+mkdir x
+cd x
+echo ${PWD##*/}
+cd ..
+echo ${OLDPWD##*/}
+## stdout:
+x
+x
+
+#### cd to a missing directory fails
+cd /nonexistent_xyz
+## status: 1
+## skip: dash
+## stderr: nonempty
+
+#### cd with OLDPWD unset
+unset OLDPWD
+cd -
+## status: 1
+## stderr: nonempty
+## skip: dash
+
+#### cd keeps a logical path through a symlink
+mkdir real
+ln -s real link
+cd link
+echo ${PWD##*/}
+cd ..
+case $PWD in */link) echo still link;; *) echo parent;; esac
+## stdout:
+link
+parent
+
+#### cd -P resolves symlinks
+mkdir real
+ln -s real link
+cd -P link
+echo ${PWD##*/}
+## stdout: real
+
+#### export to a child
+export X=exported
+sh -c 'echo $X'
+## stdout: exported
+
+#### export an existing variable
+Y=later
+export Y
+sh -c 'echo $Y'
+## stdout: later
+
+#### unexported variable is not seen by a child
+Z=local
+sh -c 'echo "[$Z]"'
+## stdout: []
+
+#### export -p lists variables
+export MYVAR=1
+export -p | grep -c MYVAR
+## stdout: 1
+
+#### export an invalid name
+export 1abc=2
+## status: nonzero
+## stderr: nonempty
+
+#### unset a variable
+x=1
+unset x
+echo "[$x]"
+## stdout: []
+
+#### unset several variables
+a=1 b=2
+unset a b
+echo "[$a$b]"
+## stdout: []
+
+#### alias
+alias hi='echo hello'
+alias hi
+## stdout: hi='echo hello'
+
+#### an option after a name is a name, not an option
+alias a=1
+alias a -p
+## stdout: a='1'
+## status: 1
+## stderr: nonempty
+
+#### -- ends the options, so -p after it is a name
+alias -- -p
+## status: 1
+## stderr: nonempty
+
+#### -x is an invalid option, as bash's getopt reports it (dash says "not found", rc 1)
+alias -x
+## skip: dash
+## status: 2
+## stderr: nonempty
+
+#### unalias a missing alias
+unalias nosuch_alias_xyz
+## status: 1
+## stderr: nonempty
+
+#### umask
+umask 027
+umask
+## stdout: 0027
+
+#### umask applies to new files
+umask 077
+touch f
+ls -l f | cut -c1-10
+## stdout: -rw-------
+
+#### read a line
+echo 'a b c' | { read x y; echo "$x|$y"; }
+## stdout: a|b c
+
+#### read from a file
+printf 'first\nsecond\n' > f
+read line < f
+echo $line
+## stdout: first
+
+#### read at end of input fails
+read x < /dev/null
+## status: 1
+
+#### set positional parameters
+set -- a b c
+echo $# $2
+## stdout: 3 b
+
+#### shift
+set -- a b c
+shift
+echo $@
+shift 2
+echo $#
+## stdout:
+b c
+0
+
+#### eval
+cmd='echo evaluated'
+eval $cmd
+## stdout: evaluated
+
+#### eval with variables
+x=y
+eval "$x=value"
+echo $y
+## stdout: value
+
+#### dot runs a file in this shell
+echo 'sourced=yes' > f.sh
+. ./f.sh
+echo $sourced
+## stdout: yes
+
+#### colon does nothing and succeeds
+: ignored arguments
+## status: 0
+
+#### true and false
+true; echo $?; false; echo $?
+## stdout:
+0
+1
+
+#### test and brackets
+[ a = a ] && echo eq
+test 1 -lt 2 && echo lt
+[ -z "" ] && echo empty
+[ ! -e /nonexistent_xyz ] && echo missing
+## stdout:
+eq
+lt
+empty
+missing
+
+#### exit with a status
+exit 7
+echo not reached
+## status: 7
+
+#### exit with no argument uses the last status
+false
+exit
+## status: 1
+
+#### command runs a command
+command echo via command
+## stdout: via command
+
+#### type of a builtin
+type cd > /dev/null && echo found
+## stdout: found
+
+#### return outside a function is an error
+return 1
+echo not reached
+## status: nonzero
+
+#### wait with no jobs
+wait
+## status: 0
+
+#### jobs with no jobs
+jobs
+## status: 0
+
+#### kill -l lists signals
+kill -l | grep -c HUP
+## stdout: 1
+
+#### ulimit -n is a number
+case $(ulimit -n) in unlimited|[0-9]*) echo ok;; *) echo bad;; esac
+## stdout: ok
+
+#### export several variables
+export A=1 B=2
+sh -c 'echo $A$B'
+## stdout: 12
+
+#### export a quoted value with a space
+export A="x y"
+sh -c 'echo "$A"'
+## stdout: x y
+
+#### unset exported variables
+export A=1 B=2
+unset A B
+sh -c 'echo "[$A$B]"'
+## stdout: []
+
+#### a failed cd keeps OLDPWD
+mkdir a
+cd a
+cd /nonexistent_xyz 2>/dev/null
+test "$OLDPWD" = "$HOME" && echo kept
+## stdout: kept
+
+#### an alias runs its command
+alias e='printf "%s\n" from-alias'
+e
+## stdout: from-alias
+
+#### ulimit with no option is -f
+test "$(ulimit)" = "$(ulimit -f)" && echo same
+## stdout: same
+
+#### kill -l with a number names the signal
+kill -l 9
+## stdout: KILL
+
+#### kill a job by job spec
+sleep 5 &
+kill %1
+wait %1
+echo $?
+## stdout: 143
+## skip: dash
+
+#### fg with no jobs is an error
+fg
+## status: nonzero
+## stderr: nonempty
+
+#### wait for a job that was not found
+nosuchcommand_xyz &
+wait $!
+echo $?
+## stdout: 127
+
+#### kill -0 checks that a process exists
+sleep 2 &
+kill -0 $! && echo alive
+kill $!
+## stdout: alive
+
+#### an alias with a pipe, used on a later line
+alias up='tr a-z A-Z | cat'
+echo abc | up
+## stdout: ABC
+
+#### an alias whose text ends with a blank checks the next word
+alias run='env ' greet='echo hello'
+run greet
+## stdout: hello
+
+#### after a blank-ended alias, an alias for the next word, and the first word of its text, are substituted
+alias s='sudo ' sudo='echo sudo -E' ll='ls -l' ls='ls --color'
+s ll
+alias run='echo ' two='run x'
+run two
+## stdout:
+sudo -E ls --color -l
+echo x
+
+#### after a blank-ended alias, a redirection is the next word: the word after it isn't alias-checked
+alias e='echo ' z=ZZ
+e 2>&1 z
+## stdout: z
+
+#### an alias met while $(( is tried as arithmetic is substituted once when it is a command
+alias echo='echo A'
+echo $(( echo $(echo 1; :) ) | cat )
+echo $( ( echo $(echo 1; :) ) | cat )
+# bash substitutes one alias fewer on the first line; dash reads $(( as arithmetic only.
+## skip: bash dash
+## stdout:
+A A A 1
+A A A 1
+
+#### an alias whose text ends with a backslash continues the line
+printf 'alias cont="echo \\\\"\ncont\nfoo\nalias q="echo \\"a\\\\"\nq\nb"\n' > a.sh
+$SH a.sh
+cat a.sh | $SH
+## stdout:
+foo
+ab
+foo
+ab
+
+#### set lists variables so they read back
+x='a b'
+set | grep '^x='
+## stdout: x='a b'
+
+#### shift out of range fails and keeps the parameters
+set -- a
+shift 3
+echo st=$? $#
+## skip: dash
+## stdout: st=1 1
+## stderr: nonempty
+
+#### set inside a function changes only its parameters
+f() { set -- x y; echo $#; }
+set -- 1
+f
+echo $1
+## stdout:
+2
+1
+
+#### eval runs in the shell: break and return act on what is around it
+for i in 1 2 3; do eval 'if [ $i = 2 ]; then break; fi'; echo $i; done
+f() { eval 'return 5'; echo no; }
+f
+echo $?
+## stdout:
+1
+5
+
+#### eval with no arguments
+false
+eval
+echo $?
+## stdout: 0
+
+#### dot with arguments, and return in the file
+printf 'echo in=$1 n=$#\nreturn 4\necho no\n' > f.sh
+set -- outer
+. ./f.sh a b
+echo st=$? $1
+## skip: dash
+## stdout:
+in=a n=2
+st=4 outer
+
+#### dot without a file is an error
+.
+## skip: dash
+## status: nonzero
+## stderr: nonempty
+
+#### source is dot (bash)
+echo 'y=sourced' > f.sh
+source ./f.sh
+echo $y
+## skip: dash
+## stdout: sourced
+
+#### dot looks for a name without a slash in PATH only, not the current directory
+echo 'echo sourced' > s
+$SH -c '. s; echo after' 2>/dev/null
+[ $? -ne 0 ] && echo failed
+mkdir p
+echo 'echo from-path' > p/s
+PATH=$PWD/p:$PATH . s
+## stdout:
+failed
+from-path
+
+#### source is special too, as in bash --posix, and its errors say source
+echo 'echo in $x' > s
+x=1 source ./s
+echo "x=$x"
+$SH -c 'source nosuch; echo after' 2>err
+echo "status $?"
+grep -c 'source: nosuch' err
+## skip: dash
+## stdout:
+in 1
+x=1
+status 1
+1
+
+#### a function defined in a dot file stays
+echo 'g() { echo from-g; }' > f.sh
+. ./f.sh
+g
+## stdout: from-g
+
+#### command skips functions
+f() { echo func; }
+command f 2>/dev/null
+echo st=$?
+echo() { :; }
+command echo still
+## stdout:
+st=127
+still
+
+#### command -v
+alias ll='ls -l'
+f() { :; }
+command -v cd
+command -v ll
+command -v f
+command -v if
+command -v nosuchcmd_xyz || echo missing
+## stdout:
+cd
+alias ll='ls -l'
+f
+if
+missing
+
+#### type tells what a name is
+f() { :; }
+type -t cd f if sh
+type cd
+type exit
+type nosuchcmd_xyz 2>/dev/null
+echo st=$?
+## skip: dash
+## stdout:
+builtin
+function
+keyword
+file
+cd is a shell builtin
+exit is a special shell builtin
+st=1
+
+#### exec replaces the shell
+exec echo replaced
+echo not reached
+## stdout: replaced
+
+#### exec with only redirections keeps them
+exec 3>out
+echo to3 >&3
+exec 3>&-
+cat out
+## stdout: to3
+
+#### exec of a missing command exits a script
+exec nosuchcmd_xyz 2>/dev/null
+echo not reached
+## status: 127
+
+#### exec in a subshell and a pipe
+(exec echo in-sub)
+echo a | exec cat
+## stdout:
+in-sub
+a
+
+#### exec exports its assignments
+x=1 exec sh -c 'echo x=$x'
+## stdout: x=1
+
+#### read splits on IFS; the last name gets the rest
+read x y <<EOF
+  one   two  three  
+EOF
+echo "[$x][$y]"
+## stdout: [one][two  three]
+
+#### read with a non-blank IFS
+IFS=: read x y z <<EOF
+a::b
+EOF
+echo "[$x][$y][$z]"
+IFS=: read x y <<EOF
+a:b:
+EOF
+echo "[$x][$y]"
+IFS=: read x y <<EOF
+a:b::
+EOF
+echo "[$x][$y]"
+## stdout:
+[a][][b]
+[a][b]
+[a][b::]
+
+#### read: backslashes quote and join lines, -r keeps them
+read x <<'EOF'
+a\ b\c\
+d
+EOF
+echo "[$x]"
+read -r x <<'EOF'
+a\ b\c
+EOF
+printf '[%s]\n' "$x"
+## stdout:
+[a bcd]
+[a\ b\c]
+
+#### read at end of input without a newline sets the names and fails
+printf 'last' | { read x; echo "[$x] $?"; }
+## stdout: [last] 1
+
+#### read with no names sets REPLY, unsplit
+printf '  a b  \n' | { read; echo "[$REPLY]"; }
+## skip: dash
+## stdout: [  a b  ]
+
+#### read leaves the rest of the input for the next command
+{ read a; cat; } <<EOF
+first
+second
+EOF
+## stdout: second
+
+#### read -d and -u (bash)
+printf 'a,b' | { read -d , x; echo "[$x]"; }
+read -u 3 y 3<<EOF
+from3
+EOF
+echo $y
+## skip: dash
+## stdout:
+[a]
+from3
+
+#### read into a bad name fails
+read 1x < /dev/null
+echo st=$?
+## skip: dash
+## stdout: st=1
+## stderr: nonempty
+
+#### readonly
+readonly r=1 s
+readonly -p | grep -E ' (r|s)'
+(unset r 2>/dev/null)
+echo "$r st=$?"
+## skip: bash dash
+## stdout:
+readonly r='1'
+readonly s
+1 st=1
+
+#### a readonly variable can't be set for a command or a function
+readonly r=1
+f() { echo in-f; }
+(r=2 f 2>/dev/null; echo not-reached)
+[ $? -ne 0 ] && echo "failed $r"
+(r=2 cat </dev/null 2>/dev/null; echo not-reached)
+[ $? -ne 0 ] && echo "failed $r"
+# An assignment error ends a non-interactive shell (POSIX 2.8.1, dash); bash goes on.
+## skip: bash
+## stdout:
+failed 1
+failed 1
+
+#### getopts
+set -- -a -b arg -cfile rest
+while getopts ab:c: o; do echo "$o ${OPTARG-}"; done
+shift $((OPTIND - 1))
+echo "rest: $*"
+## stdout:
+a 
+b arg
+c file
+rest: rest
+
+#### getopts errors, quiet and not
+set -- -x -b
+getopts :ab: o; echo "$o $OPTARG"
+getopts :ab: o; echo "$o $OPTARG"
+OPTIND=1
+getopts ab o 2>/dev/null; echo "$o ${OPTARG-unset}"
+## stdout:
+? x
+: b
+? unset
+
+#### getopts with its own arguments, and -- ends the options
+getopts a o -a -- -a; echo "$o $OPTIND"
+getopts a o -a -- -a; echo "st=$? $OPTIND"
+## stdout:
+a 2
+st=1 3
+
+#### getopts in a function with a local OPTIND
+f() { local OPTIND=1 o; while getopts v o; do echo "f $o"; done; }
+f -v
+f -v
+## stdout:
+f v
+f v
+
+#### test and [ are built-ins
+type test [
+## skip: dash
+## stdout:
+test is a shell builtin
+[ is a shell builtin
+
+#### test: strings, numbers, files
+[ -d / ] && [ ! -e /no/such/file ] && echo files
+[ 10 -gt 9 ] && test abc '<' abd && echo compare
+[ -z "" -a -n x ] && echo and
+[ a = b -o \( b = b \) ] && echo or
+[ ! a = b ] && echo not
+## stdout:
+files
+compare
+and
+or
+not
+
+#### test errors are status 2
+[ 1 -eq x ] 2>/dev/null; echo $?
+[ a b ] 2>/dev/null; echo $?
+[ x = x 2>/dev/null; echo $?
+## stdout:
+2
+2
+2
+
+#### test: ! applies to the next term with five or more arguments
+[ ! -f / -o -d / ]; echo $?
+[ ! -e /no/such -a -e /no/such2 ]; echo $?
+## stdout:
+0
+1
+
+#### getopts starts over when OPTIND is set, even to the same value
+getopts ab o -ab
+OPTIND=1
+getopts xy o -xy
+echo $o
+## stdout: x
+
+#### a local OPTIND in a function keeps the caller's place
+set -- -ab
+getopts ab o; echo $o
+f() { local OPTIND=1 o; getopts c o -c; echo f$o; }
+f
+getopts ab o; echo $o
+## skip: dash
+## stdout:
+a
+fc
+b
+
+#### command takes a special built-in's special properties away
+x=1 command :
+echo ${x-unset}
+## stdout: unset
+
+#### unset -v leaves functions alone; unset removes a function with any name (bash)
+f() { echo one; }
+unset -v f
+f
+git-clean() { echo gc; }
+unset git-clean
+git-clean 2>/dev/null || echo gone
+## skip: dash
+## stdout:
+one
+gone
+
+#### set - and set + alone keep the parameters
+set -- a b
+set -
+echo $# $1
+set +
+echo $#
+## stdout:
+2 a
+2
+
+#### a readonly variable as a for variable ends the (sub)shell
+readonly x=1
+(for x in a; do echo in; done; echo not reached) || echo failed
+## stdout: failed
+## stderr: nonempty
+
+#### an assignment before a regular built-in leaves the variable as it was
+y=2
+y=1 read y <<EOF
+5
+EOF
+echo $y
+y=1 command eval y=5
+echo $y
+## stdout:
+2
+2
+
+#### export OPTIND=1 starts getopts over
+getopts ab o -ab
+export OPTIND=1
+getopts ab o -ab
+echo $o
+## stdout: a
+
+#### set + args
+set + y
+echo "$# $*"
+## stdout: 1 y
+
+#### builtin as a prefix (bash)
+builtin command echo hi
+builtin builtin cd /
+pwd
+## skip: dash
+## stdout:
+hi
+/
+
+#### command exec keeps no assignments
+x=2 command exec
+echo ${x-unset}
+## stdout: unset
+
+#### test with too many ( is an error, not a crash
+# 16384 (: more than an 8 MB stack holds, so slosh stops with "nesting too deep" and the
+# subshell's list ends there.  The ulimit makes that so on runners with a larger stack, and
+# without a working check the subshell would crash.
+a=' \('; i=0
+while [ $i -lt 14 ]; do a="$a$a"; i=$((i + 1)); done
+(ulimit -s 8192 2>/dev/null; eval "test $a"; echo not reached)
+echo "status $?"
+## skip: bash dash
+## stdout: status 2
+## stderr: nonempty
+
+#### test counts any number of !
+test ! ! ! ! ! a; echo $?
+test ! ! ! ! a; echo $?
+## stdout:
+1
+0
+
+#### an assignment before local: the local stays, the old value comes back
+f() { x=1 local x=2; echo "in[$x]"; }
+x=9; f; echo "out[$x]"
+g() { local x=5; x=1 local x=2; echo "in[$x]"; }
+g; echo "out[$x]"
+## skip: dash
+## stdout:
+in[2]
+out[9]
+in[2]
+out[9]
+
+#### export of an unset variable exports it when set
+export zz
+export -p | grep -c 'export zz$'
+zz=1
+sh -c 'echo ${zz-unset}'
+## skip: dash
+## stdout:
+1
+1
+
+#### set + -- and set - --
+set + -- a b; echo $#
+set - -- a b; echo $#
+## stdout:
+2
+3
+
+#### builtin -- name
+builtin -- cd /
+pwd
+## skip: dash
+## stdout: /
+
+#### an alias for nothing: the line is empty, $? stays, a pipe goes on to the next line
+printf 'alias a= b=" "\nfalse\na\necho "st=$?"\necho ok | b\ncat\na echo foo | a\ncat\n' > al.sh
+$SH al.sh < /dev/null
+$SH < al.sh
+## stdout:
+st=1
+ok
+foo
+st=1
+ok
+foo
+
+#### a redirection's fd is not an alias
+printf 'alias 3=:\n3>/dev/null echo out\n' > al.sh
+$SH al.sh
+## stdout: out
+
+#### -- before the operands of eval, shift, return, exit, break, alias, unalias
+eval -- echo e
+set -- a b c; shift -- 2; echo $1
+f() { return -- 3; }; f; echo $?
+alias -- x=y; alias -- x; unalias -- x
+(exit -- 4); echo $?
+for i in 1 2; do break --; done; echo $i
+# dash takes no -- in these.
+## skip: dash
+## stdout:
+e
+c
+3
+x='y'
+4
+1
+
+#### unalias -- -a removes an alias named -a, not all of them
+alias a=b c=d
+unalias -- -a 2>/dev/null; echo "st=$?"
+alias | wc -l | tr -d ' '
+## stdout:
+st=1
+2
+
+#### a redirection's fd split by a line continuation is not an alias
+printf 'alias 3=:\n3\\\n>/dev/null echo out\n' > al.sh
+$SH al.sh
+## stdout: out
+
+#### umask: octal, symbolic, -S
+umask 022; umask
+umask -S
+umask u=rwx,g=rx,o=; umask
+umask g+w; umask
+umask a-x; umask -S
+umask 0777; umask o+r,u=rw; umask -S
+## stdout:
+0022
+u=rwx,g=rx,o=rx
+0027
+0007
+u=rw,g=rw,o=
+u=rw,g=,o=r
+
+#### umask: a bad mode is an error
+umask 022
+umask 9 2>/dev/null; [ $? -ne 0 ] && echo failed
+umask u+q 2>/dev/null; [ $? -ne 0 ] && echo failed
+umask
+## stdout:
+failed
+failed
+0022
+
+#### cd: CDPATH, -, and an empty operand
+mkdir -p base/sub other
+CDPATH=$PWD/base
+cd sub >/dev/null; echo "${PWD##*/}"
+cd "$OLDPWD"
+cd - >/dev/null; echo "${PWD##*/}"
+cd '' 2>/dev/null; echo "st=$?"
+# dash's cd '' goes to $HOME.
+## skip: dash
+## stdout:
+sub
+sub
+st=1
+
+#### cd: .. after a name that isn't a directory
+mkdir d; : > d/f
+cd d/f/.. 2>/dev/null; echo "st=$?"
+cd d/../d; echo "${PWD##*/}"
+# dash removes d/f/.. as text.
+## skip: dash
+## stdout:
+st=1
+d
+
+#### pwd -L and -P
+mkdir real
+ln -s real link
+cd link
+pwd -L | sed 's|.*/||'
+pwd -P | sed 's|.*/||'
+cd -P .; echo "${PWD##*/}"
+## stdout:
+link
+real
+real
+
+#### times writes two lines
+times | wc -l | tr -d ' '
+## stdout: 2
+
+#### hash remembers programs; -r and $PATH forget them
+hash cat; hash | grep -c cat
+hash -r; hash | wc -l | tr -d ' '
+hash cat; PATH=$PATH; hash | wc -l | tr -d ' '
+hash no_such_command_here 2>/dev/null; echo "st=$?"
+## stdout:
+1
+0
+0
+st=1
+
+#### export, readonly and local values are not split or globbed
+: > f1; : > f2
+a="x  *  y"
+export A=$a; echo "[$A]"
+readonly R=$a; echo "[$R]"
+f() { local L=$a; echo "[$L]"; }; f
+command export C=$a; echo "[$C]"
+## stdout:
+[x  *  y]
+[x  *  y]
+[x  *  y]
+[x  *  y]
+
+#### a function named command replaces the built-in
+command() { echo "function: $*"; }
+command echo hi
+## stdout: function: echo hi
+
+#### kill -s SEGV ends the shell
+printf 'kill -s SEGV $$\necho survived\n' > k.sh
+$SH k.sh; echo "st=$?"
+## stdout: st=139
+
+#### kill -l 0 is EXIT
+kill -l 0
+# dash has no EXIT here.
+## skip: dash
+## stdout: EXIT
+
+#### set - turns -x and -v off
+set -x; set -; echo "[$-]" | tr -d 'hBimcs'
+## stdout: []
+
+#### set -o emacs and vi are accepted, one at a time
+set -o emacs; set -o | grep -E '^(emacs|vi) ' | tr -s ' \t' ' '
+set -o vi; set -o | grep -E '^(emacs|vi) ' | tr -s ' \t' ' '
+# dash names the options differently.
+## skip: dash bash
+## stdout:
+emacs on
+vi off
+emacs off
+vi on
+
+#### return outside a function is status 2
+printf 'return\necho "st=$?"\n' > r.sh
+$SH r.sh 2>/dev/null; echo "exit=$?"
+# dash returns from the script.
+## skip: dash
+## stdout: exit=2
+
+#### echo does escapes and takes only -n
+echo 'a\tb' | od -c | head -n 1 | tr -s ' ' | sed 's/ *$//'
+echo -n x; echo y
+echo -e z
+echo 'p\cq' r; echo after
+# bash's echo does no escapes without -e.
+## skip: bash
+## stdout:
+0000000 a \t b \n
+xy
+-e z
+pafter
+
+#### printf conversions
+printf '%s|%5.2f|%-4d|%x|%o|%c\n' a 3.14159 7 255 8 hello
+printf '%s %s\n' 1 2 3
+printf '%b|%d\n' 'x\ty' "'A"
+printf '%*d|\n' 4 7
+printf '\101\n'
+## stdout:
+a| 3.14|7   |ff|10|h
+1 2
+3 
+x	y|65
+   7|
+A
+
+#### printf bad numbers and conversions
+printf '%d\n' 12abc 2>/dev/null; echo "st=$?"
+printf '%d\n' abc 2>/dev/null; echo "st=$?"
+printf '%q\n' x 2>/dev/null; echo "st=$?"
+## skip: bash
+## stdout:
+12
+st=1
+0
+st=1
+st=2
+
+#### echo and printf are built-ins
+command -v echo; command -v printf
+## stdout:
+echo
+printf
+
+#### echo to a closed stdout is an error
+echo hi >&- 2>/dev/null; echo "st=$?"
+printf x >&- 2>/dev/null; echo "st=$?"
+## stdout:
+st=1
+st=1
+
+#### command -p uses the standard PATH
+PATH=
+command -p cat </dev/null && echo ran
+command -pv cat | command -p grep -c '^/.*/cat$'
+## requires-standard: cat grep
+## stdout:
+ran
+1
+
+#### command -v writes a program with a slash as an absolute path
+printf 'true\n' > prog; chmod +x prog
+command -v ./prog | grep -c "^/.*[^.]/prog$"
+## skip: dash bash
+## stdout: 1
+
+#### OPTIND starts as 1
+echo "$OPTIND"
+## stdout: 1
+
+#### printf %b and echo take \NNN and \0NNN
+printf '%b|%b|%b\n' '\141' '\0141' '\558'
+echo '\141|\0141'
+## skip: bash
+## stdout:
+a|a|-8
+a|a
+
+#### printf integer overflow is the nearest value and status 1
+printf '%d\n' 18446744073709551615 2>/dev/null; echo "st=$?"
+printf '%u\n' 18446744073709551615; echo "st=$?"
+printf '%u\n' -1
+## stdout:
+9223372036854775807
+st=1
+18446744073709551615
+st=0
+18446744073709551615
+
+#### printf takes no options; -- before a format starting with -
+printf -v x %s y 2>/dev/null; echo "st=$?"
+printf -- '-%s\n' a
+## skip: bash
+## stdout:
+st=2
+-a
+
+#### cd doesn't trust a $PWD that was assigned
+mkdir -p base/a; cd base
+PWD=/usr; cd a; echo "st=$? ${PWD##*/}"
+## stdout: st=0 a
+
+#### CDPATH is searched for a name starting with a dot
+mkdir -p cp/.hid
+CDPATH=$PWD/cp; cd .hid >/dev/null; echo "${PWD##*/}"
+## stdout: .hid
+
+#### a function named command runs in pipelines and background jobs too
+command() { echo "fn:$*"; }
+command true | cat
+command true & wait
+## stdout:
+fn:true
+fn:true
+
+#### export NAME=$x isn't split in a pipeline either
+x='1 b=2 -3'; export a=$x | cat; echo "st=$?"
+## stdout: st=0
+
+#### printf: a negative * precision is none; * out of range is an error
+printf '%.*f|%.*d|%.*s|\n' -1 3.5 -3 5 -1 abc
+printf '%*s|\n' 99999999999999999999 x 2>/dev/null; echo "st=$?"
+## stdout:
+3.500000|5|abc|
+x|
+st=1
+
+#### OLDPWD is a removed directory cd left
+d=$PWD/gone; mkdir "$d"; cd "$d"; rmdir "$d"
+cd /; echo "${OLDPWD##*/}"
+## stdout: gone
+
+#### getopts with a multi-byte char in the optstring
+getopts 'éa:' opt -a x; echo "$opt $OPTARG $OPTIND"
+## stdout: a x 3
+
+#### return with too many arguments still returns (status 2)
+# bash also drops the rest of the line; dash ignores the extra operand (status 1).
+f() { return 1 2; echo still; }
+f 2>/dev/null
+echo "f=$?"
+## skip: bash dash
+## stdout: f=2
+
+#### number operands may have blanks around them
+g() { return " 4"; }; g; echo "g=$?"
+set -- a b c; shift " 2"; echo "$#"
+for i in 1 2; do break "1 "; done; echo "i=$i"
+true; (exit " 3"); echo "x=$?"
+## stdout:
+g=4
+1
+i=1
+x=3
+
+#### cd ... in a script goes to a directory named ...
+mkdir -p d1/...
+cd d1/...; echo "${PWD##*/}"
+## stdout: ...
+
+#### -- ends readonly's, local's and ulimit's options
+(readonly -- -p) 2>/dev/null || echo bad-name
+f() { local -- z=1; echo "z=$z"; }; f
+ulimit -n -- "$(ulimit -n)" && echo ulimit-ok
+## skip: dash
+## stdout:
+bad-name
+z=1
+ulimit-ok
+
+#### a built-in whose output can't be written fails with a write error
+pwd >&- 2>/dev/null; echo "pwd=$?"
+umask >&- 2>/dev/null; echo "umask=$?"
+set -o >&- 2>/dev/null; echo "set=$?"
+pwd 2>&1 >&- | grep -c 'write error'
+## skip: dash
+## stdout:
+pwd=1
+umask=1
+set=1
+1
+
+#### an operand that isn't UTF-8 still runs the script
+printf 'echo "$#"\n' > n.sh
+$SH n.sh "$(printf 'a\377b')" x
+## stdout: 2
+
+#### a program or file whose name isn't UTF-8, given as a glob, is the one found
+# xargs makes the names (the shell's $(...) would make them U+FFFD).  macOS's file system
+# refuses such names: nothing to test there.
+printf '#!/bin/sh\necho ran\n' > prog
+printf 'echo sourced\n' > src
+if printf 'p\377\n' | xargs cp prog 2>/dev/null && printf 's\377\n' | xargs cp src 2>/dev/null
+then
+    chmod +x p?
+    PATH=$PWD:$PATH
+    env printf '%s\n' "$PWD"/p? > want
+    command -v p? > got
+    cmp -s want got && echo "command -v finds it"
+    type p? >/dev/null; echo "type $?"
+    hash p?; echo "hash $?"
+    p?
+    . ./s?
+else
+    printf '%s\n' "command -v finds it" "type 0" "hash 0" ran sourced
+fi
+## stdout:
+command -v finds it
+type 0
+hash 0
+ran
+sourced
+

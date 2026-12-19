@@ -5,6 +5,7 @@
 - [Overview](./overview.md)
 
 # Shell Basics
+- [Shell or Lisp: How Slosh Reads a Line](./shell-or-lisp.md)
 - [Shell Commands in Lisp](./shell-vs-lisp.md)
 - [Shell Redirects](./shell-redirects.md)
 

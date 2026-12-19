@@ -154,7 +154,9 @@ impl Heap {
             errors: Storage::default(),
             pairs: Storage::default(),
             values: Storage::default(),
-            ios: Storage::default(),
+            // Small, so files Lisp never closes are collected (and closed) long before the
+            // process runs out of fds (macOS allows 256 by default).
+            ios: Storage::with_capacity(64),
             props: Some(FxHashMap::default()),
             greys: vec![],
             paused: 0,
@@ -699,6 +701,7 @@ impl Heap {
         self.errors.clear_marks();
         self.pairs.clear_marks();
         self.values.clear_marks();
+        self.ios.clear_marks();
         mark_roots(self).expect("Failed to mark the roots!");
         let mut greys = vec![];
         self.callframes.trace_all_live(|frame| {
@@ -741,6 +744,9 @@ impl Heap {
         props.retain(|key, _val| self.is_live(*key));
         self.props = Some(props);
         self.objects.set_all_dead(Object::Empty);
+        // Drop unreachable files so they are closed (flushed first if buffered): a file Lisp
+        // never closes must not hold its fd for the rest of the session.
+        self.ios.set_all_dead(HeapIo::closed());
     }
 
     pub fn live_objects(&self) -> usize {
@@ -788,6 +794,69 @@ mod tests {
     //fn test_obj_send_sync() {
     //    test_send_sync(Object::Value(Value::Nil));
     //}
+
+    /// A file that writes through a buffer: the text reaches the file only when the io is
+    /// flushed or dropped (closed).
+    fn buffered_io(name: &str) -> (HeapIo, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("slvm-io-gc-{}-{name}", std::process::id()));
+        let io = HeapIo::from_file(std::fs::File::create(&path).expect("temp file"));
+        io.to_buf_writer().expect("buf writer");
+        std::io::Write::write_all(&mut io.get_io(), name.as_bytes()).expect("write");
+        (io, path)
+    }
+
+    fn file_text(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).expect("read temp file")
+    }
+
+    #[test]
+    fn test_io_collect() {
+        let mut heap = Heap::default();
+        let no_roots = |_heap: &mut Heap| -> VMResult<()> { Ok(()) };
+        let (io, dead_path) = buffered_io("dead");
+        let dead = heap.alloc_io(io, MutState::Mutable, no_roots);
+        let (io, root_path) = buffered_io("root");
+        let root = heap.alloc_io(io, MutState::Mutable, no_roots);
+        let (io, nested_path) = buffered_io("nested");
+        let nested = heap.alloc_io(io, MutState::Mutable, no_roots);
+        let vector = heap.alloc_vector(vec![nested], MutState::Mutable, no_roots);
+        let (io, sticky_path) = buffered_io("sticky");
+        let sticky = heap.alloc_io(io, MutState::Mutable, no_roots);
+        heap.sticky(sticky);
+        // A clone held by Rust code (as the reader does) keeps its file open.
+        let (io, clone_path) = buffered_io("clone");
+        let cloned = io.clone();
+        heap.alloc_io(io, MutState::Mutable, no_roots);
+
+        heap.collect(|heap: &mut Heap| {
+            heap.mark(root);
+            heap.mark(vector);
+            Ok(())
+        });
+        // Unreachable: dropped, so flushed and closed.
+        assert_eq!(file_text(&dead_path), "dead");
+        let Value::Io(handle) = dead else { panic!() };
+        assert!(std::io::Write::write_all(&mut heap.get_io(handle).get_io(), b"x").is_err());
+        // Reachable (directly, in a vector, or sticky): still open, the text still buffered.
+        for path in [&root_path, &nested_path, &sticky_path, &clone_path] {
+            assert_eq!(file_text(path), "", "{}", path.display());
+        }
+        let Value::Io(handle) = root else { panic!() };
+        assert!(std::io::Write::flush(&mut heap.get_io(handle).get_io()).is_ok());
+        assert_eq!(file_text(&root_path), "root");
+        // The heap no longer holds the cloned file, but the clone does.
+        drop(cloned);
+        assert_eq!(file_text(&clone_path), "clone");
+
+        // Once it is not sticky it is collected too.
+        heap.unsticky(sticky);
+        heap.collect(no_roots);
+        assert_eq!(file_text(&sticky_path), "sticky");
+        assert_eq!(file_text(&nested_path), "nested");
+        for path in [dead_path, root_path, nested_path, sticky_path, clone_path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 
     #[test]
     fn test_basic() -> VMResult<()> {

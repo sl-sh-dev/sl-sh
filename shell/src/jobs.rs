@@ -1,215 +1,121 @@
-use crate::command_data::Run;
-use crate::parse::parse_line;
-use crate::platform::{OsSignal, Pid, Platform, STDIN_FILENO, Sys, TermSettings};
-use std::collections::HashMap;
+//! The shell's state: the job table, functions, aliases, options and what is running.  (The
+//! variables are in crate::vars.)
+
+use crate::builtins::sh_quote;
+pub use crate::job_table::Job;
+pub(crate) use crate::job_table::{JobStatus, JobTable};
+use crate::options::{Opt, Options};
+use crate::platform::{Pid, Platform, STDIN_FILENO, Sys, TermSettings};
+use crate::posix::ast::Command;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::fmt::{Display, Formatter};
-use std::{env, fmt, io};
-
-/// Status of a Job.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum JobStatus {
-    /// New job, not initialized.
-    New,
-    /// Running job.
-    Running,
-    /// Job is paused in background.
-    Stopped,
-    /// Job is done.
-    Done,
-}
-
-impl fmt::Display for JobStatus {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            JobStatus::New => write!(f, "New"),
-            JobStatus::Running => write!(f, "Running"),
-            JobStatus::Stopped => write!(f, "Stopped"),
-            JobStatus::Done => write!(f, "Done"),
-        }
-    }
-}
-
-/// Status of a process that is part of a job.
-#[derive(Copy, Clone, Debug)]
-pub enum PidStatus {
-    /// Process is running, contains the pid.
-    Running(Pid),
-    /// Process is done, contains the pid and status code.
-    Done(Pid, i32), // pid, status
-    /// Process had an error, no status code available.  Contains the pid.
-    Error(Pid),
-    /// Process was stopped due to a signal.  Contains the pid and signal that stopped it.
-    Signaled(Pid, OsSignal),
-}
-
-impl PidStatus {
-    pub fn pid(&self) -> Pid {
-        match self {
-            PidStatus::Running(pid) => *pid,
-            PidStatus::Done(pid, _) => *pid,
-            PidStatus::Error(pid) => *pid,
-            PidStatus::Signaled(pid, _) => *pid,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Job {
-    id: u32,
-    shell_pid: Pid,
-    pgid: Pid,
-    pids: Vec<PidStatus>,
-    names: Vec<String>,
-    status: JobStatus,
-    interactive: bool,
-    stealth: bool, // If true don't report when background job ends.
-}
-
-impl Job {
-    /// Create a new empty job with id.
-    fn new(id: u32, shell_pid: Pid, interactive: bool) -> Self {
-        Self {
-            id,
-            shell_pid,
-            pgid: shell_pid,
-            pids: vec![],
-            names: vec![],
-            status: JobStatus::New,
-            interactive,
-            stealth: false,
-        }
-    }
-
-    /// True if this job is empty (contains no processes).
-    pub fn is_empty(&self) -> bool {
-        self.pids.is_empty()
-    }
-
-    /// The process group id for the job.  Should be equal to the first pid.
-    pub fn pgid(&self) -> Pid {
-        self.pgid
-    }
-
-    /// Pids with status that make up a job.
-    pub fn pids(&self) -> &[PidStatus] {
-        &self.pids[..]
-    }
-
-    /// Status of this job.
-    pub fn status(&self) -> JobStatus {
-        self.status
-    }
-
-    /// Mark the job as stopped.
-    pub fn mark_stopped(&mut self) {
-        self.status = JobStatus::Stopped;
-    }
-
-    /// Mark the job as running.
-    pub fn mark_running(&mut self) {
-        self.status = JobStatus::Running;
-    }
-
-    /// Mark the job status to done.
-    pub fn mark_done(&mut self) {
-        self.status = JobStatus::Done;
-    }
-
-    /// Add pid to list of pids as Running with name.
-    /// If the pid list is currently empty record this pid as the pgid (process group) for the job.
-    pub fn add_process(&mut self, pid: Pid, name: impl Into<String>) {
-        if self.pids.is_empty() {
-            self.pgid = pid;
-        }
-        self.pids.push(PidStatus::Running(pid));
-        self.names.push(name.into());
-    }
-
-    /// Move the process pid to the done state with status.
-    /// Will panic if pid is not part of job.
-    pub fn process_done(&mut self, pid: Pid, status: i32) {
-        for proc in self.pids.iter_mut() {
-            if proc.pid() == pid {
-                *proc = PidStatus::Done(pid, status);
-                return;
-            }
-        }
-        panic!("process {pid} not part of job");
-    }
-
-    /// Move the process pid to the error state.
-    /// Will panic if pid is not part of job.
-    pub fn process_error(&mut self, pid: Pid) {
-        for proc in self.pids.iter_mut() {
-            if proc.pid() == pid {
-                *proc = PidStatus::Error(pid);
-                return;
-            }
-        }
-        panic!("process {pid} not part of job");
-    }
-
-    /// Move the process pid to the signaled state.
-    /// Will panic if pid is not part of job.
-    pub fn process_signaled(&mut self, pid: Pid, signal: OsSignal) {
-        for proc in self.pids.iter_mut() {
-            if proc.pid() == pid {
-                *proc = PidStatus::Signaled(pid, signal);
-                return;
-            }
-        }
-        panic!("process {pid} not part of job");
-    }
-
-    /// Reverse the list of pids in the job.
-    pub fn reverse(&mut self) {
-        self.pids.reverse();
-        self.names.reverse();
-    }
-
-    /// Set the stealth flag, if true then do NOT print out when a background job ends (be stealthy...).
-    pub fn set_stealth(&mut self, stealth: bool) {
-        self.stealth = stealth;
-    }
-
-    /// Is this a stealth job (do not report when complete if in the background)?
-    pub fn stealth(&self) -> bool {
-        self.stealth
-    }
-
-    /// Is this job running in an interactive shell?
-    pub fn interactive(&self) -> bool {
-        self.interactive
-    }
-
-    /// The PID of the shell running this job.
-    pub fn shell_pid(&self) -> Pid {
-        self.shell_pid
-    }
-}
-
-impl Display for Job {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "[{}]\t{}\t{:?}\t{:?}",
-            self.id, self.status, self.pids, self.names
-        )
-    }
-}
+use std::rc::Rc;
 
 pub struct Jobs {
-    next_job: u32,
-    jobs: Vec<Job>,
+    /// The background and stopped jobs.
+    table: JobTable,
     shell_pid: Pid,
+    /// The shell is interactive (a prompt, or -i): errors don't end it, Ctrl-C stops a command.
     interactive: bool,
+    /// Commands come from stdin (no -c and no script file): `s` in $-.
+    reading_stdin: bool,
+    /// Job control (set -m): jobs get their own process group and the terminal.  Only with a
+    /// terminal.
+    job_control: bool,
     term_settings: Option<TermSettings>,
-    alias: HashMap<String, Run>,
-    local_vars: HashMap<OsString, OsString>,
+    /// Alias name to its text (substituted as text when a command is parsed).
+    alias: HashMap<String, String>,
+    last_background_pid: Option<Pid>,
+    /// `$?`
+    last_status: i32,
+    /// `$0`
+    arg0: String,
+    /// `$1`, `$2`, ... from positional_start on: shift moves the start (see shift_positional).
+    positional: Vec<String>,
+    positional_start: usize,
+    /// The status of the last command substitution (the status of a command with no name).
+    subst_status: Option<i32>,
+    /// How many loops are running (for break and continue).
+    loop_depth: usize,
+    /// A jump out of the commands being run, waiting for the loop (or the top) to take it.
+    jump: Option<Jump>,
+    /// Shell functions by name: the compound command (with its redirections) each runs.
+    functions: HashMap<String, Rc<Command>>,
+    /// The programs `hash` remembered, by name (forgotten when $PATH changes).
+    hashed: BTreeMap<std::ffi::OsString, std::path::PathBuf>,
+    /// vars::path_changes when hashed was last right: it is emptied when $PATH has changed.
+    hashed_path: u64,
+    /// The script each function was defined in (for its error messages), if any.
+    function_files: HashMap<String, String>,
+    /// One frame per function call running: the variables its `local` saved, to restore when
+    /// it returns.
+    frames: Vec<Vec<SavedVar>>,
+    /// For each frame, the options `local -` saved, to restore when the call returns.
+    frame_options: Vec<Option<Options>>,
+    /// See defer_monitor.
+    deferred_monitor: Option<bool>,
+    /// See may_leave: it warned of stopped jobs in this command, or in the one before.
+    stopped_warned: bool,
+    stopped_warned_before: bool,
+    /// How many `.` (source) files are running (`return` leaves one).
+    sourcing: usize,
+    /// Function calls, `.` and `eval` running (see MAX_NESTING).
+    nesting: usize,
+    /// getopts' place: the OPTIND it last set and the char in that argument it is at (0 to
+    /// start a new argument).
+    getopts: (usize, usize),
+    /// The last program run (run_program) was stopped by Jump::Abort (see take_aborted).
+    aborted: bool,
+    /// The command about to run is the last thing this shell does (see take_exec_tail).
+    exec_tail: bool,
+    /// This is a `( )` subshell, or in one (see startup::leave_level).
+    in_parens: bool,
+    /// The options set (`set -e`, ...).
+    options: Options,
+    /// How many command substitutions this process is in (for set -x's prefix).
+    substitutions: usize,
+    /// How many places that ignore set -e are running (a condition, ...; see
+    /// exec::errexit_ignored).
+    errexit_ignored: usize,
+    traps: crate::traps::Traps,
+}
+
+/// A variable as it was before a function's `local` (or an assignment in front of a function
+/// call or a special built-in) changed it.
+#[derive(Clone, Debug)]
+pub(crate) struct SavedVar {
+    pub(crate) name: OsString,
+    /// None: the shell had never heard of it.
+    pub(crate) var: Option<crate::vars::Var>,
+    /// For OPTIND: getopts' place, which goes with it.
+    pub(crate) getopts: Option<(usize, usize)>,
+}
+
+/// How deeply function calls, `.` and `eval` can nest (bash's FUNCNEST default is unlimited;
+/// dash allows about this many).  Before that, running low on stack (see crate::stack) is an
+/// error too, so deep recursion never overflows the stack.
+pub(crate) const MAX_NESTING: usize = 10_000;
+
+/// A jump out of the commands being run: the rest of each list is skipped until a loop (for
+/// break and continue) or the top level takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Jump {
+    /// `break n`: leave n loops.
+    Break(usize),
+    /// `continue n`: leave n - 1 loops and start the next pass of the one after them.
+    Continue(usize),
+    /// Ctrl-C killed a foreground command: stop everything (an interactive shell).
+    Interrupt,
+    /// `return n`: leave the function (or `.` file) running, with status n.
+    Return(i32),
+    /// An error that stops everything up to the top level (too deep nesting).
+    Abort,
 }
 
 impl Jobs {
+    /// Create the shell's job state.  interactive turns on job control (each job gets its own
+    /// process group and the terminal); it should only be true for an interactive shell on a
+    /// terminal, as in sh.
     pub fn new(interactive: bool) -> Self {
         let shell_pid = Sys::getpid();
         let term_settings = if interactive {
@@ -218,193 +124,710 @@ impl Jobs {
             None
         };
         Self {
-            next_job: 0,
-            jobs: vec![],
+            table: JobTable::default(),
             shell_pid,
             interactive,
+            reading_stdin: false,
+            job_control: interactive,
             term_settings,
             alias: HashMap::new(),
-            local_vars: HashMap::new(),
+            last_background_pid: None,
+            last_status: 0,
+            arg0: crate::shell_arg0(),
+            positional: Vec::new(),
+            positional_start: 0,
+            subst_status: None,
+            loop_depth: 0,
+            jump: None,
+            functions: HashMap::new(),
+            hashed: BTreeMap::new(),
+            hashed_path: 0,
+            function_files: HashMap::new(),
+            frames: Vec::new(),
+            frame_options: Vec::new(),
+            deferred_monitor: None,
+            stopped_warned: false,
+            stopped_warned_before: false,
+            sourcing: 0,
+            nesting: 0,
+            getopts: (1, 0),
+            aborted: false,
+            exec_tail: false,
+            in_parens: false,
+            options: Options::default(),
+            substitutions: 0,
+            errexit_ignored: 0,
+            traps: Default::default(),
         }
     }
 
-    pub fn cap_term(&mut self) {
-        self.term_settings = Sys::get_term_settings(STDIN_FILENO).ok();
+    /// How many loops are running.
+    pub(crate) fn loop_depth(&self) -> usize {
+        self.loop_depth
     }
 
-    /// Create a new job with the next job number.
-    /// Note, this new job is NOT in the jobs list.
-    pub fn new_job(&mut self) -> Job {
-        if self.jobs.is_empty() {
-            self.next_job = 0;
+    /// Set how many loops are running (a function call starts with none: break in a function
+    /// doesn't leave the caller's loop), returning the old count.
+    pub(crate) fn replace_loop_depth(&mut self, depth: usize) -> usize {
+        std::mem::replace(&mut self.loop_depth, depth)
+    }
+
+    /// The shell function called name, if there is one.
+    pub fn function(&self, name: &str) -> Option<Rc<Command>> {
+        self.functions.get(name).cloned()
+    }
+
+    /// Define (or redefine) a shell function, in the script running (crate::script_name).
+    pub(crate) fn set_function(&mut self, name: String, body: Rc<Command>) {
+        match crate::script_name() {
+            Some(file) => self.function_files.insert(name.clone(), file),
+            None => self.function_files.remove(&name),
+        };
+        self.functions.insert(name, body);
+    }
+
+    /// The script the function called name was defined in, if it was defined in one.
+    pub(crate) fn function_file(&self, name: &str) -> Option<String> {
+        self.function_files.get(name).cloned()
+    }
+
+    /// Remove a shell function; true if there was one.
+    pub(crate) fn remove_function(&mut self, name: &str) -> bool {
+        self.function_files.remove(name);
+        self.functions.remove(name).is_some()
+    }
+
+    /// How many function calls are running.
+    pub(crate) fn function_depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Start a function call's frame for its `local` variables.
+    pub(crate) fn push_frame(&mut self) {
+        self.frames.push(Vec::new());
+        self.frame_options.push(None);
+    }
+
+    /// End the innermost function call: the variables its `local` saved, to restore.  The
+    /// options `local -` saved are restored now.
+    pub(crate) fn pop_frame(&mut self) -> Vec<SavedVar> {
+        if let Some(Some(saved)) = self.frame_options.pop() {
+            for (name, on) in saved.list() {
+                if let Some(opt) = Opt::from_name(name)
+                    && self.option(opt) != on
+                {
+                    self.set_option(opt, on);
+                }
+            }
         }
-        // Job numbers/ids always start at 1.
-        self.next_job += 1;
-        Job::new(self.next_job, self.shell_pid, self.interactive)
+        self.frames.pop().unwrap_or_default()
     }
 
-    /// Push job onto the list of jobs.
-    pub fn push_job(&mut self, job: Job) {
-        self.jobs.push(job);
+    /// `local -`: the options come back as they are now when the innermost function call
+    /// returns (once per call).
+    pub(crate) fn save_local_options(&mut self) {
+        let options = self.options;
+        if let Some(saved @ None) = self.frame_options.last_mut() {
+            *saved = Some(options);
+        }
+    }
+
+    /// Record a variable's old value in the innermost function call (once per call), so it is
+    /// restored when the call returns.  False if no function is running.
+    pub(crate) fn save_local(&mut self, saved: SavedVar) -> bool {
+        let Some(frame) = self.frames.last_mut() else {
+            return false;
+        };
+        if !frame.iter().any(|var| var.name == saved.name) {
+            frame.push(saved);
+        }
+        true
+    }
+
+    /// Go one level deeper (see MAX_NESTING): false (after an error message) if that is too
+    /// deep.  Each true must be matched by leave().
+    pub(crate) fn enter(&mut self, what: &str) -> bool {
+        if !self.check_stack(what) {
+            return false;
+        }
+        if self.nesting >= MAX_NESTING {
+            errln!(
+                "{}: {what}: maximum nesting level exceeded ({MAX_NESTING})",
+                crate::msg_prefix()
+            );
+            self.jump = Some(Jump::Abort);
+            return false;
+        }
+        self.nesting += 1;
+        true
+    }
+
+    /// False (after an error message, stopping what runs) if the stack is nearly used up.
+    pub(crate) fn check_stack(&mut self, what: &str) -> bool {
+        if crate::stack::low() {
+            errln!(
+                "{}: {what}: {}",
+                crate::msg_prefix(),
+                crate::stack::TOO_DEEP
+            );
+            self.jump = Some(Jump::Abort);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.nesting = self.nesting.saturating_sub(1);
+    }
+
+    /// getopts' place (see the field).
+    pub(crate) fn getopts_place(&self) -> (usize, usize) {
+        self.getopts
+    }
+
+    pub(crate) fn set_getopts_place(&mut self, place: (usize, usize)) {
+        self.getopts = place;
+    }
+
+    /// Is the variable local to a function that is running (this one or a caller)?
+    pub(crate) fn is_local(&self, name: &OsStr) -> bool {
+        self.frames.iter().flatten().any(|var| var.name == name)
+    }
+
+    /// Did the innermost function call make the variable local?
+    pub(crate) fn local_here(&self, name: &OsStr) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|frame| frame.iter().any(|var| var.name == name))
+    }
+
+    /// Change what the innermost function's return puts back for a local variable.
+    pub(crate) fn replace_local_saved(&mut self, saved: SavedVar) {
+        if let Some(var) = self
+            .frames
+            .last_mut()
+            .and_then(|frame| frame.iter_mut().find(|var| var.name == saved.name))
+        {
+            *var = saved;
+        }
+    }
+
+    /// How many `.` files are running.
+    pub(crate) fn sourcing(&self) -> usize {
+        self.sourcing
+    }
+
+    /// Enter (true) or leave (false) a `.` file.
+    pub(crate) fn set_sourcing(&mut self, entering: bool) {
+        if entering {
+            self.sourcing += 1;
+        } else {
+            self.sourcing = self.sourcing.saturating_sub(1);
+        }
+    }
+
+    /// Replace the positional parameters (`$1` ...), returning the old ones.
+    pub(crate) fn replace_positional(&mut self, positional: Vec<String>) -> Vec<String> {
+        let mut old = std::mem::replace(&mut self.positional, positional);
+        old.drain(..std::mem::take(&mut self.positional_start));
+        old
+    }
+
+    /// shift n: drop the first n positional parameters, in constant time (the ones dropped
+    /// are freed once they are as many as those left).  False if there aren't n.
+    pub(crate) fn shift_positional(&mut self, n: usize) -> bool {
+        if n > self.positional().len() {
+            return false;
+        }
+        self.positional_start += n;
+        if self.positional_start * 2 >= self.positional.len() {
+            self.positional.drain(..self.positional_start);
+            self.positional_start = 0;
+        }
+        true
+    }
+
+    /// Enter (true) or leave (false) a loop.
+    pub(crate) fn set_in_loop(&mut self, entering: bool) {
+        if entering {
+            self.loop_depth += 1;
+        } else {
+            self.loop_depth = self.loop_depth.saturating_sub(1);
+        }
+    }
+
+    /// The jump waiting to be taken, if any.
+    pub(crate) fn jump(&self) -> Option<Jump> {
+        self.jump
+    }
+
+    /// Start a jump (or clear it with None).
+    pub(crate) fn set_jump(&mut self, jump: Option<Jump>) {
+        self.jump = jump;
+    }
+
+    /// Enter (true) or leave (false) a place where set -e is ignored.
+    pub(crate) fn ignore_errexit(&mut self, entering: bool) {
+        if entering {
+            self.errexit_ignored += 1;
+        } else {
+            self.errexit_ignored -= 1;
+        }
+    }
+
+    /// The shell's traps (see traps).
+    pub(crate) fn traps(&mut self) -> &mut crate::traps::Traps {
+        &mut self.traps
+    }
+
+    /// Leave every place where set -e is ignored (to run a trap command), returning how many
+    /// there were for restore_errexit_ignored.
+    pub(crate) fn take_errexit_ignored(&mut self) -> usize {
+        std::mem::take(&mut self.errexit_ignored)
+    }
+
+    /// Back in the places take_errexit_ignored left.
+    pub(crate) fn restore_errexit_ignored(&mut self, ignored: usize) {
+        self.errexit_ignored = ignored;
+    }
+
+    /// Does set -e make the shell exit when a command fails here?
+    pub(crate) fn errexit(&self) -> bool {
+        self.errexit_ignored == 0 && self.option(Opt::Errexit)
+    }
+
+    /// Now in a command substitution (in its child).
+    /// Mark the command about to run as the last thing the shell does (the end of -c's text,
+    /// of a subshell or `$(...)`): a program it runs then replaces the shell instead of being
+    /// forked (as dash and bash).
+    pub(crate) fn set_exec_tail(&mut self, tail: bool) {
+        self.exec_tail = tail;
+    }
+
+    /// This child runs a `( )` subshell's list (see startup::leave_level).
+    pub(crate) fn enter_parens(&mut self) {
+        self.in_parens = true;
+    }
+
+    /// Is this a `( )` subshell, or in one?
+    pub(crate) fn in_parens(&self) -> bool {
+        self.in_parens
+    }
+
+    /// Was the command about to run marked the last (set_exec_tail)?  Clears it, so what that
+    /// command runs in turn ($(...) in its words) is not.
+    pub(crate) fn take_exec_tail(&mut self) -> bool {
+        std::mem::take(&mut self.exec_tail)
+    }
+
+    pub(crate) fn enter_substitution(&mut self) {
+        self.substitutions += 1;
+    }
+
+    /// How many command substitutions this process is in.
+    pub(crate) fn substitutions(&self) -> usize {
+        self.substitutions
+    }
+
+    /// Is the option on (`set -o`)?
+    pub fn option(&self, opt: Opt) -> bool {
+        self.options.get(opt)
+    }
+
+    /// The options (for `$-` and `set -o`).
+    pub(crate) fn options(&self) -> Options {
+        self.options
+    }
+
+    /// The programs `hash` remembered, by name.
+    /// (Nothing once $PATH has changed since they were found.)
+    pub(crate) fn hashed(&self) -> &BTreeMap<std::ffi::OsString, std::path::PathBuf> {
+        static NONE: BTreeMap<std::ffi::OsString, std::path::PathBuf> = BTreeMap::new();
+        if self.hashed_path == crate::vars::path_changes() {
+            &self.hashed
+        } else {
+            &NONE
+        }
+    }
+
+    pub(crate) fn hashed_mut(&mut self) -> &mut BTreeMap<std::ffi::OsString, std::path::PathBuf> {
+        let changes = crate::vars::path_changes();
+        if self.hashed_path != changes {
+            self.hashed.clear();
+            self.hashed_path = changes;
+        }
+        &mut self.hashed
+    }
+
+    /// Turn an option on or off (`set -e`, `set +e`).
+    /// Turn an option on or off with none of set_option's side effects (see startup::init).
+    pub(crate) fn set_option_bit(&mut self, opt: Opt, on: bool) {
+        self.options.set(opt, on);
+    }
+
+    pub fn set_option(&mut self, opt: Opt, on: bool) {
+        self.options.set(opt, on);
+        // One line editing mode at a time.
+        match (opt, on) {
+            (Opt::Vi, true) => self.options.set(Opt::Emacs, false),
+            (Opt::Emacs, true) => self.options.set(Opt::Vi, false),
+            _ => {}
+        }
+        // set +p in a shell started setuid or setgid gives up its privileges (as bash).
+        if opt == Opt::Privileged && !on && Sys::ids_differ() {
+            crate::startup::drop_privileges();
+        }
+        // set -m turns job control on or off, in a shell on a terminal (cap_term).  A script
+        // (or -c text) takes the terminal it is in the foreground of, as bash; without one
+        // job control stays off, as dash.  An interactive shell sets up its own (see
+        // crate::startup::interactive_tty).
+        if opt == Opt::Monitor {
+            if on && self.term_settings.is_none() && !self.interactive {
+                match Sys::foreground_terminal() {
+                    Some(terminal) => {
+                        Sys::keep_terminal(terminal);
+                        self.cap_term();
+                    }
+                    None => {
+                        errln!(
+                            "{}: can't access tty; job control turned off",
+                            crate::msg_prefix()
+                        );
+                        self.options.set(opt, false);
+                        return;
+                    }
+                }
+            }
+            if self.term_settings.is_some() {
+                self.job_control = on;
+            }
+        }
+    }
+
+    /// Was the last program run stopped by an error that ends a script (Jump::Abort: an
+    /// expansion or assignment error, a special built-in's error, nesting too deep)?  Clears it.
+    pub fn take_aborted(&mut self) -> bool {
+        std::mem::take(&mut self.aborted)
+    }
+
+    pub(crate) fn set_aborted(&mut self) {
+        self.aborted = true;
+    }
+
+    /// The shell's pid (`$$`, the same in a subshell).
+    pub(crate) fn shell_pid(&self) -> Pid {
+        self.shell_pid
+    }
+
+    /// Take the status of the last command substitution since the last call.
+    pub(crate) fn take_subst_status(&mut self) -> Option<i32> {
+        self.subst_status.take()
+    }
+
+    pub(crate) fn set_subst_status(&mut self, status: i32) {
+        self.subst_status = Some(status);
+    }
+
+    /// The exit status of the last command (`$?`).
+    pub fn last_status(&self) -> i32 {
+        self.last_status
+    }
+
+    pub fn set_last_status(&mut self, status: i32) {
+        self.last_status = status;
+    }
+
+    /// `$0`
+    pub(crate) fn arg0(&self) -> &str {
+        &self.arg0
+    }
+
+    /// Set `$0` and the positional parameters (`$1` ...).
+    pub fn set_args(&mut self, arg0: String, positional: Vec<String>) {
+        self.arg0 = arg0;
+        self.positional = positional;
+        self.positional_start = 0;
+    }
+
+    /// The positional parameters (`$1` ...).
+    pub(crate) fn positional(&self) -> &[String] {
+        &self.positional[self.positional_start..]
+    }
+
+    /// The pid of the last process of the most recent background job (sh's `$!`).
+    pub fn last_background_pid(&self) -> Option<Pid> {
+        self.last_background_pid
+    }
+
+    /// Record the pid of the last process of a job just started in the background.
+    pub(crate) fn set_last_background_pid(&mut self, pid: Pid) {
+        self.last_background_pid = Some(pid);
+    }
+
+    pub(crate) fn cap_term(&mut self) {
+        self.term_settings = Sys::get_term_settings(Sys::terminal()).ok();
+    }
+
+    /// Create a new job.  It has no job number until it goes on the jobs list (push_job).
+    pub(crate) fn new_job(&mut self) -> Job {
+        let mut job = Job::new(self.shell_pid, self.job_control);
+        job.pipefail = self.option(Opt::Pipefail);
+        job
+    }
+
+    /// Put a job on the jobs list (a background or stopped job) and return its job number
+    /// (see JobTable::push).
+    pub(crate) fn push_job(&mut self, job: Job) -> u32 {
+        self.table.push(job)
+    }
+
+    /// The job table.
+    pub(crate) fn job_table(&self) -> &JobTable {
+        &self.table
+    }
+
+    /// The job table.
+    pub(crate) fn job_table_mut(&mut self) -> &mut JobTable {
+        &mut self.table
+    }
+
+    /// The line to report for a job (`[1]+  Done   sleep 3`).
+    pub(crate) fn report_line(&self, job: &Job, long: bool) -> String {
+        job.report_line(self.table.mark(job.id()), long)
+    }
+
+    /// Report a job's status on stderr (`[1]+  Stopped   sleep 10`) if the shell is
+    /// interactive, as sh does when a job stops.
+    pub(crate) fn report_job(&self, id: u32) {
+        if self.interactive
+            && let Some(job) = self.table.get(id)
+        {
+            errln!("{}", self.report_line(job, false));
+        }
+    }
+
+    /// Take a job off the jobs list (see JobTable::take).
+    pub(crate) fn take_job(&mut self, id: u32) -> Option<Job> {
+        self.table.take(id)
     }
 
     /// Set not on a tty.
-    pub fn set_no_tty(&mut self) {
+    pub(crate) fn set_no_tty(&mut self) {
         self.term_settings = None;
     }
 
-    /// Sets whether we are interactive or not.
+    /// Sets whether the shell is interactive (see interactive).
     pub fn set_interactive(&mut self, interactive: bool) {
         self.interactive = interactive;
     }
 
+    /// Is the shell interactive (a prompt, or -i): errors don't end it, Ctrl-C stops what it
+    /// runs, SIGTERM doesn't kill it.
+    pub fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    /// Set when the commands come from stdin (a prompt, -s, or no operands): `s` in $-.
+    pub fn set_reading_stdin(&mut self, on: bool) {
+        self.reading_stdin = on;
+    }
+
+    /// Do the commands come from stdin (see set_reading_stdin)?
+    pub(crate) fn reading_stdin(&self) -> bool {
+        self.reading_stdin
+    }
+
+    /// Turn job control on or off (it needs a terminal).
+    pub(crate) fn set_job_control(&mut self, on: bool) {
+        self.job_control = on;
+    }
+
+    /// Is job control on (jobs in their own process groups, fg and bg)?
+    pub(crate) fn job_control(&self) -> bool {
+        self.job_control
+    }
+
     /// Get the mutable job for job_id if it exists.
-    pub fn get_job_mut(&mut self, job_id: u32) -> Option<&mut Job> {
-        self.jobs.iter_mut().find(|job| job.id == job_id)
+    pub(crate) fn get_job_mut(&mut self, job_id: u32) -> Option<&mut Job> {
+        self.table.get_mut(job_id)
     }
 
-    /// Check any pids in a job by calling wait and updating the books.
+    /// The job numbers of the jobs on the list (not the stealth ones), in order.
+    pub(crate) fn job_ids(&self) -> Vec<u32> {
+        self.table.ids()
+    }
+
+    /// Check every job without blocking and record what happened to its processes.  Returns the
+    /// numbers of the jobs that stopped since the last check.
+    pub(crate) fn update_jobs(&mut self) -> Vec<u32> {
+        self.table.update(|pid, job| {
+            Sys::try_wait_pid(pid, job);
+        })
+    }
+
+    /// Check on the jobs (call before each prompt).  In an interactive shell, finished and
+    /// newly stopped jobs are reported and the finished ones removed, as in sh; a script keeps
+    /// finished jobs until `wait` or `jobs` reports them.
     pub fn reap_procs(&mut self) {
-        for job in self.jobs.iter_mut() {
-            if let JobStatus::Running = job.status() {
-                let pids: Vec<Pid> = job.pids().iter().map(|s| s.pid()).collect();
-                for pid in &pids {
-                    Sys::try_wait_pid(*pid, job);
-                }
-                let mut done = true;
-                for pid_status in job.pids() {
-                    if let PidStatus::Running(_) = pid_status {
-                        done = false;
-                    }
-                }
-                if done {
-                    job.mark_done();
+        let stopped = self.update_jobs();
+        if self.interactive {
+            for id in stopped {
+                self.report_job(id);
+            }
+            for job in self.table.iter() {
+                if job.status() == JobStatus::Done && !job.stealth() {
+                    errln!("{}", self.report_line(job, false));
                 }
             }
         }
-        // Remove any Done jobs.
-        let jobs_len = self.jobs.len();
-        for i in (0..jobs_len).rev() {
-            if let JobStatus::Done = self.jobs[i].status() {
-                if !self.jobs[i].stealth() {
-                    eprintln!("{}", self.jobs[i]);
+        self.table.drop_done(self.interactive);
+    }
+
+    /// Print the jobs (the `jobs` builtin).  Finished jobs are shown once, then removed.  With
+    /// long, show process group ids.  With pids_only, print only the process group ids.
+    pub(crate) fn print_jobs(&mut self, ids: &[u32], long: bool, pids_only: bool) {
+        self.update_jobs();
+        for id in ids {
+            if let Some(job) = self.table.get(*id) {
+                if pids_only {
+                    outln!("{}", job.pgid());
+                } else {
+                    outln!("{}", self.report_line(job, long));
                 }
-                self.jobs.remove(i);
+            }
+        }
+        for id in ids {
+            if self
+                .table
+                .get(*id)
+                .is_some_and(|job| job.status() == JobStatus::Done)
+            {
+                self.table.take_reported(*id);
             }
         }
     }
 
-    /// Move the job for job_num to te foreground.
-    pub fn foreground_job(&mut self, job_num: u32) {
-        let term_settings = self.term_settings.clone();
-        if let Some(job) = self.get_job_mut(job_num) {
-            if let Err(err) = Sys::foreground_job(job, &term_settings) {
-                eprintln!("Error making job {job_num} foreground in parent: {err}");
-            }
+    /// The shell forked: this is the child, a subshell (see JobTable::enter_subshell).
+    pub(crate) fn enter_subshell(&mut self) {
+        self.table.enter_subshell();
+    }
+
+    /// The shell is about to fork a subshell: bring the jobs' statuses up to date first, so
+    /// `$(jobs)` in it shows what is running now.  And build the environment for exec here
+    /// (if a variable changed it), so it is kept for the next child.
+    pub(crate) fn before_fork(&mut self) {
+        if self.table.any_unfinished() {
+            self.update_jobs();
+        }
+        crate::vars::environment();
+    }
+
+    /// After a foreground job under job control: the terminal back to the shell.  As bash,
+    /// a job that exited leaves the terminal's settings as it set them (`stty -echo` stays,
+    /// and is what the shell keeps from then on); one a signal killed or stopped gets the
+    /// shell's back.
+    pub(crate) fn terminal_back(&mut self, job: &Job) {
+        if self.term_settings.is_none() || !job.interactive() {
+            return;
+        }
+        if job.signaled() || job.status() == JobStatus::Stopped {
+            self.restore_terminal();
         } else {
-            eprintln!("job number {job_num} is invalid");
+            if let Err(err) = Sys::take_terminal() {
+                errln!("Error taking back the terminal: {}", err);
+            }
+            self.cap_term();
         }
     }
 
-    /// Move the job for job_num to te background and running (start a stopped job in the background).
-    pub fn background_job(&mut self, job_num: u32) {
-        if let Some(job) = self.get_job_mut(job_num) {
-            if let Err(err) = Sys::background_job(job) {
-                eprintln!("Error making job {job_num} background in parent: {err}");
-            }
-        } else {
-            eprintln!("job number {job_num} is invalid");
+    /// A command line starts running (see may_leave).
+    pub(crate) fn command_starts(&mut self) {
+        self.stopped_warned_before = std::mem::take(&mut self.stopped_warned);
+    }
+
+    /// `exit`, or Ctrl-D at the prompt, in an interactive shell with job control: if jobs are
+    /// stopped, the first time say so and stay, as bash (they would be killed); leave if it
+    /// comes right after that (the next command, or another Ctrl-D).
+    pub fn may_leave(&mut self) -> bool {
+        if !self.interactive
+            || !self.job_control
+            || self.stopped_warned
+            || self.stopped_warned_before
+        {
+            return true;
         }
+        self.update_jobs();
+        if !self
+            .table
+            .iter()
+            .any(|job| job.status() == JobStatus::Stopped && !job.stealth())
+        {
+            return true;
+        }
+        errln!("There are stopped jobs.");
+        self.stopped_warned = true;
+        false
+    }
+
+    /// `-m` or `+m` on the command line of a shell that will be interactive on a terminal:
+    /// it is set after that (see crate::startup::interactive_tty), as the terminal is only
+    /// known then.
+    pub fn defer_monitor(&mut self, on: bool) {
+        self.deferred_monitor = Some(on);
+    }
+
+    pub(crate) fn take_deferred_monitor(&mut self) -> Option<bool> {
+        self.deferred_monitor.take()
     }
 
     /// Restore terminal settings and put the shell back into the foreground.
     pub fn restore_terminal(&self) {
-        // This assumes file descriptor 0 (STDIN) is the terminal.
         // Move the shell back into the foreground.
         if let Some(term_settings) = &self.term_settings {
             // Restore terminal settings.
-            if let Err(err) = Sys::restore_terminal(term_settings, self.shell_pid) {
-                eprintln!("Error resetting shell terminal settings: {}", err);
+            if let Err(err) = Sys::restore_terminal(term_settings) {
+                errln!("Error resetting shell terminal settings: {}", err);
             }
         }
     }
 
-    /// Gets an alias.
-    pub fn get_alias<S: AsRef<str>>(&self, name: S) -> Option<Run> {
-        self.alias.get(name.as_ref()).cloned()
+    /// The text of an alias.
+    pub fn get_alias(&self, name: &str) -> Option<String> {
+        self.alias.get(name).cloned()
     }
 
     /// Clears all the existing aliases.
-    pub fn clear_aliases(&mut self) {
+    pub(crate) fn clear_aliases(&mut self) {
         self.alias.clear();
     }
 
     /// Removes the alias name, return the value if removed..
-    pub fn remove_alias<S: AsRef<str>>(&mut self, name: S) -> Option<Run> {
-        self.alias.remove(name.as_ref())
+    pub(crate) fn remove_alias(&mut self, name: &str) -> Option<String> {
+        self.alias.remove(name)
     }
 
     /// Add an alias.
-    pub fn add_alias(&mut self, name: String, value: String) -> Result<(), io::Error> {
-        let runj = parse_line(self, &value)?;
-        self.alias.insert(name, runj.into_run());
-        Ok(())
-    }
-
-    /// Add an already parsed alias.
-    pub fn add_alias_run(&mut self, name: String, value: Run) {
+    pub(crate) fn add_alias(&mut self, name: String, value: String) {
         self.alias.insert(name, value);
     }
 
-    /// Print a the alias for name if set.
-    pub fn print_alias(&self, name: String) {
-        if let Some(value) = self.alias.get(&name) {
-            println!("alias {name}='{value}'");
+    /// Print the alias for name (as `name='value'`, the POSIX format) if set, returns false if
+    /// it is not.
+    pub(crate) fn print_alias(&self, name: &str) -> bool {
+        if let Some(value) = self.alias.get(name) {
+            outln!("{name}={}", sh_quote(value));
+            true
         } else {
-            eprintln!("no alias set for: {name}");
+            false
         }
     }
 
-    /// Print all the defined aliases.
-    pub fn print_all_alias(&self) {
-        for (name, value) in &self.alias {
-            println!("alias {name}='{value}'");
+    /// Print all the defined aliases, sorted by name.
+    pub(crate) fn print_all_alias(&self) {
+        let mut names: Vec<&String> = self.alias.keys().collect();
+        names.sort();
+        for name in names {
+            self.print_alias(name);
         }
-    }
-
-    /// Set a local var into key.
-    /// Will overwrite an existing value.
-    pub fn set_local_var(&mut self, key: OsString, val: OsString) {
-        self.local_vars.insert(key, val);
-    }
-
-    /// Get the local var key or None if does not exist.
-    pub fn get_local_var(&self, key: &OsStr) -> Option<&OsStr> {
-        self.local_vars.get(key).map(|s| s as &OsStr)
-    }
-
-    /// Remove the local var key.
-    /// If key exists returns the removed value.
-    pub fn remove_local_var(&mut self, key: &OsStr) -> Option<OsString> {
-        self.local_vars.remove(key)
-    }
-
-    /// First tries to fin key in the environment then checks local variable and returns None if
-    /// not found.
-    pub fn get_env_or_local_var(&self, key: &OsStr) -> Option<OsString> {
-        if let Some(val) = env::var_os(key) {
-            Some(val)
-        } else {
-            self.get_local_var(key).map(|val| val.to_os_string())
-        }
-    }
-}
-
-impl Display for Jobs {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        for job in &self.jobs {
-            writeln!(f, "{job}")?;
-        }
-        Ok(())
     }
 }

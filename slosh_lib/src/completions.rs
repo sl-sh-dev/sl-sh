@@ -204,7 +204,7 @@ impl Completer for ShellCompleter {
                     if self
                         .args
                         .first()
-                        .map(|s| s.trim().starts_with('('))
+                        .map(|s| crate::mode::starts_as_lisp(s))
                         .unwrap_or(false)
                     {
                         let mut ret = vec![];
@@ -378,7 +378,10 @@ fn get_env_matches(start: &str) -> Vec<String> {
         start
     };
     let mut ret: Vec<String> = Vec::new();
-    for (key, _value) in env::vars() {
+    for key in shell::vars::set_names() {
+        let Some(key) = key.to_str() else {
+            continue;
+        };
         if key.starts_with(env_start) {
             ret.push(format!("${}", key));
         }
@@ -441,7 +444,7 @@ fn find_lisp_symbols(environment: &SloshVm, comps: &mut Vec<String>, org_start: 
 }
 
 fn find_exes(comps: &mut Vec<String>, start: &str) {
-    let paths = if let Some(paths) = env::var_os("PATH") {
+    let paths = if let Some(paths) = shell::vars::get(std::ffi::OsStr::new("PATH")) {
         env::split_paths(&paths)
             .map(|s| {
                 if !s.to_string_lossy().ends_with('/') {

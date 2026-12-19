@@ -10,7 +10,7 @@ sl-compiler = { workspace = true }
 bridge_adapters = { path = "../bridge_adapters" }
 bridge_macros = { path = "../bridge_macros" }
 bridge_types = { path = "../bridge_types" }
-sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git" }
+sl-liner = { git = "https://github.com/sl-sh-dev/sl-liner.git", branch = "modernize-2024" }
 slvm = { workspace = true }
 builtins = { path = "../builtins" }
 compile_state = { workspace = true }
@@ -22,9 +22,4 @@ static_assertions = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 temp-env = { workspace = true }
-criterion = { workspace = true }
-iai-callgrind = { workspace = true }
 compiler_test_utils = { workspace = true }
-
-[build-dependencies]
-chrono = { workspace = true }

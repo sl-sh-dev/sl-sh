@@ -5,9 +5,9 @@ use rand;
 use shell::builtins::expand_tilde;
 use slvm::{VMError, VMResult};
 use std::ffi::OsStr;
+use std::fs;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::{env, fs};
 
 const LEN: i64 = 5;
 
@@ -140,13 +140,13 @@ fn create_temp_dir(
 
 fn random_name(prefix: &str, suffix: &str, len: i64) -> String {
     let prefix = if prefix.is_empty() { ".tmp" } else { prefix };
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let name = rand_alphanumeric_str(len.unsigned_abs(), &mut rng);
     format!("{}{}{}", prefix, name, suffix)
 }
 
 fn temp_dir() -> PathBuf {
-    env::temp_dir()
+    shell::vars::temp_dir()
 }
 
 fn create_temp_file(

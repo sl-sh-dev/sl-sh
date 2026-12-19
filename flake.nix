@@ -25,15 +25,15 @@
 
           slosh = pkgs.rustPlatform.buildRustPackage {
             pname = "slosh";
-            version = "0.11.1";
+            version = "0.13.2";
 
             src = ./.;
 
             cargoLock = {
               lockFile = ./Cargo.lock;
               outputHashes = {
-                "sl-console-0.10.1" = "sha256-vsmqQFaVKGB4/pa0flHTcj4aCxIdRgtw336+nHGOWhM=";
-                "sl-liner-0.7.0" = "sha256-+cHY4UlVmL2BbPkh17QFI/pzOs+xBQm+s1nCRU4T5YI=";
+                "sl-console-0.11.0" = "sha256-v6LXWYhbypepjQ6c+ytsCBYpaiPPOYMDykboz1vFNWI=";
+                "sl-liner-0.8.0" = "sha256-uTd5KnwaeNtQT+oIf6AA2ClVUFCuqG9629NVEJucWDI=";
               };
             };
 
@@ -44,16 +44,34 @@
 
             buildInputs = with pkgs; [
               openssl
-            ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
-              pkgs.darwin.apple_sdk.frameworks.Security
-              pkgs.darwin.apple_sdk.frameworks.SystemConfiguration
             ];
 
             cargoBuildFlags = [ "-p" "slosh" ];
 
-            # Skip tests that require filesystem access in sandbox
+            # The tests run commands through the shell (cat, grep, awk, ps, perl...), and the
+            # sandbox's build PATH has none of them: give the test phase a PATH of its own.
+            # (ps and the kill binary the runner falls back on are Linux-only; where a case
+            # needs them and they are not, the case is skipped: see sh-spec's `## requires:`.)
             checkPhase = ''
               export HOME=$TMPDIR
+              # No default slshrc: slosh writes one when ~/.config/slosh/init.slosh is
+              # missing, and it sets PATH to /bin:/usr/bin:... -- paths the sandbox doesn't
+              # have -- overwriting the test PATH below.  An empty one keeps the PATH.
+              mkdir -p "$HOME/.config/slosh"
+              touch "$HOME/.config/slosh/init.slosh"
+              export PATH=${pkgs.lib.makeBinPath ((with pkgs; [
+                bash
+                coreutils
+                gnugrep
+                gnused
+                gawk
+                findutils
+                diffutils
+                perl
+              ]) ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+                pkgs.procps
+                pkgs.util-linux
+              ])}:$PATH
               cargo test --workspace
             '';
 
@@ -78,9 +96,6 @@
             rustToolchain
             pkg-config
             openssl
-          ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
-            pkgs.darwin.apple_sdk.frameworks.Security
-            pkgs.darwin.apple_sdk.frameworks.SystemConfiguration
           ];
 
           shellHook = ''

@@ -14,12 +14,9 @@ slvm = { workspace = true }
 sl-compiler = { workspace = true }
 compile_state = { workspace = true }
 shell = { workspace = true }
-mdbook = "0.4"
 
 [dev-dependencies]
 tempfile = { workspace = true }
 temp-env = { workspace = true }
 compiler_test_utils = { workspace = true }
 
-[build-dependencies]
-chrono = { workspace = true }
