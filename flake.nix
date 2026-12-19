@@ -54,6 +54,11 @@
             # needs them and they are not, the case is skipped: see sh-spec's `## requires:`.)
             checkPhase = ''
               export HOME=$TMPDIR
+              # No default slshrc: slosh writes one when ~/.config/slosh/init.slosh is
+              # missing, and it sets PATH to /bin:/usr/bin:... -- paths the sandbox doesn't
+              # have -- overwriting the test PATH below.  An empty one keeps the PATH.
+              mkdir -p "$HOME/.config/slosh"
+              touch "$HOME/.config/slosh/init.slosh"
               export PATH=${pkgs.lib.makeBinPath ((with pkgs; [
                 bash
                 coreutils
