@@ -48,9 +48,25 @@
 
             cargoBuildFlags = [ "-p" "slosh" ];
 
-            # Skip tests that require filesystem access in sandbox
+            # The tests run commands through the shell (cat, grep, awk, ps, perl...), and the
+            # sandbox's build PATH has none of them: give the test phase a PATH of its own.
+            # (ps and the kill binary the runner falls back on are Linux-only; where a case
+            # needs them and they are not, the case is skipped: see sh-spec's `## requires:`.)
             checkPhase = ''
               export HOME=$TMPDIR
+              export PATH=${pkgs.lib.makeBinPath ((with pkgs; [
+                bash
+                coreutils
+                gnugrep
+                gnused
+                gawk
+                findutils
+                diffutils
+                perl
+              ]) ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+                pkgs.procps
+                pkgs.util-linux
+              ])}:$PATH
               cargo test --workspace
             '';
 
