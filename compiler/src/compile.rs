@@ -414,10 +414,25 @@ fn compile_special(
                 env.set_line_num(1);
                 let mut load_state = CompileState::new_state(name, 1, None);
                 load_state.chunk.dbg_args = Some(Vec::new());
-                crate::load_eval::load(env, &mut load_state, name, 0)?;
-                load_state.chunk.encode0(RET, env.own_line())?;
-                env.set_line_num(old_line_num);
+                // The compiled script's lambdas are only reachable from the heap once the
+                // wrapper lambda below is a constant of a chunk that is executing
+                // (exec_unrooted_chunk sticks those constants).  Pause GC across the
+                // compile and the wrapper allocation, then stick the wrapper: a collect
+                // before the enclosing chunk executes would otherwise sweep the wrapper
+                // and every lambda it holds, leaving stale handles in the constants that
+                // def into globals.  The enclosing chunk's exec_unrooted_chunk unsticks
+                // the wrapper when it finishes.  (Same pattern as compile_fn's pause
+                // around alloc_lambda and eval_exp's sticky around do_call.)  A load
+                // nested inside a loaded script leaves its wrapper stuck for the
+                // session: rare, bounded, and harmless.
+                env.pause_gc();
+                let outcome = crate::load_eval::load(env, &mut load_state, name, 0)
+                    .and_then(|()| load_state.chunk.encode0(RET, env.own_line()));
                 let load = env.alloc_lambda(Arc::new(load_state.chunk));
+                env.unpause_gc();
+                outcome?;
+                env.heap_sticky(load);
+                env.set_line_num(old_line_num);
                 let load_const = state.add_constant(load);
                 state
                     .chunk
