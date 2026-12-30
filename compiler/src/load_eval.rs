@@ -344,9 +344,17 @@ fn eval(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
 
 fn quote_list(vm: &mut SloshVm, exp: Value) -> Value {
     if matches!(exp, Value::List(_, _) | Value::Pair(_)) {
+        // G5 (report-2026-12-30): the intermediate pair lives only in this
+        // Rust local between the two allocs; a collect during the second
+        // alloc would sweep it, leaving the outer pair with a dead cdr.
+        // Pause is a counter, so this nests safely inside apply_callable's
+        // window.
+        vm.pause_gc();
         let cdr = vm.alloc_pair_ro(exp, Value::Nil);
         let q_i = vm.specials().quote;
-        vm.alloc_pair_ro(Value::Symbol(q_i), cdr)
+        let res = vm.alloc_pair_ro(Value::Symbol(q_i), cdr);
+        vm.unpause_gc();
+        res
     } else {
         exp
     }
@@ -386,6 +394,14 @@ pub fn apply_callable(vm: &mut SloshVm, lambda: Value, args: &[Value]) -> VMResu
             apply_callable(vm, lambda, args)
         }
         Value::Special(_i) => {
+            // G5 (report-2026-12-30): the quoted pairs and the list built here
+            // live only in Rust locals until `exp` is stickied; a collect during
+            // the construction (quote_list's allocs, alloc_list_ro) would sweep
+            // them, leaving eval_exp compiling dead handles.  Pause across the
+            // construction and sticky `exp` before unpausing.  (The continuation
+            // branch below is safe without a window: its args are register-rooted,
+            // it makes a single alloc, and it sticks immediately.)
+            vm.pause_gc();
             let mut args_t;
             let mut args = if contains_list(args) {
                 args_t = args.to_vec();
@@ -401,6 +417,7 @@ pub fn apply_callable(vm: &mut SloshVm, lambda: Value, args: &[Value]) -> VMResu
             // We have to compile compiled forms...
             let exp = vm.alloc_list_ro(args);
             vm.heap_sticky(exp);
+            vm.unpause_gc();
             let res = eval_exp(vm, exp);
             vm.heap_unsticky(exp);
             res

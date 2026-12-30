@@ -1803,4 +1803,41 @@ mod tests {
             ));
         });
     }
+
+    #[test]
+    fn test_apply_special_quoted_args_survive_gc() {
+        // G5 (report-2026-12-30): apply_callable's Special branch built the
+        // quoted form out of unrooted pairs - a collect during the
+        // construction (inside quote_list's allocs or alloc_list_ro) could
+        // sweep them, leaving eval_exp compiling dead handles.  The report
+        // could not repro this deterministically, so stress the path under
+        // churn and check the result each round; a wrong result (/ 1 0)
+        // fails the round.
+        let tmp_dir = TempDir::with_prefix("test_apply_gc").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            assert!(exec_expression(
+                "(def churn (fn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil)))"
+                    .to_string(),
+                &mut vm
+            ));
+            for _ in 0..20 {
+                // churn fills the heap so the apply's allocs land right at a
+                // collect boundary.
+                assert!(exec_expression(
+                    "(do (churn 500) (if (not (= (len (apply do (list (list 1 2)))) 2)) (/ 1 0)) nil)"
+                        .to_string(),
+                    &mut vm
+                ));
+                assert!(exec_expression(
+                    "(do (churn 500) (if (not (= (car (apply do (list (list 1) (list 2)))) 2)) (/ 1 0)) nil)"
+                        .to_string(),
+                    &mut vm
+                ));
+            }
+            // The construction windows must be balanced.
+            assert_eq!(vm.gc_paused(), 0);
+        });
+    }
 }
