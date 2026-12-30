@@ -1768,4 +1768,39 @@ mod tests {
             assert_eq!(vm.gc_paused(), 0);
         });
     }
+
+    #[test]
+    fn test_comp_time_inside_do_keeps_earlier_lambdas() {
+        // G4 (report-2026-12-30, repro D): a comp-time form inside a `do`
+        // ran its inner chunk while the enclosing chunk's constants - the
+        // lambdas compiled earlier in the same form - were unrooted, because
+        // the enclosing chunk cannot run until the form is fully compiled.
+        // A collect inside the churn swept them and (f1 1) then died with
+        // "not a lambda!".
+        let tmp_dir = TempDir::with_prefix("test_comptime_gc").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            // exec_expression (the `slosh -c` path) compiles with GC active,
+            // like the main-script path in the report's repro D; the exec()
+            // harness pauses GC across compilation, which would mask the bug.
+            assert!(exec_expression(
+                "(def churn (fn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil)))"
+                    .to_string(),
+                &mut vm
+            ));
+            assert!(exec_expression("(def f1 nil)".to_string(), &mut vm));
+            assert!(exec_expression(
+                "(do (set! f1 (fn (x) (+ x 1))) (comp-time (churn 5000) nil))".to_string(),
+                &mut vm
+            ));
+            assert!(exec_expression("(churn 5000)".to_string(), &mut vm));
+            // Without the fix (f1 1) panics ("not a lambda"); if the lambda
+            // survives with a wrong value, (/ 1 0) turns that into a failure.
+            assert!(exec_expression(
+                "(if (= (f1 1) 2) 1 (/ 1 0))".to_string(),
+                &mut vm
+            ));
+        });
+    }
 }

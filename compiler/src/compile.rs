@@ -449,14 +449,47 @@ fn compile_special(
                 let mut doc_string = state.doc_string;
                 for exp in cdr {
                     let name = state.chunk.file_name;
-                    let mut state = CompileState::new_state(name, env.line_num(), None);
-                    state.chunk.dbg_args = Some(Vec::new());
+                    let mut inner = CompileState::new_state(name, env.line_num(), None);
+                    inner.chunk.dbg_args = Some(Vec::new());
                     let new_doc_string =
-                        load_one_expression(env, &mut state, 0, *exp, name, doc_string, true)?;
+                        load_one_expression(env, &mut inner, 0, *exp, name, doc_string, true)?;
                     doc_string = new_doc_string;
-                    last = exec_unrooted_chunk(env, Arc::new(state.chunk))?;
+                    // G4 (report-2026-12-30): the enclosing chunk's constants -
+                    // the lambdas compiled earlier in this same form - are not
+                    // stickied until the enclosing chunk runs, and it cannot run
+                    // until this form is fully compiled.  A collect inside the
+                    // inner exec would sweep them ("not a lambda!" when the
+                    // enclosing chunk finally stores or calls them).  Guard the
+                    // enclosing constants and the previous result across the
+                    // inner exec, restoring only what was not already stickied:
+                    // an outer window (e.g. the load wrapper) may hold some of
+                    // them, and the bit is not counted.
+                    let mut guarded: Vec<Value> = state.chunk.constants.clone();
+                    if !last.is_nil() {
+                        guarded.push(last);
+                    }
+                    let pre: Vec<bool> = guarded.iter().map(|c| env.heap_is_sticky(*c)).collect();
+                    for c in &guarded {
+                        env.heap_sticky(*c);
+                    }
+                    let res = exec_unrooted_chunk(env, Arc::new(inner.chunk));
+                    for (c, was) in guarded.iter().zip(pre.iter()) {
+                        if !*was {
+                            env.heap_unsticky(*c);
+                        }
+                    }
+                    last = res?;
                 }
-                compile(env, state, last, result)?;
+                // `last` is only referenced by this Rust local until compile()
+                // below; guard it across compile's allocations as well.
+                if !last.is_nil() {
+                    env.heap_sticky(last);
+                }
+                let res = compile(env, state, last, result);
+                if !last.is_nil() {
+                    env.heap_unsticky(last);
+                }
+                res?;
             }
             Value::Special(i) => panic!("Unknown special {} is not special!", env.get_interned(i)),
             _ => panic!("compile_special called with something mundane!"),
