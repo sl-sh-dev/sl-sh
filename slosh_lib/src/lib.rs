@@ -1745,4 +1745,27 @@ mod tests {
         });
         assert!(ok);
     }
+
+    #[test]
+    fn test_macro_error_does_not_leave_gc_paused() {
+        // G3 (report-2026-12-30): the `?` on the macro expansion in compile_list
+        // used to skip the unpause_gc, leaving GC paused for the rest of the
+        // session (the heap then grows without bound: the report measured the
+        // next handle at 21022 after a 20k-step churn, against 765 without the
+        // error).
+        let tmp_dir = TempDir::with_prefix("test_macro_gc").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            load_core(&mut vm);
+            // defmacro lives in core.slosh; the body errors at runtime (/ 1 0).
+            assert!(exec_expression(
+                "(defmacro bad (x) (/ 1 0))".to_string(),
+                &mut vm
+            ));
+            // Expanding `bad` errors; the failure must not leak the pause.
+            assert!(!exec_expression("(bad 1)".to_string(), &mut vm));
+            assert_eq!(vm.gc_paused(), 0);
+        });
+    }
 }

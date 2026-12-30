@@ -520,8 +520,13 @@ fn compile_list(
                         _ => panic!("Invalid macro!"),
                     };
                     env.pause_gc();
-                    let exp = env.do_call(mac, cdr, caps)?;
+                    // G3 (report-2026-12-30): capture the outcome and unpause
+                    // before propagating it - the `?` used to skip the
+                    // unpause_gc, leaving GC paused for the rest of the session
+                    // (the heap then grows without bound).
+                    let expanded = env.do_call(mac, cdr, caps);
                     env.unpause_gc();
+                    let exp = expanded?;
                     pass1(env, state, exp)?;
                     compile(env, state, exp, result)?
                 } else {
