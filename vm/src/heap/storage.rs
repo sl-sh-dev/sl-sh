@@ -1,5 +1,6 @@
 use crate::bits::{
-    FLAG_MARK, FLAG_MUT, FLAG_STICKY, FLAG_TRACED, is_live, is_marked, is_mutable, is_traced,
+    FLAG_MARK, FLAG_MUT, FLAG_ROOT, FLAG_STICKY, FLAG_TRACED, is_live, is_marked, is_mutable,
+    is_traced,
 };
 use crate::{clear_bit, is_bit_set, set_bit};
 
@@ -81,8 +82,8 @@ impl<T: Clone> Storage<T> {
         for flag in self.flags.iter_mut() {
             clear_bit!(*flag, FLAG_MARK);
             clear_bit!(*flag, FLAG_TRACED);
-            // if it is sticky mark it
-            if is_bit_set!(*flag, FLAG_STICKY) {
+            // if it is sticky or rooted, mark it
+            if is_bit_set!(*flag, FLAG_STICKY) || is_bit_set!(*flag, FLAG_ROOT) {
                 self.live_objects += 1;
                 set_bit!(*flag, FLAG_MARK);
             }
@@ -156,6 +157,37 @@ impl<T: Clone> Storage<T> {
             }
         } else {
             panic!("Invalid object handle in unsticky!")
+        }
+    }
+
+    /// Is the object at idx sticky?  (An invalid handle is not.)
+    pub fn is_sticky(&self, idx: usize) -> bool {
+        if let Some(flag) = self.flags.get(idx) {
+            is_bit_set!(*flag, FLAG_STICKY)
+        } else {
+            false
+        }
+    }
+
+    /// Root the object at idx against the GC until it is unrooted.  Unlike the
+    /// sticky bit - which a chunk window (exec_unrooted_chunk) releases when the
+    /// chunk finishes - a root is independent of it and survives the window.
+    /// No per-object counter: one bit is enough because a holder roots a value
+    /// once and unroots it once (a second holder sharing the value is the
+    /// holder's own bookkeeping, as the completion registry's does).
+    pub fn root(&mut self, idx: usize) {
+        if let Some(flag) = self.flags.get_mut(idx) {
+            set_bit!(*flag, FLAG_ROOT);
+        } else {
+            panic!("Invalid object handle in root!")
+        }
+    }
+
+    pub fn unroot(&mut self, idx: usize) {
+        if let Some(flag) = self.flags.get_mut(idx) {
+            clear_bit!(*flag, FLAG_ROOT);
+        } else {
+            panic!("Invalid object handle in unroot!")
         }
     }
 

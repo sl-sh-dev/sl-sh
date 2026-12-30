@@ -532,6 +532,33 @@ impl Heap {
         value_op!(self, val, unsticky, ());
     }
 
+    /// Is the value sticky?  Non-heap values are not (false), as for is_live.
+    pub fn is_sticky(&self, val: Value) -> bool {
+        value_op!(self, val, is_sticky, false)
+    }
+
+    /// Root val against the GC until it is unrooted.  Unlike sticky - which
+    /// exec_unrooted_chunk releases when the chunk that stuck the value finishes
+    /// - a root is an independent bit and survives the chunk boundary: for
+    /// long-lived holders of heap values (the completion registry's captured
+    /// handlers, for one) that outlive the chunk that created them.  (G1,
+    /// report-2026-12-30: an inline handler registered from init.slosh or the
+    /// prompt was swept when its chunk's constants were unstickied, and TAB
+    /// then killed the shell.)
+    pub fn root(&mut self, val: Value) {
+        value_op!(self, val, root, ());
+    }
+
+    pub fn unroot(&mut self, val: Value) {
+        value_op!(self, val, unroot, ());
+    }
+
+    /// The GC pause counter (0 = GC runs).  Every pause_gc must have an
+    /// unpause_gc; an unbalanced one keeps GC off for the session.
+    pub fn gc_paused(&self) -> u32 {
+        self.paused
+    }
+
     pub fn is_traced_and_set(&mut self, val: Value) -> bool {
         value_op!(self, val, is_traced_and_set, true)
     }
@@ -856,6 +883,29 @@ mod tests {
         for path in [dead_path, root_path, nested_path, sticky_path, clone_path] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn test_root_survives_sticky_window() {
+        // G1 (report-2026-12-30): a long-lived holder (the completion registry)
+        // roots its value while a chunk window has it stickied as a constant of
+        // the chunk that is running.  The window's unsticky at chunk end must
+        // not release the root, or the value is swept and the holder's handle
+        // dies ("Handle N is not a lambda!" when the handler is called).
+        let mut heap = Heap::default();
+        let no_roots = |_heap: &mut Heap| -> VMResult<()> { Ok(()) };
+        let v = heap.alloc_string("rooted".to_string(), MutState::Immutable, no_roots);
+        heap.sticky(v); // the chunk window sticks it ...
+        heap.root(v); // ... the holder roots it independently ...
+        heap.unsticky(v); // the window ends: only the sticky bit goes.
+        heap.collect(no_roots);
+        assert!(heap.is_live(v));
+        let Value::String(h) = v else { panic!() };
+        assert_eq!(heap.get_string(h), "rooted");
+        // Unrooted, it is collectible again.
+        heap.unroot(v);
+        heap.collect(no_roots);
+        assert!(!heap.is_live(v));
     }
 
     #[test]

@@ -263,6 +263,30 @@ impl<ENV> GVm<ENV> {
         self.heap_mut().unsticky(val);
     }
 
+    /// Is the value sticky?  Lets a caller save and restore stickiness across a
+    /// nested window (comp-time guards the enclosing chunk's constants without
+    /// clearing ones an outer window already set).
+    pub fn heap_is_sticky(&self, val: Value) -> bool {
+        self.heap().is_sticky(val)
+    }
+
+    /// Root a value against the GC until it is unrooted: unlike sticky (which
+    /// exec_unrooted_chunk releases when the chunk finishes), a root survives
+    /// chunk boundaries.  For long-lived holders of heap values - the completion
+    /// registry's captured handlers, for one.
+    pub fn heap_root(&mut self, val: Value) {
+        self.heap_mut().root(val);
+    }
+
+    pub fn heap_unroot(&mut self, val: Value) {
+        self.heap_mut().unroot(val);
+    }
+
+    /// The GC pause counter (0 = GC runs); see Heap::pause_gc.
+    pub fn gc_paused(&self) -> u32 {
+        self.heap().gc_paused()
+    }
+
     /// Pause garbage collection.
     /// Each pause_gc must have an unpause_gc before GC resumes (it is a counter that must be 0).
     pub fn pause_gc(&mut self) {
