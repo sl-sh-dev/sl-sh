@@ -1,0 +1,41 @@
+#!/usr/bin/env slosh
+; Regression: vec->list builds its pair chain in a Rust-local vector before
+; allocating the result; the intermediate pairs are not GC roots, so a collect
+; that fires mid-build (the pair storage is cold - capacity 512, doubling as
+; the heap fills - so an 8192-pair chain crosses it deterministically) sweeps
+; them.  Without the fix the chain comes back cyclic or dead (report
+; 2026-12-30, repro A: "BAD cycle"); walking every cdr with a cycle guard
+; turns that into a failed assertion instead of a hang.
+;
+; Note: the comparisons bind through let first - a user-function call directly
+; as an argument of = inside a defn body misbehaves (pre-existing, unrelated
+; to GC; tracked separately).
+
+(load "test.slosh")
+(import test)
+
+; Build a "-"-separated source by doubling: 2^n pieces, recursion depth n.
+(defn gc-dbl (s n)
+  (if (<= n 0) s
+      (gc-dbl (str-append s (str-append "-" s)) (- n 1))))
+
+; Walk the chain; a cyclic link (a freed slot reused by the build) is caught
+; by the guard instead of hanging.
+(defn gc-count (l n)
+  (if (nil? l) n
+      (if (> n 100000) -1
+          (gc-count (cdr l) (+ n 1)))))
+
+(defn gc-chk (v want)
+  (let (c (gc-count (vec->list v) 0))
+    (= c want)))
+
+(defn gc-rounds (v want n)
+  (if (> n 0)
+      (let (ok (gc-chk v want))
+        (if ok (gc-rounds v want (- n 1)) #f))
+      #t))
+
+(assert-true (gc-rounds (str-split (gc-dbl "a" 13) "-") 8192 6))
+(assert-true (gc-rounds (str-split (gc-dbl "a" 11) "-") 2048 20))
+(assert-true (gc-rounds (str-split (gc-dbl "a" 9) "-") 512 50))
