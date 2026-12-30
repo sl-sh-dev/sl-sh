@@ -1575,18 +1575,29 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
     let exps = read_expression_to_list(res, env);
     match exps {
         Ok(exps) => {
+            // G2 (report-2026-12-30): the not-yet-run forms live only in this
+            // Rust-local Vec; they are not GC roots, so a collect during an
+            // early form's run swept them and the next form's handle died
+            // ("Handle N is not a vector!" when pass1 reads it).  Sticky them
+            // all for the duration, balanced on every exit path.
+            for exp in &exps {
+                env.heap_sticky(*exp);
+            }
             let mut ok = true;
-            for exp in exps {
+            for exp in &exps {
+                let exp = *exp;
                 let line_num = env.line_num();
                 let mut state = CompileState::new_state(PROMPT_FN, line_num, None);
                 if let Err(e) = pass1(env, &mut state, exp) {
                     eprintln!("Compile error (pass1), line {}: {}", env.line_num(), e);
-                    return false;
+                    ok = false;
+                    break;
                 }
                 if let Err(e) = compile(env, &mut state, exp, 0) {
                     if e.key == "compile" || e.key == "read" {
                         eprintln!("Compile error, line {}: {}", env.line_num(), e);
-                        return false;
+                        ok = false;
+                        break;
                     } else {
                         eprintln!("Comp Time ERROR: {}", e.display(env));
                         if let Some(err_frame) = env.err_frame() {
@@ -1599,7 +1610,8 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                             );
                         }
                         debug_if_interactive(env);
-                        return false;
+                        ok = false;
+                        break;
                     }
                 }
                 if let Err(e) = state.chunk.encode0(RET, env.own_line()) {
@@ -1608,7 +1620,8 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                         env.line_num(),
                         e
                     );
-                    return false;
+                    ok = false;
+                    break;
                 }
                 let chunk = Arc::new(state.chunk.clone());
                 match env.execute(chunk.clone()) {
@@ -1619,7 +1632,8 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                                 writeln!(std::io::stdout(), "{}", display_value(env, res))
                         {
                             eprintln!("ERROR: writing the result: {}", shell::error_reason(&err));
-                            return false;
+                            ok = false;
+                            break;
                         }
                     }
                     Err(err) => {
@@ -1637,6 +1651,9 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                         ok = false;
                     }
                 }
+            }
+            for exp in &exps {
+                env.heap_unsticky(*exp);
             }
             ok
         }
@@ -1708,5 +1725,24 @@ mod tests {
             })
         });
         assert_eq!(v, 2i64);
+    }
+
+    #[test]
+    fn test_exec_expression_forms_survive_gc() {
+        // G2 (report-2026-12-30): for -c/stdin text, the not-yet-run forms
+        // lived only in a Rust-local Vec; a collect during an early form's run
+        // swept them and the next form's handle died ("Handle N is not a
+        // vector!" when pass1 read it).  The churn form forces collects mid-run;
+        // the third form must still compile and evaluate.
+        let tmp_dir = TempDir::with_prefix("test_exec_gc").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        let ok = temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            exec_expression(
+                "(def churn (fn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil))) (churn 5000) (+ 1 2)".to_string(),
+                &mut vm,
+            )
+        });
+        assert!(ok);
     }
 }
