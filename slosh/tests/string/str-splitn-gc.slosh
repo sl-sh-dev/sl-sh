@@ -1,0 +1,53 @@
+#!/usr/bin/env slosh
+; Regression: heap conversions that build their result in a Rust-local while
+; allocating element by element.  Those elements are not GC roots, so a collect
+; that fires mid-build sweeps them and leaves dead handles in the result
+; ("Handle N is not a string!" / "not a pair" on read, or - when a freed slot
+; gets reused - a cyclic chain that hangs).  Three sites had this bug:
+;   - SlFrom<Vec<T>> (bridge_adapters): every Vec<T>-returning builtin, incl.
+;     str-splitn.  Fixed by pausing GC across the conversion.
+;   - vec->list (builtins/src/collections.rs): the pair chain.  Same fix.
+;   - glob (builtins/src/fs_meta.rs): the path strings.  Same fix.
+;
+; The rounds below force collects inside the build windows: sources with more
+; pieces than the storage capacity (512, doubling as the heap fills), and a
+; pressure binding that parks live_objects at the capacity.  Every element of
+; every result is then read back, so a dead handle panics (or hangs) here.
+
+(load "test.slosh")
+(import test)
+
+; Build a "-"-separated source by doubling: 2^n pieces, recursion depth n only.
+(defn gc-double (s n)
+  (if (<= n 0) s
+      (gc-double (str-append s (str-append "-" s)) (- n 1))))
+
+; --- vec->list first: the pairs storage is cold here, so an 8192-pair chain
+; --- build crosses its capacity mid-loop deterministically.
+(defn gc-round-list (n)
+  (let (src (gc-double "a" n)
+        pieces (str-split src "-")
+        lst (vec->list pieces))
+    ; Walking the chain reads every pair; a dead link panics (or cycles).
+    (assert-true (str-starts-with (str-cat-list "," lst) "a"))))
+
+(gc-round-list 13)
+(gc-round-list 12)
+
+; --- str-splitn (SlFrom<Vec<T>>): cold heap, the conversion alone crosses.
+(defn gc-round (n use-pressure)
+  (let (src (gc-double "a" n)
+        ; With pressure: ~2^n live strings held in a binding across the
+        ; conversion, so live_objects sits at the capacity and the conversion's
+        ; own allocations trigger collects mid-loop even from a warm heap.
+        pressure (if use-pressure (str-split src "-") src)
+        parts (str-splitn 8192 "-" src)
+        ; Reads every piece (get_string on each handle) - panics if any died.
+        joined (str-cat-list "," parts))
+    (assert-true (str-starts-with joined "a"))))
+
+(gc-round 12 #f)
+(gc-round 12 #t)
+(gc-round 10 #t)
+(gc-round 13 #f)
+(gc-round 11 #t)

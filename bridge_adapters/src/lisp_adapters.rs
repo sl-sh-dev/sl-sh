@@ -266,10 +266,26 @@ where
 {
     fn sl_from(value: Vec<T>, vm: &mut SloshVm) -> BridgeResult<Self> {
         let mut u = Vec::with_capacity(value.len());
+        // The converted elements exist only in this Rust-local vector until the
+        // result vector is allocated and the caller stores it in a register:
+        // they are not GC roots.  A collect in the middle of the conversion
+        // (each element allocation can trigger one) would sweep them and leave
+        // dead handles in the result.  Pause GC across the whole conversion -
+        // the pattern str_split uses - unpausing on every path, errors included.
+        vm.pause_gc();
+        let mut outcome: BridgeResult<()> = Ok(());
         for v in value {
-            u.push(v.sl_into(vm)?);
+            match v.sl_into(vm) {
+                Ok(val) => u.push(val),
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            }
         }
-        Ok(vm.alloc_vector(u))
+        let ret = outcome.map(|()| vm.alloc_vector(u));
+        vm.unpause_gc();
+        ret
     }
 }
 
