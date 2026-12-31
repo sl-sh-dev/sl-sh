@@ -330,12 +330,6 @@ impl<ENV> GVm<ENV> {
     /// Will clear working set to avoid writing to globals or closures by accident.
     fn clear_opts(&mut self, l: &Chunk, first_reg: u16, num_args: u16) {
         // First clear any optional arguments.
-        let num_args = if l.rest && num_args == 0 {
-            // Always have at least 1 arg if we have a rest argument.
-            1
-        } else {
-            num_args
-        };
         let end_arg = if l.rest {
             // Do not clear the rest arg.
             l.args + l.opt_args - 1
@@ -363,11 +357,11 @@ impl<ENV> GVm<ENV> {
 /// Verify the number of args provided will work with a chunk.
 fn check_num_args(l: &Chunk, num_args: u16) -> VMResult<()> {
     if l.rest {
-        if num_args < (l.args - 1) {
+        // The rest argument is the last one: it is counted in opt_args if there are any.
+        let required = if l.opt_args == 0 { l.args - 1 } else { l.args };
+        if num_args < required {
             return Err(VMError::new_vm(format!(
-                "To few arguments, expected at least {} got {}.",
-                l.args - 1,
-                num_args
+                "To few arguments, expected at least {required} got {num_args}."
             )));
         }
     } else {

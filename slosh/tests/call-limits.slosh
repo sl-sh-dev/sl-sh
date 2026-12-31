@@ -1,0 +1,15 @@
+#!/usr/bin/env slosh
+; Things that ended the process, or went past the registers, and are errors now.
+
+(load "test.slosh")
+(import test)
+
+; A rest argument after optional ones, with none of them given.
+(defn oa (% a & r) (list a r))
+(assert-equal '(nil nil) (oa))
+(assert-equal '(1 nil) (oa 1))
+(assert-equal '(1 (2 3)) (oa 1 2 3))
+(defn xa (x % a & r) (list x a r))
+(assert-equal :rt (car (get-error (xa))))
+(assert-equal '(1 nil nil) (xa 1))
+(assert-equal '(1 2 (3 4)) (xa 1 2 3 4))
