@@ -159,7 +159,7 @@ macro_rules! mark {
 
 impl Heap {
     pub fn new() -> Self {
-        Heap {
+        let mut heap = Heap {
             objects: Storage::default(),
             callframes: Storage::default(),
             continuations: Storage::default(),
@@ -171,22 +171,36 @@ impl Heap {
             ios: Storage::with_capacity(64),
             props: Some(FxHashMap::default()),
             greys: vec![],
-            stress: std::env::var_os("SLOSH_GC_STRESS").is_some(),
-        }
+            stress: false,
+        };
+        heap.set_stress(std::env::var_os("SLOSH_GC_STRESS").is_some());
+        heap
     }
 
     /// Debug-only: collect before every allocation, not just when a storage
     /// fills.  A guard for tests: the heap is swept after every step, so a
     /// window that leaves a needed object unrooted fails loudly instead of
-    /// only at the next natural collect.
+    /// only at the next natural collect.  Any use of a freed object panics too,
+    /// see Storage::set_strict.
     fn should_collect(&self, live: usize, capacity: usize) -> bool {
         self.stress || live >= capacity
+    }
+
+    pub(crate) fn is_stress(&self) -> bool {
+        self.stress
     }
 
     /// Turn the debug-only stress collection on or off (SLOSH_GC_STRESS sets
     /// it at construction; this is the in-process switch for tests).
     pub fn set_stress(&mut self, on: bool) {
         self.stress = on;
+        self.objects.set_strict(on);
+        self.callframes.set_strict(on);
+        self.continuations.set_strict(on);
+        self.errors.set_strict(on);
+        self.pairs.set_strict(on);
+        self.values.set_strict(on);
+        self.ios.set_strict(on);
     }
 
     fn props(&self) -> &FxHashMap<Value, Arc<FxHashMap<Interned, Value>>> {
@@ -818,6 +832,13 @@ impl Heap {
         // Drop unreachable files so they are closed (flushed first if buffered): a file Lisp
         // never closes must not hold its fd for the rest of the session.
         self.ios.set_all_dead(HeapIo::closed());
+        self.objects.flag_freed();
+        self.callframes.flag_freed();
+        self.continuations.flag_freed();
+        self.errors.flag_freed();
+        self.pairs.flag_freed();
+        self.values.flag_freed();
+        self.ios.flag_freed();
         // A collection costs about as much as there are live objects, whichever storage was full:
         // let each one take that many more before the next.  (Not ios, see new, nor continuations:
         // each has a copy of the stack.)
@@ -1134,6 +1155,30 @@ mod tests {
         }
         assert_eq!(heap.live_objects(), 100_000);
         assert!(collections.get() < 20, "{} collections", collections.get());
+    }
+
+    #[test]
+    #[should_panic(expected = "Use of a freed object")]
+    fn test_stress_panics_on_the_use_of_a_freed_object() {
+        let mut heap = Heap::default();
+        heap.set_stress(true);
+        let stale = heap.alloc_pair(1.into(), Value::Nil, MutState::Mutable, |_| Ok(()));
+        // The slot it had is not used again at once.
+        heap.alloc_pair(2.into(), Value::Nil, MutState::Mutable, |_| Ok(()));
+        heap.get_pair(stale.get_handle().unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "A freed object is still held somewhere")]
+    fn test_stress_panics_on_a_stale_root() {
+        let mut heap = Heap::default();
+        heap.set_stress(true);
+        let stale = heap.alloc_pair(1.into(), Value::Nil, MutState::Mutable, |_| Ok(()));
+        heap.collect(|_| Ok(()));
+        heap.collect(|heap| {
+            heap.mark(stale);
+            Ok(())
+        });
     }
 
     #[test]

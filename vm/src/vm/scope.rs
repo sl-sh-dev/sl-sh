@@ -10,7 +10,14 @@
 //!    or what it allocates is kept for good.
 //! 4. A value read out of a container is only held by the container: keep it before running Lisp
 //!    that could change that.
-//! 5. To store a value past the current call, use GVm::root.
+//! 5. To store a value past the current call, use GVm::root.  That goes for ENV too: the collector
+//!    does not look into it.
+//! 6. Call Lisp with call_value.  It checks the arguments and keeps the callable; do_call does
+//!    neither, and execute is for a chunk that is not a function.
+//! 7. What with_scope returns is kept, what its closure puts somewhere else is not.
+//!
+//! A mistake shows up with SLOSH_GC_STRESS set (or set_gc_stress in a test): each allocation then
+//! collects, and any use of a freed object panics.
 
 use crate::{GVm, VMError, VMErrorObj, Value};
 

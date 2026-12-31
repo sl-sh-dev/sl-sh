@@ -526,7 +526,7 @@ impl<ENV> GVm<ENV> {
 
     /// Lower stack_max to max and clear the registers above it.  A closed over variable (a
     /// Value::Value) left in one would be written through by the next function to use the register,
-    /// so every way to leave a function does this.
+    /// so every way to leave a function does this (mark_roots checks it, see set_gc_stress).
     #[inline]
     fn lower_stack_max(&mut self, max: usize) {
         for r in max + 1..=self.stack_max {
@@ -1244,6 +1244,17 @@ mod tests {
         *vm.stack_mut(10) = vm.new_string("stale".into());
         vm.collect_and_live_objects().unwrap();
         assert_eq!(vm.stack(10), Value::Undefined);
+    }
+
+    #[test]
+    #[should_panic(expected = "still has a closed over variable")]
+    fn test_stress_finds_a_closed_over_variable_left_behind() {
+        let mut vm = Vm::new();
+        vm.set_gc_stress(true);
+        let var = vm.alloc_value(1.into());
+        *vm.stack_mut(5) = var;
+        vm.stack_high = 5;
+        vm.alloc_string("collect".into());
     }
 
     #[test]

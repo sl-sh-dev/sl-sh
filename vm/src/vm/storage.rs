@@ -503,6 +503,13 @@ impl<ENV> GVm<ENV> {
         // that call is resumed (or its caller): no stale handle may stay behind.
         let unused = self.stack_max + 1..self.stack_high + 1;
         if !unused.is_empty() {
+            if heap.is_stress() {
+                for r in unused.clone() {
+                    if let Value::Value(_) = self.stack(r) {
+                        panic!("Register {r} is unused and still has a closed over variable!");
+                    }
+                }
+            }
             self.stack_slice_mut()[unused].fill(Value::Undefined);
         }
         self.stack_high = self.stack_max;

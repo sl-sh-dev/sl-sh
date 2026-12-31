@@ -1,4 +1,7 @@
-use crate::bits::{FLAG_MARK, FLAG_MUT, FLAG_TRACED, is_live, is_marked, is_mutable, is_traced};
+use crate::bits::{
+    FLAG_FREED, FLAG_MARK, FLAG_MUT, FLAG_TRACED, is_freed, is_live, is_marked, is_mutable,
+    is_traced,
+};
 use crate::{clear_bit, is_bit_set, set_bit};
 
 #[derive(Debug)]
@@ -10,6 +13,8 @@ pub(super) struct Storage<T: Clone> {
     next_free: usize,
     live_objects: usize,
     grow_factor: f64,
+    /// See set_strict.
+    strict: bool,
 }
 
 impl<T: Clone> Storage<T> {
@@ -22,14 +27,30 @@ impl<T: Clone> Storage<T> {
             next_free: 0,
             live_objects: 0,
             grow_factor: 2.0,
+            strict: false,
+        }
+    }
+
+    /// Make any use of a freed slot (marking, reading or writing it) panic, and use freed slots
+    /// again as late as possible.  Without this a stale handle often goes unnoticed: its slot soon
+    /// holds another object, or the old one if it is marked again.
+    pub fn set_strict(&mut self, strict: bool) {
+        self.strict = strict;
+    }
+
+    fn check_not_freed(&self, idx: usize) {
+        if self.strict && self.flags.get(idx).is_some_and(|flag| is_freed(*flag)) {
+            panic!("Use of a freed object, handle {idx}!");
         }
     }
 
     pub fn get(&self, idx: usize) -> Option<&T> {
+        self.check_not_freed(idx);
         self.vals.get(idx)
     }
 
     pub fn get_mut(&mut self, idx: usize) -> Option<&mut T> {
+        self.check_not_freed(idx);
         self.vals.get_mut(idx)
     }
 
@@ -61,6 +82,9 @@ impl<T: Clone> Storage<T> {
             self.live_objects += 1;
             idx as u32
         } else {
+            if self.strict && !self.flags[self.next_free..].iter().any(|f| !is_live(*f)) {
+                self.next_free = 0;
+            }
             for (idx, flag) in self.flags.iter_mut().enumerate().skip(self.next_free) {
                 if !is_live(*flag) {
                     self.live_objects += 1;
@@ -86,7 +110,10 @@ impl<T: Clone> Storage<T> {
 
     pub fn clear_marks(&mut self) {
         self.live_objects = 0;
-        self.next_free = 0;
+        // Strict: go on from the last slot used, the ones just freed come last.
+        if !self.strict {
+            self.next_free = 0;
+        }
         for flag in self.flags.iter_mut() {
             clear_bit!(*flag, FLAG_MARK);
             clear_bit!(*flag, FLAG_TRACED);
@@ -122,6 +149,9 @@ impl<T: Clone> Storage<T> {
 
     pub fn mark(&mut self, idx: usize) {
         if let Some(flag) = self.flags.get_mut(idx) {
+            if is_freed(*flag) {
+                panic!("A freed object is still held somewhere, handle {idx}!");
+            }
             if !is_marked(*flag) {
                 self.live_objects += 1;
                 set_bit!(*flag, FLAG_MARK);
@@ -138,6 +168,15 @@ impl<T: Clone> Storage<T> {
             ret
         } else {
             panic!("Invalid object handle in traced!")
+        }
+    }
+
+    /// The end of a collection: remember which slots it freed, if strict.
+    pub fn flag_freed(&mut self) {
+        if self.strict {
+            for flag in self.flags.iter_mut().filter(|flag| !is_live(**flag)) {
+                *flag = FLAG_FREED;
+            }
         }
     }
 
