@@ -51,6 +51,11 @@
 (assert-equal 1 (deferred))
 (assert-equal ["defer"] ran)
 
+; The constants of a function that is only running because it was tail called.
+(defn mk () (fn (z) (do (str-map "abc" (fn (c) (str c z))) (list '(1 2 "k") '("p" "q") z))))
+(defn tail (s) ((mk) s))
+(assert-equal '((1 2 "k") ("p" "q") "ab") (tail (str "a" "b")))
+
 ; The constants of a top level form that a continuation goes back to.
 (def kk nil)
 (def n 0)

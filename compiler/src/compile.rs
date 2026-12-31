@@ -601,6 +601,8 @@ fn compile_list(
             let (ncar, ncdr) = car.get_pair(env).expect("Pair/List not a Pair or List?");
             env.keep(ncar);
             env.keep(ncdr);
+            // What this returns is called: it is not the tail.
+            let tail = std::mem::replace(&mut state.tail, false);
             if let Value::List(h, idx) = ncdr {
                 // This unsafe should be fine (it breaks the lifetime away from env) since the
                 // vector that backs a list is read only.
@@ -616,6 +618,7 @@ fn compile_list(
                 env.keep_all(&ncdr);
                 compile_list(env, state, ncar, &ncdr[..], result)?;
             }
+            state.tail = tail;
             compile_call_reg(env, state, result as u16, cdr, result)?
         }
         _ => {
