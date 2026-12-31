@@ -443,10 +443,10 @@ impl<ENV> GVm<ENV> {
                     return Err((VMError::new_vm("HALT: VM halted and on fire!"), chunk));
                 }
                 RET => {
-                    if let Some(defer) = self.roots.defers.pop() {
-                        let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
+                    if !self.roots.defers.is_empty() {
+                        // Then this instruction runs again.
                         self.ip_ptr = self.current_ip_ptr;
-                        chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
+                        chunk = self.call_defer(chunk)?;
                     } else {
                         if let Some(caller) = self.pop_call_frame() {
                             chunk = caller;
@@ -456,10 +456,10 @@ impl<ENV> GVm<ENV> {
                     }
                 }
                 SRET => {
-                    if let Some(defer) = self.roots.defers.pop() {
-                        let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
+                    if !self.roots.defers.is_empty() {
+                        // Then this instruction runs again.
                         self.ip_ptr = self.current_ip_ptr;
-                        chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
+                        chunk = self.call_defer(chunk)?;
                     } else {
                         let src = decode1!(self.ip_ptr, wide);
                         let val = self.register(src as usize);
@@ -900,14 +900,13 @@ impl<ENV> GVm<ENV> {
                     let (lambda, first_reg) = decode2!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
                     let frame = CallFrame {
-                        id: self.callframe_id, // This will duplicate the id for lambda ccc calls on purpose.
+                        id: 0,
                         chunk: chunk.clone(),
                         ip: self.ip_ptr,
                         current_ip: self.current_ip_ptr,
                         stack_top: self.roots.stack.top(),
                         this_fn: self.roots.this_fn,
                         defers: self.roots.defers.clone(),
-                        k_stack_top: None,
                         on_error: self.roots.on_error,
                         called: Value::Undefined,
                     };
@@ -916,6 +915,7 @@ impl<ENV> GVm<ENV> {
                         frame,
                         depth: self.roots.nested.len(),
                         call_id: self.roots.nested.last().map_or(0, |run| run.call_id),
+                        run_id: self.roots.nested.last().map_or(0, |run| run.run_id),
                         arg_reg: self.roots.stack.top() + first_reg as usize, //stack_len,
                         stack,
                     };
@@ -929,11 +929,11 @@ impl<ENV> GVm<ENV> {
                     self.roots.defers.push(lambda);
                 }
                 DFRPOP => {
-                    if let Some(defer) = self.roots.defers.pop() {
-                        let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
-                        chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
+                    if !self.roots.defers.is_empty() {
+                        chunk = self.call_defer(chunk)?;
                     }
                 }
+                ERRDONE => self.roots.stack.free_reserve(),
                 ONERR => {
                     let on_error_reg = decode1!(self.ip_ptr, wide);
                     let on_error = self.register(on_error_reg as usize);

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::{
-    CALL, CONST, CallFrame, CallFunc, CallFuncSig, Chunk, HALT, Heap, Interner, SRET, VMError,
-    VMErrorObj, VMResult, Value, from_i56,
+    CALL, CONST, CallFrame, CallFunc, CallFuncSig, Chunk, ERRDONE, HALT, Heap, Interner, SRET,
+    VMError, VMErrorObj, VMResult, Value, from_i56,
 };
 
 mod cons;
@@ -25,6 +25,9 @@ pub use stack::STACK_CAP;
 /// what the last run calls needs some of that.
 const NATIVE_STACK_LIMIT: usize = 6 * 1024 * 1024;
 
+/// More of it for the defers that run after an error, as with the VM's own stack.
+const NATIVE_STACK_RESERVE: usize = 1024 * 1024;
+
 const DEAD_CODE: [u8; 3] = [HALT, HALT, HALT];
 
 /// The key of the error that takes a call to a continuation out of the builtins it leaves.
@@ -42,7 +45,6 @@ pub struct GVm<ENV> {
     heap: Heap,
     roots: Roots,
     builtins: Vec<CallFunc<ENV>>,
-    k_stack_top: Option<usize>, // Used for continuation/defer interaction.
     /// The code that makes the calls of call_value, for its registers (it has none).
     rust_caller: Arc<Chunk>,
     ip_ptr: *const u8,
@@ -77,7 +79,6 @@ impl<ENV> GVm<ENV> {
             heap: Heap::new(),
             roots: Roots::new(),
             builtins: Vec::new(),
-            k_stack_top: None,
             rust_caller: Arc::new(Chunk::new("call_value", 1)),
             ip_ptr: DEAD_CODE.as_ptr(),
             current_ip_ptr: DEAD_CODE.as_ptr(),
@@ -405,15 +406,25 @@ impl<ENV> GVm<ENV> {
             self.call_id = 0;
             self.native_stack = native_stack;
             self.roots.stack.free_reserve();
-        } else if self.native_stack.abs_diff(native_stack) > NATIVE_STACK_LIMIT {
+        } else if self.native_stack.abs_diff(native_stack)
+            > NATIVE_STACK_LIMIT
+                + if self.roots.stack.is_reserve_used() {
+                    NATIVE_STACK_RESERVE
+                } else {
+                    0
+                }
+        {
             return Err(VMError::new_vm("Stack overflow, the calls are too deep."));
         }
         let nregs = chunk.input_regs + chunk.extra_regs;
         let stack_max = self.roots.stack.max();
         self.roots.stack.raise_max(stack_top + nregs.max(nparams))?;
+        self.last_call_id += 1;
         self.roots.nested.push(Nested {
             call_id: self.call_id,
+            run_id: self.last_call_id,
             chunk,
+            first: stack_top,
             stack_top: self.roots.stack.top(),
             stack_max,
             ip: self.ip_ptr,
@@ -421,7 +432,6 @@ impl<ENV> GVm<ENV> {
             this_fn: self.roots.this_fn.take(),
             on_error: self.roots.on_error.take(),
             defers: std::mem::take(&mut self.roots.defers),
-            k_stack_top: self.k_stack_top.take(),
         });
         self.roots.stack.set_top(stack_top);
         Ok(())
@@ -436,7 +446,6 @@ impl<ENV> GVm<ENV> {
         self.roots.this_fn = state.this_fn;
         self.roots.on_error = state.on_error;
         self.roots.defers = state.defers;
-        self.k_stack_top = state.k_stack_top;
         self.call_id = state.call_id;
     }
 
@@ -495,7 +504,6 @@ impl<ENV> GVm<ENV> {
         self.ip_ptr = DEAD_CODE.as_ptr();
         self.current_ip_ptr = DEAD_CODE.as_ptr();
         self.roots.unwind = None;
-        self.k_stack_top = None;
         // XXX TODO- should probably run any defers before the reset.
         self.roots.defers = Vec::new();
     }
@@ -526,6 +534,7 @@ impl<ENV> GVm<ENV> {
                 }
             } else {
                 let handler = self.roots.on_error.take();
+                let handler = handler.or_else(|| self.outer_get_error());
                 // The frame of an error that comes from a builtin's callback is the one to show.
                 if handler.is_some() || self.roots.err_frame.is_none() {
                     self.roots.err_frame = Some(CallFrame {
@@ -536,7 +545,6 @@ impl<ENV> GVm<ENV> {
                         current_ip: self.current_ip_ptr,
                         this_fn: self.roots.this_fn,
                         defers: self.roots.defers.clone(),
-                        k_stack_top: self.k_stack_top,
                         on_error: handler,
                         called: Value::Undefined,
                     });
@@ -592,23 +600,36 @@ impl<ENV> GVm<ENV> {
         chunk
     }
 
+    /// The continuation that is set as the handler in a caller.  A handler is only used once: if it is
+    /// a function then that, and the defers after it, can have errors too.
+    fn outer_get_error(&self) -> Option<Value> {
+        let mut idx = self.roots.stack.top();
+        while let Some(frame) = self.call_frame_idx(idx) {
+            if let Some(Value::Continuation(k)) = frame.on_error
+                && self.can_resume(self.get_continuation(k))
+            {
+                return frame.on_error;
+            }
+            if frame.stack_top == idx {
+                break;
+            }
+            idx = frame.stack_top;
+        }
+        None
+    }
+
     /// Leave all the functions of this run and run their defers, until one has an error.
     fn run_defers(&mut self) -> VMResult<()> {
         loop {
             while let Some(defer) = self.roots.defers.pop() {
+                // As if each has a builtin of its own: a continuation captured in it is gone then.
+                self.last_call_id += 1;
+                self.call_id = self.last_call_id;
                 self.call_value(defer, &[])?;
             }
-            if let Some(stack_top) = self.k_stack_top.take() {
-                // A continuation was running the defers: the functions above this had theirs.
-                self.roots.stack.set_top(stack_top);
-            }
-            let frame = self.roots.stack.top();
-            if self.pop_call_frame().is_none() {
+            if self.leave_function().is_none() {
                 return Ok(());
             }
-            // It can be where the caller's own frame is looked for (the call of a form that is
-            // executed is in its register 0).
-            self.set_result(frame, Value::Undefined);
         }
     }
 
@@ -634,6 +655,7 @@ impl<ENV> GVm<ENV> {
         chunk.encode2(CONST, 1, callable, Some(1))?;
         chunk.encode2(CONST, 3, arg, Some(1))?;
         chunk.encode3(CALL, 1, 1, 2, Some(1))?;
+        chunk.encode0(ERRDONE, Some(1))?;
         chunk.encode1(SRET, 2, Some(1))?;
         chunk.input_regs = 1; // The call frame.
         chunk.extra_regs = 2;

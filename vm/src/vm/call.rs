@@ -24,59 +24,107 @@ impl<ENV> GVm<ENV> {
         (rest_reg.into(), v)
     }
 
-    fn k_unshared_stack(&self, stack_top: usize, k: &Continuation) -> Option<(usize, &Vec<Value>)> {
-        if !k.stack.is_empty() {
-            if k.frame.stack_top >= stack_top {
-                if let Value::CallFrame(h) = self.roots.stack.get(stack_top) {
-                    let frame = self.heap.get_callframe(h);
-                    if let Value::CallFrame(k_h) = k.stack[stack_top] {
-                        let k_frame = self.heap.get_callframe(k_h);
-                        if frame.id != k_frame.id {
-                            return Some((frame.next_defers(), &frame.defers));
-                        }
-                    } else {
-                        return Some((frame.next_defers(), &frame.defers));
-                    }
-                }
-            } else if let Value::CallFrame(h) = self.roots.stack.get(stack_top) {
-                let frame = self.heap.get_callframe(h);
-                // If the continuation and frame have the same id then don't use the frame defers
-                // (will lead to double deferring in some cases without this).
-                return if k.frame.id == frame.id {
-                    None
-                } else {
-                    Some((frame.next_defers(), &frame.defers))
-                };
-            }
-        }
-        None
-    }
-
     /// Rust code (a builtin) can't be resumed once it has returned, so nor can a continuation that
     /// was captured in Lisp code it called.
     pub(super) fn can_resume(&self, k: &Continuation) -> bool {
         self.roots.nested.get(k.depth - 1).map(|run| run.call_id) == Some(k.call_id)
     }
 
-    fn k_defers(&self, k: &Continuation) -> Option<usize> {
-        if !self.roots.defers.is_empty() {
-            return None;
-        }
-        let mut stack_top = if let Some(k_stack_top) = self.k_stack_top {
-            k_stack_top
-        } else {
-            self.roots.stack.top()
+    /// If the function that runs is one the continuation goes back into: the defers it had when the
+    /// continuation was captured.
+    fn defers_in_continuation<'a>(&'a self, k: &'a Continuation) -> Option<&'a [Value]> {
+        let run = self.roots.nested.last()?;
+        let top = self.roots.stack.top();
+        let id = self.call_frame().map(|frame| frame.id);
+        let frame_at = |idx: usize| match k.stack[idx] {
+            Value::CallFrame(handle) => Some(handle),
+            _ => None,
         };
-        while let Some((next_stack_top, defers)) = self.k_unshared_stack(stack_top, k) {
-            if stack_top == next_stack_top {
-                break;
+        let mut at = k.frame.stack_top;
+        let mut defers = &k.frame.defers[..];
+        let mut frame = frame_at(at);
+        // From the function that captured it to its callers.
+        while at >= top {
+            let this = frame.map(|handle| self.heap.get_callframe(handle));
+            if at == top && this.map(|frame| frame.id) == id {
+                // The first function of a run has no call frame.
+                return (id.is_some() || k.run_id == run.run_id).then_some(defers);
             }
-            if !defers.is_empty() {
-                return Some(stack_top);
-            }
-            stack_top = next_stack_top;
+            let caller = this?;
+            defers = &caller.defers;
+            // The frame of a call can be in register 0 of the first function.
+            frame = if caller.stack_top == at {
+                None
+            } else {
+                frame_at(caller.stack_top)
+            };
+            at = caller.stack_top;
         }
         None
+    }
+
+    /// Leave the functions that are not part of the continuation, one by one, and run their defers
+    /// first.  Then go on there.  chunk is running and makes this call.
+    fn call_continuation(
+        &mut self,
+        handle: Handle,
+        mut chunk: Arc<Chunk>,
+        arg: Value,
+    ) -> Result<Arc<Chunk>, (VMError, Arc<Chunk>)> {
+        let mut left_caller = false;
+        loop {
+            let k = self.heap.get_continuation(handle);
+            let stays = self.defers_in_continuation(k);
+            let goes_on = stays.is_some();
+            let keep = stays.map_or(0, |stays| {
+                let both = stays.iter().zip(&self.roots.defers);
+                both.take_while(|(a, b)| a == b).count()
+            });
+            if self.roots.defers.len() > keep {
+                return if left_caller {
+                    // Here a new chunk makes the call: to run the defers, and those of the callers.
+                    self.call_instead(Value::Continuation(handle), arg)
+                        .map_err(|e| (e, chunk))
+                } else {
+                    // Then this call is made again.
+                    self.ip_ptr = self.current_ip_ptr;
+                    self.call_defer(chunk)
+                };
+            }
+            if goes_on {
+                break;
+            }
+            let Some(caller) = self.leave_function() else {
+                break;
+            };
+            chunk = caller;
+            left_caller = true;
+        }
+        Ok(self.resume(handle, arg))
+    }
+
+    /// Call the last defer of the function that runs (chunk).
+    pub(super) fn call_defer(
+        &mut self,
+        chunk: Arc<Chunk>,
+    ) -> Result<Arc<Chunk>, (VMError, Arc<Chunk>)> {
+        let defer = self.roots.defers.pop().expect("there is a defer");
+        let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
+        // It must run, also if the stack is full.
+        let limit = self.roots.stack.use_reserve();
+        let chunk = self.make_call(defer, chunk, first_reg, 0, false);
+        self.roots.stack.set_limit(limit);
+        chunk
+    }
+
+    /// Go back to the caller without a result, see pop_call_frame.
+    pub(super) fn leave_function(&mut self) -> Option<Arc<Chunk>> {
+        let frame = self.roots.stack.top();
+        let caller = self.pop_call_frame()?;
+        // The frame can be where that of the caller is looked for: a form that is executed can make
+        // a call in its register 0.
+        self.set_result(frame, Value::Undefined);
+        Some(caller)
     }
 
     /// Build a call frame to be placed on the stack before transferring to a new chunk.
@@ -91,11 +139,6 @@ impl<ENV> GVm<ENV> {
         } else {
             Vec::new()
         };
-        let k_stack_top = if with_defers {
-            self.k_stack_top.take()
-        } else {
-            None
-        };
         let frame = CallFrame {
             id: self.callframe_id,
             chunk,
@@ -104,7 +147,6 @@ impl<ENV> GVm<ENV> {
             stack_top: self.roots.stack.top(),
             this_fn: self.roots.this_fn,
             defers,
-            k_stack_top,
             on_error: self.roots.on_error,
             called,
         };
@@ -121,7 +163,6 @@ impl<ENV> GVm<ENV> {
         let current_ip = frame.current_ip;
         let this_fn = frame.this_fn;
         let on_error = frame.on_error;
-        let k_stack_top = frame.k_stack_top;
         let chunk = frame.chunk.clone();
         self.copy_frame_defers(); // Do this BEFORE we change stack_top...
         self.roots.stack.set_top(stack_top);
@@ -132,7 +173,6 @@ impl<ENV> GVm<ENV> {
         self.current_ip_ptr = current_ip;
         self.roots.this_fn = this_fn;
         self.roots.on_error = on_error;
-        self.k_stack_top = k_stack_top;
         self.root_chunk(&chunk);
         Some(chunk)
     }
@@ -227,11 +267,19 @@ impl<ENV> GVm<ENV> {
                 self.last_call_id += 1;
                 self.call_id = self.last_call_id;
 
-                let res = func(self, args).map_err(|e| {
+                let res = func(self, args).map_err(|mut e| {
+                    if self.roots.unwind.is_some() {
+                        // This continues whatever the builtin made of the error.
+                        e = unwind_error();
+                    }
                     // The error comes from code the builtin called: put the builtin on the
                     // stack, for the debugger.  (Not for a tail call, the frame would replace that
                     // of the function that makes the call and point to itself.)
-                    if self.err_frame().is_some() && self.roots.on_error.is_none() && !tail_call {
+                    if self.err_frame().is_some()
+                        && self.roots.on_error.is_none()
+                        && self.roots.unwind.is_none()
+                        && !tail_call
+                    {
                         // We should be OK making the frame here only when needed.  If a builtin
                         // calls Lisp it uses call_value, which restores the state.
                         let frame = self.make_call_frame(chunk.clone(), lambda, false);
@@ -340,27 +388,8 @@ impl<ENV> GVm<ENV> {
                     });
                     return Err((unwind_error(), chunk));
                 }
-                let from = self.k_defers(self.heap.get_continuation(handle));
-                if let Some(from) = from {
-                    let Value::CallFrame(frame) = self.roots.stack.get(from) else {
-                        panic!("Invalid frame index!");
-                    };
-                    let frame = self.heap.get_callframe(frame);
-                    self.roots.defers.clone_from(&frame.defers);
-                    // An error in one is for the handler of its function: that of the code this
-                    // leaves would go on in there, and run the defers again.
-                    self.roots.on_error = frame.on_error;
-                    self.k_stack_top = Some(frame.next_defers());
-                }
-                if let Some(defer) = self.roots.defers.pop() {
-                    // Then this call is made again.
-                    let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
-                    self.ip_ptr = self.current_ip_ptr;
-                    self.make_call(defer, chunk, first_reg, 0, false)
-                } else {
-                    let arg = self.register(first_reg as usize + 1);
-                    Ok(self.resume(handle, arg))
-                }
+                let arg = self.register(first_reg as usize + 1);
+                self.call_continuation(handle, chunk, arg)
             }
             Value::Map(handle) => {
                 let res = self
@@ -393,10 +422,15 @@ impl<ENV> GVm<ENV> {
         let k = self.heap.get_continuation(continuation);
         let frame = &k.frame;
         let chunk = frame.chunk.clone();
+        let depth = self.roots.nested.len();
+        let run = self.roots.nested.last_mut().expect("a chunk is running");
+        run.run_id = k.run_id;
+        let start = if depth == 1 { 0 } else { run.first };
         let stack = &mut self.roots.stack;
         stack.use_reserve();
         stack.raise_max(k.stack.len() - 1).expect("it was in use");
-        stack.copy_in(0, &k.stack);
+        // What is below this run did not change, and a builtin that runs it has its arguments there.
+        stack.copy_in(start, &k.stack[start..]);
         stack.set(k.arg_reg, arg);
         stack.set_top(frame.stack_top);
         stack.lower_max(frame.stack_top + chunk.input_regs + chunk.extra_regs);
@@ -405,7 +439,6 @@ impl<ENV> GVm<ENV> {
         self.roots.this_fn = frame.this_fn;
         self.roots.on_error = frame.on_error;
         self.roots.err_frame = None;
-        self.k_stack_top = None;
         self.ip_ptr = frame.ip;
         self.current_ip_ptr = frame.current_ip;
         self.root_chunk(&chunk);

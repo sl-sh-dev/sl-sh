@@ -398,6 +398,10 @@ mod control {
         Do(Vec<Exp>),
         /// Defers in the body run at the end of the let.
         Let(usize, Box<Exp>, Vec<Exp>),
+        /// A let without variables.
+        LetNone(Vec<Exp>),
+        /// Call a vector to get the element.
+        Element(Vec<Exp>, usize),
         /// Set a variable to the first, return the second.
         Set(usize, Box<Exp>, Box<Exp>),
         /// Only directly in the body of a function or a let.
@@ -440,7 +444,9 @@ mod control {
                 | GetError(body)
                 | CallCc(_, body)
                 | Eval(body)
-                | EvalForm(body) => (vec![], Some(body)),
+                | EvalForm(body)
+                | LetNone(body)
+                | Element(body, _) => (vec![], Some(body)),
             }
         }
 
@@ -462,7 +468,8 @@ mod control {
                 }
                 StrMap(es, e) => ok(e) && body(es, names),
                 List(es) | Do(es) => !es.is_empty() && es.iter().all(ok),
-                GetError(es) | Eval(es) => body(es, names),
+                Element(es, n) => *n < es.len() && es.iter().all(ok),
+                GetError(es) | Eval(es) | LetNone(es) => body(es, names),
                 EvalForm(es) => body(es, &Names::default()),
                 CallCc(k, es) => {
                     let mut names = names.clone();
@@ -526,6 +533,8 @@ mod control {
                 List(es) => write!(f, "(list{})", Body(es)),
                 Do(es) => write!(f, "(do{})", Body(es)),
                 Let(v, e, body) => write!(f, "(let (v{v} {e}){})", Body(body)),
+                LetNone(body) => write!(f, "(let (){})", Body(body)),
+                Element(es, n) => write!(f, "((vec{}) {n})", Body(es)),
                 Set(v, e, then) => write!(f, "(do (set! v{v} {e}) {then})"),
                 Defer(e) => write!(f, "(defer {e})"),
                 Err(key) => write!(f, "(err :k{key} \"text\")"),
@@ -612,6 +621,17 @@ mod control {
             Ok(res)
         }
 
+        /// The defers of a let run at its end.
+        fn let_body(&mut self, body: &[Exp], defers: &mut Vec<Exp>) -> Res {
+            let outer = defers.len();
+            let res = self.body(body, defers)?;
+            while defers.len() > outer {
+                let defer = defers.pop().expect("more than outer");
+                self.call(&[defer])?;
+            }
+            Ok(res)
+        }
+
         /// defers are those of the function exp is in.
         fn exp(&mut self, exp: &Exp, defers: &mut Vec<Exp>) -> Res {
             match exp {
@@ -628,17 +648,17 @@ mod control {
                     Ok(Val::List(vals?))
                 }
                 Do(es) => self.body(es, defers),
+                Element(es, n) => {
+                    let vals: Result<Vec<Val>, Exit> =
+                        es.iter().map(|e| self.exp(e, defers)).collect();
+                    Ok(vals?.swap_remove(*n))
+                }
                 Let(v, e, body) => {
                     let val = self.exp(e, defers)?;
                     self.vars.insert(*v, val);
-                    let outer = defers.len();
-                    let res = self.body(body, defers)?;
-                    while defers.len() > outer {
-                        let defer = defers.pop().expect("more than outer");
-                        self.call(&[defer])?;
-                    }
-                    Ok(res)
+                    self.let_body(body, defers)
                 }
+                LetNone(body) => self.let_body(body, defers),
                 Set(v, e, then) => {
                     let val = self.exp(e, defers)?;
                     self.vars.insert(*v, val);
@@ -754,7 +774,7 @@ mod control {
                     Box::new(self.exp(d, names))
                 };
             }
-            match self.rng.below(22) {
+            match self.rng.below(24) {
                 0 => Note(e!()),
                 1 | 2 => List((0..1 + self.rng.below(3)).map(|_| *e!()).collect()),
                 3 => Do(vec![*e!(), *e!()]),
@@ -785,6 +805,12 @@ mod control {
                 19 => {
                     let v = self.name();
                     While(v, e!(), e!())
+                }
+                20 => LetNone(self.body(d, names)),
+                21 => {
+                    let es: Vec<Exp> = (0..1 + self.rng.below(3)).map(|_| *e!()).collect();
+                    let n = self.rng.below(es.len());
+                    Element(es, n)
                 }
                 _ if self.fns > 0 => Named(self.rng.below(self.fns), e!()),
                 _ => *e!(),

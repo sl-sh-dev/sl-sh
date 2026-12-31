@@ -22,18 +22,11 @@ pub struct CallFrame {
     pub stack_top: usize,
     pub this_fn: Option<Value>,
     pub defers: Vec<Value>,
-    /// Set if this is the call of a defer that a continuation runs: where to look for the next one.
-    pub k_stack_top: Option<usize>,
     pub on_error: Option<Value>,
     pub called: Value,
 }
 
 impl CallFrame {
-    /// The function whose defers follow those in this frame (its place on the stack).
-    pub(crate) fn next_defers(&self) -> usize {
-        self.k_stack_top.unwrap_or(self.stack_top)
-    }
-
     /// Return the line number that corresponds to the current_ip if available.
     pub fn current_line(&self) -> Option<u32> {
         let offset = unsafe { self.current_ip.offset_from(get_code!(self.chunk)) as usize };
@@ -49,10 +42,12 @@ impl CallFrame {
 #[derive(Clone, Debug)]
 pub struct Continuation {
     pub frame: CallFrame,
-    /// Which run of call_value or execute_chunk it was captured in: how many there were, and the id of the
-    /// builtin call that made the last one.
+    /// Which run of call_value or execute_chunk it was captured in: how many there were, and the id
+    /// of the builtin call that made the last one.
     pub depth: usize,
     pub call_id: usize,
+    /// The run itself, see GVm::defers_in_continuation.
+    pub run_id: usize,
     pub arg_reg: usize,
     pub stack: Vec<Value>,
 }
@@ -968,7 +963,6 @@ mod tests {
                 stack_top: 0,
                 this_fn: None,
                 defers: vec![],
-                k_stack_top: None,
                 on_error: None,
                 called: Value::Undefined,
             };
@@ -980,6 +974,7 @@ mod tests {
                 frame,
                 depth: 1,
                 call_id: 0,
+                run_id: 0,
                 arg_reg: 0,
                 stack,
             };

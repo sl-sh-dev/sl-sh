@@ -14,8 +14,12 @@ use crate::{CallFrame, Chunk, Globals, Heap, Value};
 pub(super) struct Nested {
     /// The call to a builtin that runs it, 0 for Rust code outside of one.
     pub call_id: usize,
+    /// Different for each run, a continuation brings its own back.
+    pub run_id: usize,
     /// The outermost chunk running, no frame or this_fn holds it.
     pub chunk: Arc<Chunk>,
+    /// The first register of the run.
+    pub first: usize,
     pub stack_top: usize,
     pub stack_max: usize,
     pub ip: *const u8,
@@ -23,7 +27,6 @@ pub(super) struct Nested {
     pub this_fn: Option<Value>,
     pub on_error: Option<Value>,
     pub defers: Vec<Value>,
-    pub k_stack_top: Option<usize>,
 }
 
 /// A call to a continuation that was captured outside the builtin it is called in.
@@ -104,11 +107,12 @@ impl Roots {
             on_error,
             defers,
             call_id: _,
+            run_id: _,
+            first: _,
             stack_top: _,
             stack_max: _,
             ip: _,
             current_ip: _,
-            k_stack_top: _,
         } in nested
         {
             heap.mark_chunk(chunk);

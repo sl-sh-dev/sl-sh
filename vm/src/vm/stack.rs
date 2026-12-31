@@ -162,13 +162,22 @@ impl Stack {
         Ok(())
     }
 
-    /// Allow the use of the RESERVE, until free_reserve is called when it is not in use.
-    pub fn use_reserve(&mut self) {
-        self.limit = STACK_LIMIT;
+    /// Allow the use of the RESERVE, until free_reserve is called when it is not in use.  Returns
+    /// what the limit was, for set_limit.
+    pub fn use_reserve(&mut self) -> usize {
+        std::mem::replace(&mut self.limit, STACK_LIMIT)
+    }
+
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
+    pub fn is_reserve_used(&self) -> bool {
+        self.limit == STACK_LIMIT
     }
 
     pub fn free_reserve(&mut self) {
-        if self.max < STACK_LIMIT - RESERVE {
+        if self.top < STACK_LIMIT - RESERVE {
             self.limit = STACK_LIMIT - RESERVE;
         }
     }
@@ -233,7 +242,9 @@ mod tests {
         assert!(stack.raise_max(reserved).is_err());
         stack.use_reserve();
         stack.raise_max(reserved).unwrap();
+        stack.set_top(reserved);
         stack.free_reserve();
+        stack.set_top(0);
         stack.lower_max(4);
         stack.raise_max(reserved).unwrap();
         stack.lower_max(4);
