@@ -160,7 +160,16 @@ pub fn load_internal(vm: &mut SloshVm, name: &'static str) -> VMResult<Value> {
         reader_vm.heap_unsticky(exp);
         let new_doc_string = result?;
         doc_string = new_doc_string;
-        last = exec_unrooted_chunk(reader_vm, Arc::new(state.chunk))?;
+        // The doc string waits in this local for the next def: keep it across the run.
+        let hold = doc_string.filter(|d| !reader_vm.heap_is_sticky(*d));
+        if let Some(d) = hold {
+            reader_vm.heap_sticky(d);
+        }
+        let res = exec_unrooted_chunk(reader_vm, Arc::new(state.chunk));
+        if let Some(d) = hold {
+            reader_vm.heap_unsticky(d);
+        }
+        last = res?;
     }
     Ok(last)
 }

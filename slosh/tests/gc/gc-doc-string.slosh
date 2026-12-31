@@ -1,0 +1,16 @@
+#!/usr/bin/env slosh
+; Regression: load_internal keeps the doc string in a Rust local until the
+; next def reads it; a form between them that allocates enough to collect
+; swept the doc string first (it was not rooted), and the def then panicked
+; "Handle N is not a vector!" or attached an unrelated value.  Plain doc
+; strings are interned and safe; this one has {...}, so the reader builds a
+; (str ...) expression.  The doc string is now sticky across each form's run.
+
+(load "test.slosh")
+(import test)
+
+(defn churn (n) (if (> n 0) (do (list 1 (str "x" n)) (churn (- n 1))) nil))
+#%A documented {(+ 1 2)} thing%#
+(churn 60000)
+(def dv 5)
+(assert-equal "A documented 3 thing" (eval (get-prop 'dv :doc-string)))
