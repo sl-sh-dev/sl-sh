@@ -32,3 +32,29 @@
 ; Tail calls themselves still work: deep recursion through an if test.
 (defn countdown (n) (if (= n 0) :done (countdown (- n 1))))
 (assert-equal :done (countdown 100000))
+
+; err?/ok? in tail position with a call as the operand (last form of the
+; body): the arms compiled their argument in tail position, so the result
+; register never got the form's answer.
+(defn err-tail (x) (err? (id2 x)))
+(assert-true (not (err-tail 3)))
+(defn ok-tail (x) (ok? (id2 x)))
+(assert-true (ok-tail 3))
+
+; mk-err in tail position: the error must reach the caller.
+(defn mk-tail (x) (mk-err :k (id2 x)))
+(assert-true (err? (mk-tail 3)))
+
+; get in tail position: the fetched value, not the container.
+(defn get-tail (v) (get (id2 v) 0))
+(assert-equal 4 (get-tail (vec 4 5)))
+
+; call/cc in tail position: the result of the continuation call.
+(defn cc-tail (f) (call/cc (id2 f)))
+(assert-equal 42 (cc-tail (fn (k) (k 42))))
+
+; on-raised-error in tail position: registers the handler and returns the
+; previous one (nil when there was none).
+(defn onf (f) (on-raised-error (id2 f)))
+(assert-true (nil? (onf (fn (e) :handled))))
+(on-raised-error nil)

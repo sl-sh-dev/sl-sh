@@ -259,6 +259,8 @@ fn compile_special(
                 compile_let_while(env, state, cdr, result)?;
             }
             Value::Special(i) if i == env.specials().call_cc => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 }
@@ -266,6 +268,7 @@ fn compile_special(
                 state
                     .chunk
                     .encode2(CCC, result as u16, result as u16, env.own_line())?;
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().defer => {
                 if !cdr.is_empty() {
@@ -279,16 +282,24 @@ fn compile_special(
                 }
             }
             Value::Special(i) if i == env.specials().on_error => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 }
                 compile(env, state, cdr[0], result)?;
                 state.chunk.encode1(ONERR, result as u16, env.own_line())?;
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().get => {
+                let tail = state.tail;
+                state.tail = false;
                 compile_get(env, state, cdr, result)?;
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().mk_err => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.is_empty() || cdr.len() > 2 {
                     return Err(VMError::new_compile(
                         "Wrong number of ars (requires one or two).",
@@ -310,8 +321,11 @@ fn compile_special(
                         env.own_line(),
                     )?;
                 }
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().is_err => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 } else {
@@ -323,8 +337,11 @@ fn compile_special(
                         env.own_line(),
                     )?;
                 }
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().is_ok => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 } else {
@@ -336,6 +353,7 @@ fn compile_special(
                         env.own_line(),
                     )?;
                 }
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().ret => {
                 if cdr.len() != 1 {
