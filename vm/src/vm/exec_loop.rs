@@ -325,6 +325,7 @@ impl<ENV> GVm<ENV> {
                 | Value::Pair(_)
                 | Value::List(_, _)
         ) && self.call_frame().is_none()
+            && self.roots.defers.is_empty()
     }
 
     /** Implementation of the INC bytecode. */
@@ -909,6 +910,7 @@ impl<ENV> GVm<ENV> {
                     self.set_register(dest as usize, err);
                 }
                 CCC => {
+                    self.keep_wide(wide);
                     let (lambda, first_reg) = decode2!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
                     let frame = CallFrame {

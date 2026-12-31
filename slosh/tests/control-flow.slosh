@@ -310,3 +310,28 @@
 (assert-equal :r (eval '(do (defer (note :d)) (call/cc (fn (k) (set! saved k))) (tick)
                             (if (< n 3) (saved nil)) :r)))
 (assert-equal [:d] (logged))
+
+; An error in a builtin's callback that only a get-error further out catches.
+(defn in-handler ()
+  (on-raised-error (fn (e) (str-map "a" (fn (c) (defer (note :inner)) (car 1)))))
+  (err :x 1))
+(assert-equal :rt (key (get-error (list (in-handler)))))
+(assert-equal [:inner] (logged))
+(assert-equal :rt (key (get-error (str-map "a" (fn (c) (in-handler))))))
+(assert-equal [:inner] (logged))
+
+; A recur keeps the defers, also for a call at the end that is before the defer.
+(defn recur-builtin (x) (if (= x 0) (str-lower "A") (do (defer (note x)) (recur (- x 1)))))
+(assert-equal "a" (recur-builtin 3))
+(assert-equal [1 2 3] (logged))
+(assert-equal "a" (apply recur-builtin '(3)))
+(assert-equal [1 2 3] (logged))
+(defn recur-map (x) (if (= x 0) (a-map :a) (do (defer (note x)) (recur (- x 1)))))
+(assert-equal '(1 1) (list (recur-map 2) (apply recur-map '(1))))
+(assert-equal [1 2 1] (logged))
+
+; call/cc of a continuation, with wide operands.
+(def outer nil)
+(defn wide-call-cc () (defer (note :d)) (many-vars (list v1 (call/cc outer))))
+(assert-false (err? (get-error (call/cc (fn (k) (set! outer k) (defer (note :o)) (wide-call-cc) 9)))))
+(assert-equal [:d :o] (logged))

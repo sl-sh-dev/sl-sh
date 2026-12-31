@@ -534,7 +534,7 @@ impl<ENV> GVm<ENV> {
                 }
             } else {
                 let handler = self.roots.on_error.take();
-                let handler = handler.or_else(|| self.outer_get_error());
+                let handler = handler.or_else(|| self.outer_get_error(self.roots.stack.top()));
                 // The frame of an error that comes from a builtin's callback is the one to show.
                 if handler.is_some() || self.roots.err_frame.is_none() {
                     self.roots.err_frame = Some(CallFrame {
@@ -552,7 +552,10 @@ impl<ENV> GVm<ENV> {
                 if let Some(handler) = handler {
                     return self.call_handler(handler, err);
                 }
-                if self.roots.nested.iter().all(|run| run.on_error.is_none()) {
+                let caught = self.roots.nested.iter().rev().any(|run| {
+                    run.on_error.is_some() || self.outer_get_error(run.stack_top).is_some()
+                });
+                if !caught {
                     // Leave everything as it is for the debugger.
                     return Err(err);
                 }
@@ -600,10 +603,9 @@ impl<ENV> GVm<ENV> {
         chunk
     }
 
-    /// The continuation that is set as the handler in a caller.  A handler is only used once: if it is
+    /// The continuation that is set as the handler in a caller of the function at idx.  A handler is only used once: if it is
     /// a function then that, and the defers after it, can have errors too.
-    fn outer_get_error(&self) -> Option<Value> {
-        let mut idx = self.roots.stack.top();
+    fn outer_get_error(&self, mut idx: usize) -> Option<Value> {
         while let Some(frame) = self.call_frame_idx(idx) {
             if let Some(Value::Continuation(k)) = frame.on_error
                 && self.can_resume(self.get_continuation(k))

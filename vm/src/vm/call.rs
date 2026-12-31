@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::{Unwind, unwind_error};
-use crate::{CallFrame, Chunk, Continuation, GVm, Handle, VMError, VMResult, Value};
+use crate::{CallFrame, Chunk, Continuation, GVm, Handle, SRET, VMError, VMResult, Value};
 
 impl<ENV> GVm<ENV> {
     /// Setup the rest (&) arguments for a callable.  This allocates: the caller makes sure the
@@ -197,6 +197,23 @@ impl<ENV> GVm<ENV> {
         }
     }
 
+    /// Replace the function that runs by one that only returns res, that runs the defers.
+    fn return_after_defers(&mut self, res: Value) -> Arc<Chunk> {
+        let mut chunk = Chunk::new("return", 1);
+        chunk.encode1(SRET, 1, Some(1)).expect("a small chunk");
+        chunk.input_regs = 1; // The call frame.
+        let chunk = Arc::new(chunk);
+        let top = self.roots.stack.top();
+        self.roots.stack.lower_max(top);
+        // This one was in use, for what was called.
+        self.roots.stack.restore_max(top + 1);
+        self.mov_register(1, res);
+        self.roots.this_fn = None;
+        self.root_chunk(&chunk);
+        self.ip_ptr = get_code!(chunk);
+        chunk
+    }
+
     /// stack_max is what it was before the call was set up.
     fn finish_special_call(
         &mut self,
@@ -206,6 +223,10 @@ impl<ENV> GVm<ENV> {
         stack_max: usize,
         res: Value,
     ) -> Arc<Chunk> {
+        if tail_call && !self.roots.defers.is_empty() {
+            // A recur can bring the defers of the pass before it to a tail call.
+            return self.return_after_defers(res);
+        }
         let res_reg = self.roots.stack.top() + first_reg as usize;
         // A tail call goes back to the last call frame so SRET does not mess up the return of a
         // builtin or other special call.
