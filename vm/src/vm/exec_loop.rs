@@ -1004,9 +1004,7 @@ impl<ENV> GVm<ENV> {
                         on_error: self.on_error,
                         called: Value::Undefined,
                     };
-                    let mut stack = Vec::with_capacity(self.stack_max);
-                    stack.resize(self.stack_max, Value::Undefined);
-                    stack[..].copy_from_slice(&self.stack_slice()[0..self.stack_max]);
+                    let stack = self.stack_slice()[0..=self.stack_max].to_vec();
                     let k = Continuation {
                         frame,
                         arg_reg: self.stack_top + first_reg as usize, //stack_len,

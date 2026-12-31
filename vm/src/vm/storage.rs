@@ -465,7 +465,8 @@ impl<ENV> GVm<ENV> {
         self.globals.mark(heap);
         // TODO- add a bound to ENV so we can call a mark_roots?  I think we need this for the
         // temporarily held doc_string for instance but also generally useful?
-        for i in 0..self.stack_max {
+        // stack_max is the top register in use (at rest it holds the last result), so include it.
+        for i in 0..=self.stack_max {
             heap.mark(self.stack(i));
         }
         if let Some(this_fn) = self.this_fn {

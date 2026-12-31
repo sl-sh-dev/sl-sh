@@ -1782,6 +1782,31 @@ mod tests {
     }
 
     #[test]
+    fn test_last_result_is_a_root() {
+        // At the prompt the last result stays in the bottom register.  It was not marked, so it
+        // was swept, and then marked as live once a call (the prompt or the line handler) put its
+        // registers above it: "An empty object can not be live!".
+        let tmp_dir = TempDir::with_prefix("test_last_result").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let mut vm = new_slosh_vm_with_builtins();
+            exec(
+                &mut vm,
+                "(def handler (fn () (do (list 1 2) (str \"a\" \"b\"))))",
+            );
+            assert!(exec_expression("(vec 1 2)".to_string(), &mut vm));
+            vm.collect_and_live_objects().unwrap();
+            vm.set_gc_stress(true);
+            let slot = vm.intern("handler");
+            let slot = vm.global_intern_slot(slot).unwrap();
+            let Value::Lambda(h) = vm.get_global(slot) else {
+                panic!("not a lambda")
+            };
+            let handler = vm.get_lambda(h);
+            assert!(vm.do_call(handler, &[], None).is_ok());
+        });
+    }
+
+    #[test]
     fn test_load_does_not_leak_the_loaded_script() {
         // Every load used to leave its wrapper sticky for the session: the
         // wrapper keeps every function and quoted list in the file alive, and
