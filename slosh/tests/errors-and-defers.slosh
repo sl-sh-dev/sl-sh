@@ -44,6 +44,12 @@
 (assert-equal [:last] (logged))
 (assert-equal :later (car (get-error (do (defer (err :later 1)) (err :boom 1)))))
 
+; A get-error in another one, in the same function: the outer one still works.
+(assert-equal :outer (car (get-error (list (get-error 1) (err :outer 1)))))
+(assert-equal :outer (car (get-error (list (get-error (err :inner 1)) (err :outer 1)))))
+(defn two () (do (get-error (err :inner 1)) (err :outer 1)))
+(assert-equal :outer (car (get-error (two))))
+
 ; A handler that gives a value instead of leaving: the function that had the
 ; error returns it, the same after an earlier error was caught.
 (defn mid () (let (r (str-map 1 2)) (list "mid" r)))

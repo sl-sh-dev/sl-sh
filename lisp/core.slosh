@@ -323,12 +323,10 @@ Example:
 (test::assert-equal "Some Other String" (get-error (let (test-get-error \"Some \") (str test-get-error \"Other String\"))))
 %#
 (defmacro get-error (& body)
-    (let (old-error (gensym))
-    `(let (~old-error (on-raised-error nil))
-        (defer (on-raised-error ~old-error))
-        (call/cc (fn (k)
-                     (on-raised-error k)
-                     ~@body)))))
+    ; The handler is only set for the fn: returning from it, and calling k, bring back the old one.
+    `(call/cc (fn (k)
+                  (on-raised-error k)
+                  ~@body)))
 
 
 (defmacro block (& body)
