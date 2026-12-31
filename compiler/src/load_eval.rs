@@ -93,29 +93,6 @@ pub fn load_one_expression(
     doc_string: Option<Value>,
     terminal: bool,
 ) -> VMResult<Option<Value>> {
-    // Compile with GC paused: the compiled constants live only in this
-    // Rust-local state until the chunk runs (exec_unrooted_chunk sticks them
-    // then), and compilation itself allocates - macro expansions, comp-time
-    // inner execs, nested function bodies.  A collect mid-compile swept the
-    // not-yet-run parts.  Pause is a counter, so nested compiles (comp-time
-    // inside a form, a load inside a script) stay covered by the outermost
-    // pause.
-    vm.pause_gc();
-    let r = load_one_expression_inner(vm, state, result, exp, name, doc_string, terminal);
-    vm.unpause_gc();
-    r
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_one_expression_inner(
-    vm: &mut SloshVm,
-    state: &mut CompileState,
-    result: usize,
-    exp: Value,
-    name: &'static str,
-    doc_string: Option<Value>,
-    terminal: bool,
-) -> VMResult<Option<Value>> {
     state.doc_string = doc_string;
     if let Err(e) = pass1(vm, state, exp) {
         println!(
@@ -359,22 +336,15 @@ fn eval_exp(vm: &mut SloshVm, exp: Value) -> VMResult<Value> {
     let line_num = 1;
     let mut state = CompileState::new_state("none/eval", line_num, None);
     state.chunk.dbg_args = Some(Vec::new());
-    // Compile with GC paused (see load_one_expression): the form's lambdas
-    // are constants of a Rust-local chunk until the wrapper below holds it,
-    // and the wrapper's own alloc_lambda could collect mid-window and sweep
-    // them (a collect reading dead handles on an unlucky heap size).
-    vm.pause_gc();
-    let outcome = pass1(vm, &mut state, exp)
-        .and_then(|()| compile(vm, &mut state, exp, 0))
-        .and_then(|()| state.chunk.encode0(RET, vm.own_line()));
+    pass1(vm, &mut state, exp)?;
+    compile(vm, &mut state, exp, 0)?;
+    state.chunk.encode0(RET, vm.own_line())?;
     let chunk = Arc::new(state.chunk.clone());
+    // The wrapper's allocation must not sweep the lambdas it is about to hold.
+    vm.pause_gc();
     let l = vm.alloc_lambda(chunk.clone());
     vm.heap_sticky(l);
     vm.unpause_gc();
-    if let Err(e) = outcome {
-        vm.heap_unsticky(l);
-        return Err(e);
-    }
     let ret = vm.do_call(chunk, &[], None);
     vm.heap_unsticky(l);
     ret

@@ -14,6 +14,7 @@ use crate::compile::compile_let::{compile_let, compile_let_while};
 use crate::compile::compile_math::compile_math;
 use crate::compile::compile_seq::{compile_cons, compile_vec};
 use crate::compile::compile_store::{compile_def, compile_set};
+use crate::gc_guard::Guard;
 use crate::load_eval::{exec_unrooted_chunk, get_load_name, load_one_expression};
 use crate::pass1::pass1;
 
@@ -437,46 +438,10 @@ fn compile_special(
                         "load: wrong number of args, expected one",
                     ));
                 }
-                let raw_name = {
-                    let old_name = state.chunk.file_name;
-                    let mut name_state = CompileState::new_state(old_name, env.line_num(), None);
-                    name_state.chunk.dbg_args = Some(Vec::new());
-                    load_one_expression(
-                        env,
-                        &mut name_state,
-                        0,
-                        cdr[0].unref(env),
-                        old_name,
-                        None,
-                        true,
-                    )?;
-                    exec_unrooted_chunk(env, Arc::new(name_state.chunk))?
-                };
-                let name = get_load_name(env, raw_name)?;
-                let old_line_num = env.line_num();
-                env.set_line_num(1);
-                let mut load_state = CompileState::new_state(name, 1, None);
-                load_state.chunk.dbg_args = Some(Vec::new());
-                // The compiled script's lambdas are only reachable from the heap once the
-                // wrapper lambda below is a constant of a chunk that is executing.  Pause
-                // GC across the compile and the wrapper allocation: a collect there would
-                // sweep the wrapper and every lambda it holds, leaving stale handles in
-                // the constants that def into globals.  (Same pattern as compile_fn's
-                // pause around alloc_lambda and eval_exp's sticky around do_call.)  The
-                // pause is not needed past the wrapper allocation: the enclosing form's
-                // compile still holds it (load_one_expression, eval_exp, exec_expression),
-                // and when that chunk runs exec_unrooted_chunk sticks the wrapper as one
-                // of its constants.  Sticking it here instead would keep the whole loaded
-                // script alive for the session - nothing else releases the bit, so every
-                // load would leak its wrapper, and with it the file's functions and
-                // quoted lists, old versions included.
-                env.pause_gc();
-                let outcome = crate::load_eval::load(env, &mut load_state, name, 0)
-                    .and_then(|()| load_state.chunk.encode0(RET, env.own_line()));
-                let load = env.alloc_lambda(Arc::new(load_state.chunk));
-                env.unpause_gc();
-                outcome?;
-                env.set_line_num(old_line_num);
+                let guard = Guard::state(env, state);
+                let load = compile_load(env, state, cdr[0]);
+                guard.release(env);
+                let load = load?;
                 let load_const = state.add_constant(load);
                 state
                     .chunk
@@ -489,35 +454,60 @@ fn compile_special(
                         "comp-time: wrong number of args, expected at least one",
                     ));
                 }
-                let mut last = Value::Nil;
-                let mut doc_string = state.doc_string;
-                for exp in cdr {
-                    let name = state.chunk.file_name;
-                    let mut inner = CompileState::new_state(name, env.line_num(), None);
-                    inner.chunk.dbg_args = Some(Vec::new());
-                    let new_doc_string =
-                        load_one_expression(env, &mut inner, 0, *exp, name, doc_string, true)?;
-                    doc_string = new_doc_string;
-                    // The compile pause held by the entry points (load_one_expression,
-                    // eval_exp, exec_expression) covers the inner exec below: GC
-                    // cannot run while the enclosing form compiles, so the
-                    // constants compiled earlier in this same form cannot be
-                    // swept mid-compile.  (An earlier guard stickied the
-                    // enclosing constants with save-and-restore stickies
-                    // around the inner exec; the pause subsumes it - and the
-                    // guard's final step cleared `last`'s sticky bit even when
-                    // an outer window held it.)
-                    last = exec_unrooted_chunk(env, Arc::new(inner.chunk))?;
-                }
-                // `last` is a Rust local until the compile() below compiles
-                // it; the surrounding compile pause keeps it from being swept.
-                compile(env, state, last, result)?;
+                let guard = Guard::state(env, state);
+                let last = run_comp_time(env, state, cdr);
+                guard.release(env);
+                let last = last?;
+                let guard = Guard::new(env, [last]);
+                let res = compile(env, state, last, result);
+                guard.release(env);
+                res?;
             }
             Value::Special(i) => panic!("Unknown special {} is not special!", env.get_interned(i)),
             _ => panic!("compile_special called with something mundane!"),
         }
     }
     Ok(())
+}
+
+/// Compile the script named by exp into a lambda (the caller guards state).
+fn compile_load(env: &mut SloshVm, state: &CompileState, exp: Value) -> VMResult<Value> {
+    let old_name = state.chunk.file_name;
+    let mut name_state = CompileState::new_state(old_name, env.line_num(), None);
+    name_state.chunk.dbg_args = Some(Vec::new());
+    let exp = exp.unref(env);
+    load_one_expression(env, &mut name_state, 0, exp, old_name, None, true)?;
+    let raw_name = exec_unrooted_chunk(env, Arc::new(name_state.chunk))?;
+    let name = get_load_name(env, raw_name)?;
+    let old_line_num = env.line_num();
+    env.set_line_num(1);
+    let mut load_state = CompileState::new_state(name, 1, None);
+    load_state.chunk.dbg_args = Some(Vec::new());
+    crate::load_eval::load(env, &mut load_state, name, 0)?;
+    load_state.chunk.encode0(RET, env.own_line())?;
+    // The allocation must not sweep the lambdas the new one is about to hold.
+    env.pause_gc();
+    let load = env.alloc_lambda(Arc::new(load_state.chunk));
+    env.unpause_gc();
+    env.set_line_num(old_line_num);
+    Ok(load)
+}
+
+/// Compile and run the forms of a comp-time, returns the last result (the caller guards state).
+fn run_comp_time(env: &mut SloshVm, state: &CompileState, cdr: &[Value]) -> VMResult<Value> {
+    let mut last = Value::Nil;
+    let mut doc_string = state.doc_string;
+    for exp in cdr {
+        let name = state.chunk.file_name;
+        let mut inner = CompileState::new_state(name, env.line_num(), None);
+        inner.chunk.dbg_args = Some(Vec::new());
+        doc_string = load_one_expression(env, &mut inner, 0, *exp, name, doc_string, true)?;
+        let guard = Guard::new(env, doc_string);
+        let res = exec_unrooted_chunk(env, Arc::new(inner.chunk));
+        guard.release(env);
+        last = res?;
+    }
+    Ok(last)
 }
 
 pub(crate) fn compile_get(
@@ -574,16 +564,19 @@ fn compile_list(
                         }
                         _ => panic!("Invalid macro!"),
                     };
-                    env.pause_gc();
-                    // Capture the outcome and unpause before propagating it -
-                    // the `?` used to skip the unpause_gc, leaving GC paused
-                    // for the rest of the session (the heap then grows without
-                    // bound).
+                    // GC runs while the macro does.  (The macro itself is guarded because caps
+                    // points into it.)
+                    let guard = Guard::state(env, state);
+                    let guard_mac = Guard::new(env, [global]);
                     let expanded = env.do_call(mac, cdr, caps);
-                    env.unpause_gc();
+                    guard_mac.release(env);
+                    guard.release(env);
                     let exp = expanded?;
-                    pass1(env, state, exp)?;
-                    compile(env, state, exp, result)?
+                    let guard = Guard::new(env, [exp]);
+                    let res =
+                        pass1(env, state, exp).and_then(|()| compile(env, state, exp, result));
+                    guard.release(env);
+                    res?
                 } else {
                     compile_callg(env, state, slot, cdr, result)?
                 }

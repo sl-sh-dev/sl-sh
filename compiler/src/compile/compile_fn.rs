@@ -1,5 +1,6 @@
 use crate::compile::destructure::{DestructState, DestructType, resolve_destruct_containers};
 use crate::compile::util::get_args_iter;
+use crate::gc_guard::Guard;
 use crate::pass1::pass1;
 use crate::{CompileState, SloshVm, compile};
 use compile_state::state::SloshVmTrait;
@@ -103,6 +104,21 @@ pub fn mk_state(
 }
 
 pub(crate) fn compile_fn(
+    env: &mut SloshVm,
+    state: &mut CompileState,
+    args: Value,
+    cdr: &[Value],
+    result: usize,
+    is_macro: bool,
+) -> VMResult<()> {
+    // The body has a state of its own: user code run while compiling it can't see this one.
+    let guard = Guard::state(env, state);
+    let res = compile_fn_inner(env, state, args, cdr, result, is_macro);
+    guard.release(env);
+    res
+}
+
+fn compile_fn_inner(
     env: &mut SloshVm,
     state: &mut CompileState,
     args: Value,

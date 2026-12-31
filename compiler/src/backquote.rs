@@ -2,6 +2,7 @@ use compile_state::state::{CompileState, SloshVm, SloshVmTrait};
 use slvm::{Interned, VMError, VMResult, Value};
 
 use crate::compile;
+use crate::gc_guard::Guard;
 use crate::pass1::pass1;
 
 macro_rules! is_tag {
@@ -300,11 +301,14 @@ pub fn backquote(
 ) -> VMResult<()> {
     env.pause_gc();
     let line = env.line_num();
-    let result = qq_expand(env, exp, line, 0).and_then(|expand| {
+    let expand = qq_expand(env, exp, line, 0);
+    let guard = Guard::new(env, expand.as_ref().ok().copied());
+    env.unpause_gc();
+    let result = expand.and_then(|expand| {
         // XXX disable line numbering?
         pass1(env, state, expand).and_then(|_| compile(env, state, expand, result))
     });
-    env.unpause_gc();
+    guard.release(env);
     result
 }
 

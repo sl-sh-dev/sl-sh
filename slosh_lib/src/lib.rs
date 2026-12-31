@@ -1588,23 +1588,20 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                 let exp = *exp;
                 let line_num = env.line_num();
                 let mut state = CompileState::new_state(PROMPT_FN, line_num, None);
-                // Compile each phase with GC paused: the compiled constants
-                // live only in this Rust-local state until exec_unrooted_chunk
-                // below sticks them for the run, and compilation allocates
-                // (macro expansions, comp-time inner execs).  Capture the
-                // outcome and unpause before any break so the counter stays
-                // balanced on every path.
-                env.pause_gc();
+                // The compiled constants live only in this Rust-local state
+                // until exec_unrooted_chunk below sticks them for the run,
+                // and compilation allocates (macro expansions, comp-time
+                // inner execs): the sites that run user code during a compile
+                // guard the chunk's constants with a sticky Guard (the
+                // compiler's gc_guard) rather than pausing GC across the
+                // whole compile.
                 let p1 = pass1(env, &mut state, exp);
-                env.unpause_gc();
                 if let Err(e) = p1 {
                     eprintln!("Compile error (pass1), line {}: {}", env.line_num(), e);
                     ok = false;
                     break;
                 }
-                env.pause_gc();
                 let comp = compile(env, &mut state, exp, 0);
-                env.unpause_gc();
                 if let Err(e) = comp {
                     if e.key == "compile" || e.key == "read" {
                         eprintln!("Compile error, line {}: {}", env.line_num(), e);

@@ -43,8 +43,11 @@ pub fn resolve_destruct_containers(env: &mut SloshVm, arg: Value) -> Value {
         let i_hash = env.specials().make_hash;
         match &v[s] {
             Value::Symbol(i) if *i == i_vec => {
-                let v = env.alloc_vector(v[s + 1..].to_vec());
+                let vals = v[s + 1..].to_vec();
+                env.pause_gc(); // The chunk being compiled is not rooted.
+                let v = env.alloc_vector(vals);
                 env.heap_sticky(v);
+                env.unpause_gc();
                 v
             }
             Value::Symbol(i) if *i == i_hash => {
@@ -55,8 +58,10 @@ pub fn resolve_destruct_containers(env: &mut SloshVm, arg: Value) -> Value {
                         map.insert(env, *key, *val);
                     }
                 }
+                env.pause_gc();
                 let v = env.alloc_map(map);
                 env.heap_sticky(v);
+                env.unpause_gc();
                 v
             }
             _ => arg,
