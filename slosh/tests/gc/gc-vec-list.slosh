@@ -8,8 +8,8 @@
 ; turns that into a failed assertion instead of a hang.
 ;
 ; Note: the comparisons bind through let first - a user-function call directly
-; as an argument of = inside a defn body misbehaves (pre-existing, unrelated
-; to GC; tracked separately).
+; as an argument of = inside a defn body used to misbehave (the tail-position
+; bug fixed on this branch; see tail-calls.slosh).
 
 (load "test.slosh")
 (import test)

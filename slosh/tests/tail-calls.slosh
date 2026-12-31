@@ -1,0 +1,34 @@
+#!/usr/bin/env slosh
+; Regression: when +, <, =, not or type is the last thing a function does,
+; the operands used to be compiled with tail still set, so a user-function
+; call in operand position became a tail call - the function returned the
+; call's value instead of the operator's result ((fib 10) came back 1, and a
+; call as a direct argument of = inside a defn body misbehaved).  The
+; operators now clear tail across their operands.
+
+(load "test.slosh")
+(import test)
+
+; Math operators in tail position with calls in the operands.
+(defn fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+(assert-equal 55 (fib 10))
+
+; = with a user call as a direct operand, last form of the body (the old
+; quirk noted in gc-vec-list.slosh).
+(defn id2 (x) x)
+(defn eq-tail (x) (= (id2 x) 2))
+(assert-true (eq-tail 2))
+(assert-true (not (eq-tail 3)))
+
+; not with a user call operand, last form of the body.
+(defn not-tail (x) (not (id2 x)))
+(assert-true (not-tail #f))
+(assert-true (not (not-tail 1)))
+
+; type with a user call operand, last form of the body.
+(defn type-tail (x) (type (id2 x)))
+(assert-equal (type 1) (type-tail 1))
+
+; Tail calls themselves still work: deep recursion through an if test.
+(defn countdown (n) (if (= n 0) :done (countdown (- n 1))))
+(assert-equal :done (countdown 100000))

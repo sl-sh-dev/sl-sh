@@ -98,6 +98,27 @@ pub(crate) fn compile_math(
     cdr: &[Value],
     result: usize,
 ) -> VMResult<bool> {
+    // Operands of a math op are evaluated into registers, never in tail
+    // position: a call among them must run as a regular call so the op
+    // still sees its result.  Without this, a function whose last form is
+    // a math op compiled its operand calls as tail calls and returned the
+    // call's value instead: (defn fib (n) (if (< n 2) n (+ (fib (- n 1))
+    // (fib (- n 2))))) returned 1 for (fib 10).  compile_cons and the
+    // other list forms clear state.tail for the same reason.
+    let tail = state.tail;
+    state.tail = false;
+    let res = compile_math_op(env, state, car, cdr, result);
+    state.tail = tail;
+    res
+}
+
+fn compile_math_op(
+    env: &mut SloshVm,
+    state: &mut CompileState,
+    car: Value,
+    cdr: &[Value],
+    result: usize,
+) -> VMResult<bool> {
     match car {
         Value::Special(i) if i == env.specials().inc => {
             compile_inc_dec(env, state, cdr, result, INC)?;

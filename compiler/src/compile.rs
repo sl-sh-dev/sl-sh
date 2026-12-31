@@ -131,6 +131,14 @@ fn compile_special(
                 if cdr.len() <= 1 {
                     return Err(VMError::new_compile("Requires at least two arguments."));
                 } else {
+                    // Operands are evaluated into registers, never in tail
+                    // position: a call among them must run as a regular call
+                    // so the comparison still sees its result (str does the
+                    // same).  Leaving tail set compiled an operand call as a
+                    // tail call, and the form returned the call's value
+                    // instead of the comparison's.
+                    let tail = state.tail;
+                    state.tail = false;
                     let mut max = 0;
                     for (i, v) in cdr.iter().enumerate() {
                         compile(env, state, *v, result + i + 1)?;
@@ -143,12 +151,16 @@ fn compile_special(
                         max as u16,
                         env.own_line(),
                     )?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().equal => {
                 if cdr.len() <= 1 {
                     return Err(VMError::new_compile("Requires at least two arguments. 2"));
                 } else {
+                    // Operands are not tail calls (see eq).
+                    let tail = state.tail;
+                    state.tail = false;
                     let mut max = 0;
                     for (i, v) in cdr.iter().enumerate() {
                         compile(env, state, *v, result + i + 1)?;
@@ -161,12 +173,16 @@ fn compile_special(
                         max as u16,
                         env.own_line(),
                     )?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().type_ => {
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 } else {
+                    // Operands are not tail calls (see eq).
+                    let tail = state.tail;
+                    state.tail = false;
                     compile(env, state, cdr[0], result + 1)?;
                     state.chunk.encode2(
                         TYPE,
@@ -174,16 +190,21 @@ fn compile_special(
                         (result + 1) as u16,
                         env.own_line(),
                     )?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().not => {
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 } else {
+                    // Operands are not tail calls (see eq).
+                    let tail = state.tail;
+                    state.tail = false;
                     compile(env, state, cdr[0], result + 1)?;
                     state
                         .chunk
                         .encode2(NOT, result as u16, (result + 1) as u16, env.own_line())?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().err => {
@@ -191,6 +212,9 @@ fn compile_special(
                 if len != 1 && len != 2 {
                     return Err(VMError::new_compile("Requires one or two arguments."));
                 } else {
+                    // Operands are not tail calls (see eq).
+                    let tail = state.tail;
+                    state.tail = false;
                     if len == 2 {
                         compile(env, state, cdr[0], result)?;
                         compile(env, state, cdr[1], result + 1)?;
@@ -202,6 +226,7 @@ fn compile_special(
                     state
                         .chunk
                         .encode2(ERR, result as u16, (result + 1) as u16, env.own_line())?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().and => {
