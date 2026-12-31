@@ -175,16 +175,34 @@ fn get_home_dir() -> Option<PathBuf> {
     }
 }
 
-pub fn load_test(env: &mut SloshVm) {
-    match env.with_scope(|env| load_internal(env, "test.slosh").map(|_| ())) {
-        Ok(()) => {}
-        Err(err) => eprintln!("ERROR: {err}"),
+/// Load one of the built in Lisp files, from Rust code that has no scope.  An error has its text
+/// only: nothing keeps an object for the caller.
+fn load_lisp(env: &mut SloshVm, name: &'static str) -> VMResult<()> {
+    env.with_scope(|env| match load_internal(env, name) {
+        Ok(_) => Ok(()),
+        Err(err) => Err(VMError::new(
+            err.key,
+            match err.obj {
+                slvm::VMErrorObj::Message(msg) => msg,
+                slvm::VMErrorObj::Object(val) => val.pretty_value(env),
+            },
+        )),
+    })
+}
+
+fn load_lisp_or_print(env: &mut SloshVm, name: &'static str) {
+    if let Err(err) = load_lisp(env, name) {
+        eprintln!("ERROR: {err}");
     }
+}
+
+pub fn load_test(env: &mut SloshVm) {
+    load_lisp_or_print(env, "test.slosh");
 }
 
 pub fn load_builtins_lisp(env: &mut SloshVm) -> VMResult<()> {
     for (name, _) in BUILTINS.iter() {
-        env.with_scope(|env| load_internal(env, name).map(|_| ()))?;
+        load_lisp(env, name)?;
     }
     Ok(())
 }
@@ -192,24 +210,18 @@ pub fn load_builtins_lisp(env: &mut SloshVm) -> VMResult<()> {
 pub fn load_builtins_lisp_less_sloshrc(env: &mut SloshVm) -> VMResult<()> {
     for (name, _) in BUILTINS.iter() {
         if SLSHRC_NAME != *name {
-            env.with_scope(|env| load_internal(env, name).map(|_| ()))?;
+            load_lisp(env, name)?;
         }
     }
     Ok(())
 }
 
 pub fn load_core(env: &mut SloshVm) {
-    match env.with_scope(|env| load_internal(env, CORE_LISP_NAME).map(|_| ())) {
-        Ok(()) => {}
-        Err(err) => eprintln!("ERROR: {err}"),
-    }
+    load_lisp_or_print(env, CORE_LISP_NAME);
 }
 
 pub fn load_color(env: &mut SloshVm) {
-    match env.with_scope(|env| load_internal(env, COLORS_LISP_NAME).map(|_| ())) {
-        Ok(()) => {}
-        Err(err) => eprintln!("ERROR: {err}"),
-    }
+    load_lisp_or_print(env, COLORS_LISP_NAME);
 }
 
 fn load_core_slosh() {
@@ -1526,6 +1538,9 @@ fn debug_if_interactive(env: &mut SloshVm) {
     let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
     if interactive && Sys::is_tty(STDIN_FILENO) {
         debug(env);
+    } else {
+        // The error left the VM as it was, for the debugger.
+        env.reset();
     }
 }
 
