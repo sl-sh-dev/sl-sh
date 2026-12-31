@@ -21,7 +21,7 @@ impl<'vm, ENV> CallStackIter<'vm, ENV> {
     pub fn new(vm: &'vm GVm<ENV>) -> Self {
         CallStackIter {
             vm,
-            current: vm.stack_top,
+            current: vm.stack.top(),
             last_current: 1,
         }
     }
@@ -69,8 +69,8 @@ impl<ENV> GVm<ENV> {
     }
 
     pub fn get_current_registers(&self) -> &[Value] {
-        let start = self.stack_top;
-        let end = self.stack_max;
+        let start = self.stack.top();
+        let end = self.stack.max();
         &self.stack_slice()[start..=end]
     }
 
@@ -79,7 +79,7 @@ impl<ENV> GVm<ENV> {
     }
 
     pub fn stack_max(&self) -> usize {
-        self.stack_max
+        self.stack.max()
     }
 
     pub fn get_interned(&self, i: Interned) -> &'static str {
@@ -444,7 +444,7 @@ impl<ENV> GVm<ENV> {
     }
 
     pub fn call_frame(&self) -> Option<&CallFrame> {
-        self.call_frame_idx(self.stack_top)
+        self.call_frame_idx(self.stack.top())
     }
 
     /// Make an error for the exec loop (like the new_ functions, this does not keep it).
@@ -455,7 +455,7 @@ impl<ENV> GVm<ENV> {
     }
 
     pub(super) fn call_frame_idx(&self, idx: usize) -> Option<&CallFrame> {
-        match self.stack(idx) {
+        match self.stack.get(idx) {
             Value::CallFrame(handle) => Some(self.get_callframe(handle)),
             _ => None,
         }
@@ -495,24 +495,11 @@ impl<ENV> GVm<ENV> {
             heap.mark(unwind.arg);
         }
         // ENV is not marked: what it holds must be Rooted.
-        // stack_max is the top register in use (at rest it holds the last result), so include it.
-        for i in 0..=self.stack_max {
-            heap.mark(self.stack(i));
+        // At rest register 0 holds the last result.
+        for val in &self.stack.slice()[0..=self.stack.max()] {
+            heap.mark(*val);
         }
-        // The registers above can still hold what a call left there, and be in use again when
-        // that call is resumed (or its caller): no stale handle may stay behind.
-        let unused = self.stack_max + 1..self.stack_high + 1;
-        if !unused.is_empty() {
-            if heap.is_stress() {
-                for r in unused.clone() {
-                    if let Value::Value(_) = self.stack(r) {
-                        panic!("Register {r} is unused and still has a closed over variable!");
-                    }
-                }
-            }
-            self.stack_slice_mut()[unused].fill(Value::Undefined);
-        }
-        self.stack_high = self.stack_max;
+        self.stack.check_unused(heap.is_stress());
         if let Some(this_fn) = self.this_fn {
             heap.mark(this_fn);
         }

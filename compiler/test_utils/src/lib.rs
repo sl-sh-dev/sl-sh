@@ -1,7 +1,7 @@
 use compile_state::state::{CompileState, SloshVm, SloshVmTrait};
 use sl_compiler::pass1::pass1;
 use sl_compiler::{ReadError, Reader, compile};
-use slvm::{RET, Value};
+use slvm::{HALT, RET, Value};
 use std::sync::Arc;
 
 /// Read text for a test.  Will convert multiple forms into a vector of Values.  (The caller has no
@@ -63,13 +63,15 @@ where
             pass1(env, &mut state, e).unwrap();
             compile(env, &mut state, e, 0).unwrap();
         }
-        state.chunk.encode0(RET, Some(1)).unwrap();
-        env.execute(Arc::new(state.chunk.clone())).unwrap();
+        state.chunk.encode0(HALT, Some(1)).unwrap();
+        // The error of the HALT leaves the registers as they are, a RET clears them.
+        let _ = env.execute(Arc::new(state.chunk.clone()));
     } else {
         pass1(env, &mut state, exp).unwrap();
         compile(env, &mut state, exp, 0).unwrap();
-        state.chunk.encode0(RET, Some(1)).unwrap();
-        env.execute(Arc::new(state.chunk.clone())).unwrap();
+        state.chunk.encode0(HALT, Some(1)).unwrap();
+        // The error of the HALT leaves the registers as they are, a RET clears them.
+        let _ = env.execute(Arc::new(state.chunk.clone()));
     }
 
     let mut reg_names = state.chunk.dbg_args.as_ref().map(|iargs| iargs.iter());

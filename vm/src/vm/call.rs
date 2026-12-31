@@ -18,12 +18,8 @@ impl<ENV> GVm<ENV> {
         let v = if num_args < (chunk.args + chunk.opt_args) {
             Value::Nil
         } else {
-            let rest_len = (num_args - (chunk.args + chunk.opt_args)) as usize + 1;
-            let mut r = vec![Value::Undefined; rest_len];
-            r.copy_from_slice(
-                &self.register_slice()[rest_reg as usize..(rest_reg as usize + rest_len)],
-            );
-            self.new_list_ro(r)
+            let rest = (rest_reg..=first_reg + num_args).map(|r| self.register(r as usize));
+            self.new_list_ro(rest.collect())
         };
         (rest_reg.into(), v)
     }
@@ -31,7 +27,7 @@ impl<ENV> GVm<ENV> {
     fn k_unshared_stack(&self, stack_top: usize, k: &Continuation) -> Option<(usize, &Vec<Value>)> {
         if !k.stack.is_empty() {
             if k.frame.stack_top >= stack_top {
-                if let Value::CallFrame(h) = self.stack(stack_top) {
+                if let Value::CallFrame(h) = self.stack.get(stack_top) {
                     let frame = self.heap().get_callframe(h);
                     if let Value::CallFrame(k_h) = k.stack[stack_top] {
                         let k_frame = self.heap().get_callframe(k_h);
@@ -42,7 +38,7 @@ impl<ENV> GVm<ENV> {
                         return Some((frame.next_defers(), &frame.defers));
                     }
                 }
-            } else if let Value::CallFrame(h) = self.stack(stack_top) {
+            } else if let Value::CallFrame(h) = self.stack.get(stack_top) {
                 let frame = self.heap().get_callframe(h);
                 // If the continuation and frame have the same id then don't use the frame defers
                 // (will lead to double deferring in some cases without this).
@@ -69,7 +65,7 @@ impl<ENV> GVm<ENV> {
         let mut stack_top = if let Some(k_stack_top) = self.k_stack_top {
             k_stack_top
         } else {
-            self.stack_top
+            self.stack.top()
         };
         while let Some((next_stack_top, defers)) = self.k_unshared_stack(stack_top, k) {
             if stack_top == next_stack_top {
@@ -105,7 +101,7 @@ impl<ENV> GVm<ENV> {
             chunk,
             ip: self.ip_ptr,
             current_ip: self.current_ip_ptr,
-            stack_top: self.stack_top,
+            stack_top: self.stack.top(),
             this_fn: self.this_fn,
             defers,
             k_stack_top,
@@ -117,9 +113,8 @@ impl<ENV> GVm<ENV> {
     }
 
     /// Go back to the code that made the current call and return its chunk, or None if Rust made it.
-    /// The caller must do make_registers.
     pub(super) fn pop_call_frame(&mut self) -> Option<Arc<Chunk>> {
-        self.lower_stack_max(self.stack_top);
+        self.stack.lower_max(self.stack.top());
         let frame = self.call_frame()?;
         let stack_top = frame.stack_top;
         let ip_ptr = frame.ip;
@@ -129,8 +124,9 @@ impl<ENV> GVm<ENV> {
         let k_stack_top = frame.k_stack_top;
         let chunk = frame.chunk.clone();
         self.copy_frame_defers(); // Do this BEFORE we change stack_top...
-        self.stack_top = stack_top;
-        self.stack_max = stack_top + chunk.input_regs + chunk.extra_regs;
+        self.stack.set_top(stack_top);
+        self.stack
+            .restore_max(stack_top + chunk.input_regs + chunk.extra_regs);
         self.ip_ptr = ip_ptr;
         self.current_ip_ptr = current_ip;
         self.this_fn = this_fn;
@@ -138,6 +134,15 @@ impl<ENV> GVm<ENV> {
         self.k_stack_top = k_stack_top;
         self.root_chunk(&chunk);
         Some(chunk)
+    }
+
+    /// Put the result of a call where its call frame was (a place on the stack).  That of a defer
+    /// goes nowhere: its frame is past the registers of the function.
+    #[inline]
+    pub(super) fn set_result(&mut self, frame: usize, res: Value) {
+        if frame <= self.stack.max() {
+            self.stack.set(frame, res);
+        }
     }
 
     /// The constants of the chunk that runs must be roots.  Its lambda (this_fn) holds them, but a
@@ -160,7 +165,7 @@ impl<ENV> GVm<ENV> {
         stack_max: usize,
         res: Value,
     ) -> Arc<Chunk> {
-        let res_reg = self.stack_top + first_reg as usize;
+        let res_reg = self.stack.top() + first_reg as usize;
         // A tail call goes back to the last call frame so SRET does not mess up the return of a
         // builtin or other special call.
         let caller = if tail_call {
@@ -169,9 +174,9 @@ impl<ENV> GVm<ENV> {
             None
         };
         if caller.is_none() {
-            self.lower_stack_max(stack_max);
+            self.stack.lower_max(stack_max);
         }
-        *self.stack_mut(res_reg) = res;
+        self.set_result(res_reg, res);
         caller.unwrap_or(chunk)
     }
 
@@ -179,14 +184,13 @@ impl<ENV> GVm<ENV> {
     #[inline]
     fn reserve_call(&mut self, l: &Chunk, first_reg: u16, tail_call: bool) -> VMResult<usize> {
         let top = if tail_call {
-            self.stack_top
+            self.stack.top()
         } else {
-            self.stack_top + first_reg as usize
+            self.stack.top() + first_reg as usize
         };
         let max = top + l.input_regs + l.extra_regs;
-        self.reserve_stack(max)?;
         // Setting up the call allocates: count its registers in from the start.
-        self.stack_max = self.stack_max.max(max);
+        self.stack.raise_max(max)?;
         Ok(max)
     }
 
@@ -207,23 +211,22 @@ impl<ENV> GVm<ENV> {
         }
         // The arguments can be past the registers of the caller (call/cc and the error handler do
         // that): count them in, so they stay alive and nothing a builtin calls overwrites them.
-        let stack_max = self.stack_max;
-        let args_max = self.stack_top + first_reg as usize + num_args as usize;
-        if args_max > stack_max {
-            self.reserve_stack(args_max)
-                .map_err(|e| (e, chunk.clone()))?;
-            self.stack_max = args_max;
-        }
+        let stack_max = self.stack.max();
+        let first = self.stack.top() + first_reg as usize;
+        self.stack
+            .raise_max(first + num_args as usize)
+            .map_err(|e| (e, chunk.clone()))?;
         let result = match lambda {
             Value::Builtin(f_idx) => {
-                let last_reg = (first_reg + num_args + 1) as usize;
-                let f = &self.builtins[f_idx as usize];
-                let regs = self.register_slice();
+                let func = self.builtins[f_idx as usize].func;
+                // SAFETY: a builtin only gets the public functions of the VM.  Those write registers
+                // only to run Lisp, which has its own, above max.
+                let args = unsafe { self.stack.args(first + 1, num_args as usize) };
                 let scope = self.begin_scope();
                 self.last_call_id += 1;
                 self.call_id = self.last_call_id;
 
-                let res = (f.func)(self, &regs[(first_reg + 1) as usize..last_reg]).map_err(|e| {
+                let res = func(self, args).map_err(|e| {
                     // The error comes from code the builtin called: put the builtin on the
                     // stack, for the debugger.  (Not for a tail call, the frame would replace that
                     // of the function that makes the call and point to itself.)
@@ -234,8 +237,8 @@ impl<ENV> GVm<ENV> {
                         // Only the Rust error holds a Lisp error's object.
                         self.keep_held(&e);
                         let call_frame = self.new_call_frame(frame);
-                        mov_register!(self, first_reg as usize, call_frame);
-                        self.stack_top += first_reg as usize;
+                        self.mov_register(first_reg as usize, call_frame);
+                        self.stack.set_top(self.stack.top() + first_reg as usize);
                     }
                     (e, chunk.clone())
                 });
@@ -257,23 +260,22 @@ impl<ENV> GVm<ENV> {
                     self.keep(lambda);
                     let (rest_reg, h) = self.setup_rest(&l, first_reg, num_args);
                     self.end_scope(scope);
-                    *self.stack_mut(self.stack_top + rest_reg) = h;
+                    self.stack.set(self.stack.top() + rest_reg, h);
                 }
                 if !tail_call {
                     let frame = self.make_call_frame(chunk, lambda, true);
                     let aframe = self.new_call_frame(frame);
-                    mov_register!(self, first_reg as usize, aframe);
-                    self.stack_top += first_reg as usize;
+                    self.mov_register(first_reg as usize, aframe);
+                    self.stack.set_top(first);
                 }
                 // For a tail call: there are registers of the function this replaces above max.
-                self.lower_stack_max(max);
+                self.stack.lower_max(max);
                 self.this_fn = Some(lambda);
                 self.ip_ptr = get_code!(l);
-                self.clear_opts(&l, first_reg, num_args);
+                self.clear_opts(&l, num_args);
                 Ok(l)
             }
             Value::Closure(handle) => {
-                let stack_top = self.stack_top;
                 let (l, _) = self.heap().get_closure(handle);
                 check_num_args(&l, num_args).map_err(|e| (e, chunk.clone()))?;
                 let max = self
@@ -284,7 +286,7 @@ impl<ENV> GVm<ENV> {
                     self.keep(lambda);
                     let (rest_reg, h) = self.setup_rest(&l, first_reg, num_args);
                     self.end_scope(scope);
-                    *self.stack_mut(self.stack_top + rest_reg) = h;
+                    self.stack.set(self.stack.top() + rest_reg, h);
                     rest_reg + 1
                 } else {
                     (first_reg + l.args + l.opt_args + 1) as usize
@@ -294,7 +296,8 @@ impl<ENV> GVm<ENV> {
                 let heap = self.heap.take().expect("VM must have a Heap!");
                 let caps = heap.get_closure_captures(handle);
                 for (i, c) in caps.iter().enumerate() {
-                    *self.stack_mut(self.stack_top + cap_first + i) = Value::Value(*c);
+                    self.stack
+                        .set(self.stack.top() + cap_first + i, Value::Value(*c));
                 }
                 // Put the heap back, if this doesn't happen will panic on next access attempt.
                 self.heap = Some(heap);
@@ -302,16 +305,16 @@ impl<ENV> GVm<ENV> {
                 if !tail_call {
                     let frame = self.make_call_frame(chunk, lambda, true);
                     let aframe = self.new_call_frame(frame);
-                    *self.stack_mut(stack_top + first_reg as usize) = aframe;
-                    self.stack_top += first_reg as usize;
+                    self.stack.set(first, aframe);
+                    self.stack.set_top(first);
                 } else {
                     assert_eq!(first_reg, 0);
                 }
                 // For a tail call: there are registers of the function this replaces above max.
-                self.lower_stack_max(max);
+                self.stack.lower_max(max);
                 self.this_fn = Some(lambda);
                 self.ip_ptr = get_code!(l);
-                self.clear_opts(&l, first_reg, num_args);
+                self.clear_opts(&l, num_args);
                 Ok(l)
             }
             Value::Continuation(handle) => {
@@ -397,14 +400,15 @@ impl<ENV> GVm<ENV> {
                     self.defers.resize(k.frame.defers.len(), Value::Undefined);
                     self.defers.copy_from_slice(&k.frame.defers[..]);
 
-                    self.stack_high = self.stack_high.max(k.stack.len());
-                    self.stack_slice_mut()[..k.stack.len()].copy_from_slice(&k.stack[..]);
-                    *self.stack_mut(k.arg_reg) = arg;
-                    self.stack_top = k.frame.stack_top;
+                    self.stack
+                        .raise_max(k.stack.len() - 1)
+                        .expect("it was in use");
+                    self.stack.copy_in(0, &k.stack);
+                    self.stack.set(k.arg_reg, arg);
+                    self.stack.set_top(k.frame.stack_top);
                     let stack_max =
-                        self.stack_top + k.frame.chunk.input_regs + k.frame.chunk.extra_regs;
-                    self.stack_max = self.stack_max.max(stack_max);
-                    self.lower_stack_max(stack_max);
+                        self.stack.top() + k.frame.chunk.input_regs + k.frame.chunk.extra_regs;
+                    self.stack.lower_max(stack_max);
                     self.ip_ptr = k.frame.ip;
                     self.current_ip_ptr = k.frame.current_ip;
                     self.this_fn = k.frame.this_fn;
@@ -424,7 +428,7 @@ impl<ENV> GVm<ENV> {
 
     /// Clear out the unused optional regs.
     /// Will clear working set to avoid writing to globals or closures by accident.
-    fn clear_opts(&mut self, l: &Chunk, first_reg: u16, num_args: u16) {
+    fn clear_opts(&mut self, l: &Chunk, num_args: u16) {
         // First clear any optional arguments.
         let end_arg = if l.rest {
             // Do not clear the rest arg.
@@ -432,18 +436,12 @@ impl<ENV> GVm<ENV> {
         } else {
             l.args + l.opt_args
         };
-        if num_args < end_arg {
-            for r in num_args..end_arg {
-                mov_register!(
-                    self,
-                    first_reg as usize + (r + 1) as usize,
-                    Value::Undefined
-                );
-            }
+        for r in num_args..end_arg {
+            self.mov_register(r as usize + 1, Value::Undefined);
         }
         // Clear extra regs so things like closures or globals don't get changed by mistake.
         for r in l.input_regs.max(1)..=l.input_regs + l.extra_regs {
-            mov_register!(self, first_reg as usize + r, Value::Undefined);
+            self.mov_register(r, Value::Undefined);
         }
     }
 }

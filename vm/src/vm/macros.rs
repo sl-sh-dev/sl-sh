@@ -167,7 +167,7 @@ macro_rules! compare_numeric_eq {
         } else {
             $crate::Value::False
         };
-        *$vm.register_mut(dest as usize) = val;
+        $vm.mov_register(dest as usize, val);
     }};
 }
 
@@ -206,7 +206,7 @@ macro_rules! compare_numeric {
         } else {
             $crate::Value::False
         };
-        *$vm.register_mut(dest as usize) = val;
+        $vm.mov_register(dest as usize, val);
     }};
 }
 
@@ -246,29 +246,40 @@ macro_rules! binary_math {
         let op2 = $vm.register(op2 as usize);
         match (op1, op2) {
             ($crate::Value::Float(op1_f), $crate::Value::Float(op2_f)) => {
-                *$vm.register_mut(dest as usize) =
-                    $bin_fn(f64::from(op1_f), f64::from(op2_f)).into();
+                $vm.mov_register(
+                    dest as usize,
+                    $bin_fn(f64::from(op1_f), f64::from(op2_f)).into(),
+                );
             }
             ($crate::Value::Float(op1_f), _) => {
-                *$vm.register_mut(dest as usize) = $bin_fn(
-                    f64::from(op1_f),
-                    get_primitive_float!($vm, op2).map_err(|e| (e, $chunk.clone()))?,
-                )
-                .into();
+                $vm.mov_register(
+                    dest as usize,
+                    $bin_fn(
+                        f64::from(op1_f),
+                        get_primitive_float!($vm, op2).map_err(|e| (e, $chunk.clone()))?,
+                    )
+                    .into(),
+                );
             }
             (_, $crate::Value::Float(op2_f)) => {
-                *$vm.register_mut(dest as usize) = $bin_fn(
-                    get_primitive_float!($vm, op1).map_err(|e| (e, $chunk.clone()))?,
-                    f64::from(op2_f),
-                )
-                .into();
+                $vm.mov_register(
+                    dest as usize,
+                    $bin_fn(
+                        get_primitive_float!($vm, op1).map_err(|e| (e, $chunk.clone()))?,
+                        f64::from(op2_f),
+                    )
+                    .into(),
+                );
             }
             (_, _) => {
-                *$vm.register_mut(dest as usize) = $bin_fn(
-                    get_primitive_int!($vm, op1).map_err(|e| (e, $chunk.clone()))?,
-                    get_primitive_int!($vm, op2).map_err(|e| (e, $chunk.clone()))?,
-                )
-                .into();
+                $vm.mov_register(
+                    dest as usize,
+                    $bin_fn(
+                        get_primitive_int!($vm, op1).map_err(|e| (e, $chunk.clone()))?,
+                        get_primitive_int!($vm, op2).map_err(|e| (e, $chunk.clone()))?,
+                    )
+                    .into(),
+                );
             }
         }
     }};
@@ -286,7 +297,7 @@ macro_rules! div_math {
                 if op2 == 0.0 {
                     return Err(($crate::VMError::new_vm("Divide by zero error."), $chunk));
                 }
-                *$vm.register_mut(dest as usize) = (op1 / op2).into();
+                $vm.mov_register(dest as usize, (op1 / op2).into());
             }
             ($crate::Value::Float(op1_f), _) => {
                 let op1 = f64::from(op1_f);
@@ -294,7 +305,7 @@ macro_rules! div_math {
                 if op2 == 0.0 {
                     return Err(($crate::VMError::new_vm("Divide by zero error."), $chunk));
                 }
-                *$vm.register_mut(dest as usize) = (op1 / op2).into();
+                $vm.mov_register(dest as usize, (op1 / op2).into());
             }
             (_, $crate::Value::Float(op2_f)) => {
                 let op1 = get_primitive_float!($vm, op1).map_err(|e| (e, $chunk.clone()))? as f64;
@@ -302,7 +313,7 @@ macro_rules! div_math {
                 if op2 == 0.0 {
                     return Err(($crate::VMError::new_vm("Divide by zero error."), $chunk));
                 }
-                *$vm.register_mut(dest as usize) = (op1 / op2).into();
+                $vm.mov_register(dest as usize, (op1 / op2).into());
             }
             (_, _) => {
                 let op1 = get_primitive_int!($vm, op1).map_err(|e| (e, $chunk.clone()))?;
@@ -311,30 +322,8 @@ macro_rules! div_math {
                     return Err(($crate::VMError::new_vm("Divide by zero error."), $chunk));
                 }
                 let val = op1 / op2;
-                *$vm.register_mut(dest as usize) = val.into();
+                $vm.mov_register(dest as usize, val.into());
             }
         }
-    }};
-}
-
-#[macro_export]
-macro_rules! set_register {
-    ($vm:expr, $idx:expr, $val:expr) => {{
-        match (&$vm.register($idx as usize), $val) {
-            ($crate::Value::Value(_), $crate::Value::Value(_)) => {
-                panic!("Do not set recursive Values...")
-            }
-            ($crate::Value::Value(handle), _) => {
-                *($vm.heap_mut().get_value_mut(*handle)) = $val;
-            }
-            _ => *$vm.register_mut($idx) = $val,
-        }
-    }};
-}
-
-#[macro_export]
-macro_rules! mov_register {
-    ($vm:expr, $idx:expr, $val:expr) => {{
-        *$vm.register_mut($idx) = $val;
     }};
 }

@@ -6,7 +6,7 @@ use sl_compiler::load_eval;
 use slosh_lib::new_slosh_vm_with_builtins;
 
 use slvm::{
-    ADD, CONST, Chunk, DIV, GET, INC, JMPLT, MUL, RET, SETCOL, VECMKD, VMResult, Value, Vm,
+    ADD, CONST, Chunk, DIV, GET, INC, JMPLT, MUL, SETCOL, SRET, VECMKD, VMResult, Value, Vm,
 };
 use std::sync::Arc;
 
@@ -170,13 +170,13 @@ pub fn eval_pol(n: i32, x: f32, expected: f32) -> VMResult<()> {
     chunk.encode2(INC, 6, 1, Some(line))?;
     chunk.encode3(JMPLT, 6, 1, jmp0_idx as u16, Some(line))?;
 
-    chunk.encode0(RET, Some(line))?;
+    chunk.encode1(SRET, 5, Some(line))?;
+    chunk.extra_regs = 103;
     //chunk.disassemble_chunk(&vm)?;
     //assert!(false);
 
     let chunk = Arc::new(chunk);
-    vm.execute(chunk)?;
-    let result = vm.stack(5).get_float(&vm)?;
+    let result = vm.execute(chunk)?.get_float(&vm)?;
 
     // NOTE: converting the result to f32 because the f64 expects more precision than our F56 can provide.
     assert_eq!(result as f32, expected);

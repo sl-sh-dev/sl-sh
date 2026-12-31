@@ -1284,6 +1284,12 @@ impl CompileState {
         self.symbols.borrow().regs_count()
     }
 
+    /// Count register reg in: call this for every register the chunk uses, except those compile is
+    /// given.  The VM (and its garbage collector) does not know of others.
+    pub fn use_reg(&mut self, reg: usize) {
+        self.max_regs = self.max_regs.max(reg);
+    }
+
     pub fn get_symbol(&self, sym: Interned) -> Option<usize> {
         self.symbols.borrow().data.borrow().syms.get(&sym).copied()
     }

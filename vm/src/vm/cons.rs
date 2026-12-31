@@ -1,10 +1,10 @@
-use crate::{GVm, VMError, VMResult, Value, decode_u16, decode2, decode3, set_register};
+use crate::{GVm, VMError, VMResult, Value, decode_u16, decode2, decode3};
 
 impl<ENV> GVm<ENV> {
     pub(super) fn list(&mut self, wide: bool) -> VMResult<()> {
         let (dest, start, end) = decode3!(self.ip_ptr, wide);
         if end < start {
-            set_register!(self, dest as usize, Value::Nil);
+            self.set_register(dest as usize, Value::Nil);
         } else {
             let mut last_cdr = Value::Nil;
             for i in (start..=end).rev() {
@@ -12,7 +12,7 @@ impl<ENV> GVm<ENV> {
                 let cdr = last_cdr;
                 last_cdr = self.new_pair(car, cdr);
             }
-            set_register!(self, dest as usize, last_cdr);
+            self.set_register(dest as usize, last_cdr);
         }
         Ok(())
     }
@@ -20,7 +20,7 @@ impl<ENV> GVm<ENV> {
     pub(super) fn append(&mut self, wide: bool) -> VMResult<()> {
         let (dest, start, end) = decode3!(self.ip_ptr, wide);
         if end < start {
-            set_register!(self, dest as usize, Value::Nil);
+            self.set_register(dest as usize, Value::Nil);
         } else {
             let mut last_cdr = Value::Nil;
             let mut head = Value::Nil;
@@ -111,7 +111,7 @@ impl<ENV> GVm<ENV> {
                     }
                 }
             }
-            set_register!(self, dest as usize, head);
+            self.set_register(dest as usize, head);
         }
         Ok(())
     }

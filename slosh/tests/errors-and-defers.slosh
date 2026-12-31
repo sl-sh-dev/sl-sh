@@ -92,3 +92,11 @@
 (defn defer-k2 () (do (defer (note :b)) (defer-k) 1))
 (assert-equal :boom (car (get-error (defer-k2))))
 (assert-equal [:in :a :b] (logged))
+
+; A defer in a let runs in the middle of its function.  Its call frame must not stay
+; behind: a builtin that called Lisp after that returned into it, forever.
+(defn let-defer ()
+  (let (x 1) (do (defer (note :let)) (note x)))
+  (note (str-map "ab" (fn (c) (str c "!")))))
+(let-defer)
+(assert-equal [1 :let "a!b!"] (logged))

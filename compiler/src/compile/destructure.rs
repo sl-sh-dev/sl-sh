@@ -399,6 +399,7 @@ impl DestructState {
                 env.own_line(),
             )?;
             mkconst(env, state, kw, *free_reg)?;
+            state.use_reg(*free_reg + 1);
             mkconst(env, state, err_str, *free_reg + 1)?;
             state.chunk.encode2(
                 ERR,
@@ -412,9 +413,7 @@ impl DestructState {
         }
         self.destructures.clear();
         self.all_optionals.clear();
-        if state.max_regs < *free_reg {
-            state.max_regs = *free_reg;
-        }
+        state.use_reg(*free_reg);
         Ok(())
     }
 }

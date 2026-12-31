@@ -94,6 +94,7 @@ fn main() -> Result<(), VMError> {
     //chunk.encode_jump_offset(-57)?;
 
     chunk.encode1(SRET, 5, None)?;
+    chunk.extra_regs = 103;
 
     let chunk = Arc::new(chunk);
     match vm.execute(chunk.clone()) {

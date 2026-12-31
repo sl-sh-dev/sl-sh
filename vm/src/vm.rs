@@ -1,5 +1,3 @@
-use std::alloc;
-use std::alloc::Layout;
 use std::sync::Arc;
 
 use crate::{
@@ -16,15 +14,11 @@ mod call_collection;
 mod exec_loop;
 mod rooted;
 mod scope;
+mod stack;
 pub use rooted::Rooted;
 pub use scope::{Held, Scope};
-
-/// Size (in elements/Values) of the stack.
-pub const STACK_CAP: usize = 64 * 1024;
-
-/// The top register of a call must stay below this: a few registers past it are written too (the
-/// frame of a defer and the argument of call/cc).
-const STACK_LIMIT: usize = STACK_CAP - 16;
+pub use stack::STACK_CAP;
+use stack::Stack;
 
 /// How much of the native stack nested runs may use (see begin_nested).  A thread has 8 MB, and
 /// what the last run calls needs some of that.
@@ -70,20 +64,14 @@ struct Unwind {
 pub struct GVm<ENV> {
     interner: Interner,
     heap: Option<Heap>,
-    //stack: [Value; STACK_CAP],
-    stack: *mut Value,
-    registers: *mut Value,
+    stack: Stack,
     globals: Globals,
     builtins: Vec<CallFunc<ENV>>,
     this_fn: Option<Value>,
     on_error: Option<Value>,
 
     err_frame: Option<CallFrame>,
-    stack_top: usize,
     k_stack_top: Option<usize>, // Used for continuation/defer interaction.
-    stack_max: usize,
-    /// No register above this was written since the last collection, see mark_roots.
-    stack_high: usize,
     ip_ptr: *const u8,
     current_ip_ptr: *const u8,
     callframe_id: usize,
@@ -121,32 +109,16 @@ impl GVm<()> {
 impl<ENV> GVm<ENV> {
     pub fn new_with_env(env: ENV) -> Self {
         let globals = Globals::new();
-        let stack_layout =
-            Layout::array::<Value>(STACK_CAP).expect("Failed to get memory layout for stack!");
-        let stack = unsafe { alloc::alloc(stack_layout) } as *mut Value;
-        if stack.is_null() {
-            // Out of memory...
-            panic!("Unable to allocate a stack!");
-        }
-        // Initialize the stack else it will contain garbage.
-        for i in 0..STACK_CAP {
-            let val = unsafe { stack.add(i).as_mut().expect("cant be null!") };
-            *val = Value::Undefined;
-        }
         Self {
             interner: Interner::with_capacity(8192),
             heap: Some(Heap::new()),
-            stack, //: [Value::Undefined; STACK_CAP],
-            registers: stack,
+            stack: Stack::new(),
             globals,
             builtins: Vec::new(),
             this_fn: None,
             on_error: None,
             err_frame: None,
-            stack_top: 0,
             k_stack_top: None,
-            stack_max: 0,
-            stack_high: 0,
             ip_ptr: DEAD_CODE.as_ptr(),
             current_ip_ptr: DEAD_CODE.as_ptr(),
             callframe_id: 0,
@@ -166,35 +138,44 @@ impl<ENV> GVm<ENV> {
         self.this_fn
     }
 
+    /// The register at idx, counted from the bottom of the stack.
     pub fn stack(&self, idx: usize) -> Value {
-        unsafe { *self.stack.add(idx) }
+        self.stack.slice()[idx]
     }
 
-    pub fn stack_mut(&mut self, idx: usize) -> &mut Value {
-        unsafe { self.stack.add(idx).as_mut().expect("cant be null!") }
-    }
-
+    /// All of the stack, also what is not in use.
     pub fn stack_slice(&self) -> &[Value] {
-        unsafe { std::slice::from_raw_parts(self.stack, STACK_CAP) }
-    }
-
-    pub fn stack_slice_mut(&mut self) -> &mut [Value] {
-        unsafe { std::slice::from_raw_parts_mut(self.stack, STACK_CAP) }
+        self.stack.slice()
     }
 
     /// Return the register for idx.
-    pub fn register(&self, idx: usize) -> Value {
-        unsafe { *self.registers.add(idx).as_mut().expect("cant be null!") }
+    #[inline]
+    pub(crate) fn register(&self, idx: usize) -> Value {
+        self.stack.register(idx)
     }
 
-    pub fn register_slice<'b>(&self) -> &'b [Value] {
-        unsafe {
-            std::slice::from_raw_parts(self.stack.add(self.stack_top), STACK_CAP - self.stack_top)
+    /// Set the register for idx.
+    #[inline]
+    pub(crate) fn mov_register(&mut self, idx: usize, val: Value) {
+        self.stack.set_register(idx, val);
+    }
+
+    /// Set the variable in the register for idx: if it is stored on the heap (closed over) set it
+    /// there.
+    #[inline]
+    pub(crate) fn set_register(&mut self, idx: usize, val: Value) {
+        if let Value::Value(handle) = self.register(idx) {
+            if let Value::Value(_) = val {
+                panic!("Do not set recursive Values...")
+            }
+            *self.heap_mut().get_value_mut(handle) = val;
+        } else {
+            self.mov_register(idx, val);
         }
     }
 
     /// Return the int representation of register idx or error if not an integral type.
-    pub fn register_int(&self, idx: usize) -> VMResult<i64> {
+    pub(crate) fn register_int(&self, idx: usize) -> VMResult<i64> {
         let reg = self.register(idx);
         match reg {
             Value::Byte(b) => Ok(b as i64),
@@ -207,16 +188,12 @@ impl<ENV> GVm<ENV> {
     }
 
     /// Return the current register for idx, if it is stored on heap then dereference it first.
-    pub fn register_unref(&self, idx: usize) -> Value {
+    pub(crate) fn register_unref(&self, idx: usize) -> Value {
         let reg = self.register(idx);
         match reg {
             Value::Value(handle) => self.heap().get_value(handle),
             _ => reg,
         }
-    }
-
-    pub fn register_mut<'b>(&self, idx: usize) -> &'b mut Value {
-        unsafe { self.registers.add(idx).as_mut().expect("cant be null!") }
     }
 
     pub fn env(&self) -> &ENV {
@@ -233,13 +210,6 @@ impl<ENV> GVm<ENV> {
 
     fn heap_mut(&mut self) -> &mut Heap {
         self.heap.as_mut().expect("VM must have a Heap!")
-    }
-
-    /// Set the internal registers pointer, do this when the registers start position changes.
-    fn make_registers(&mut self) {
-        unsafe {
-            self.registers = self.stack.add(self.stack_top);
-        }
     }
 
     fn mk_str(&mut self, reg1: u16, reg2: u16) -> VMResult<Value> {
@@ -474,15 +444,13 @@ impl<ENV> GVm<ENV> {
     }
 
     /// Start running chunk with its registers at stack_top (above those in use): save the state in
-    /// nested, for end_nested to restore.
+    /// nested, for end_nested to restore.  Registers for nparams arguments are in use too.
     fn begin_nested(
         &mut self,
         chunk: Arc<Chunk>,
         stack_top: usize,
         nparams: usize,
     ) -> VMResult<()> {
-        let stack_max = stack_top + chunk.input_regs + chunk.extra_regs;
-        self.reserve_stack(stack_max.max(stack_top + nparams))?;
         // A builtin that calls Lisp that calls a builtin... goes down the native stack too.
         let marker = 0_u8;
         let native_stack = std::hint::black_box(&marker) as *const u8 as usize;
@@ -492,11 +460,14 @@ impl<ENV> GVm<ENV> {
         } else if self.native_stack.abs_diff(native_stack) > NATIVE_STACK_LIMIT {
             return Err(VMError::new_vm("Stack overflow, the calls are too deep."));
         }
+        let nregs = chunk.input_regs + chunk.extra_regs;
+        let stack_max = self.stack.max();
+        self.stack.raise_max(stack_top + nregs.max(nparams))?;
         self.nested.push(Nested {
             call_id: self.call_id,
             chunk,
-            stack_top: self.stack_top,
-            stack_max: self.stack_max,
+            stack_top: self.stack.top(),
+            stack_max,
             ip: self.ip_ptr,
             current_ip: self.current_ip_ptr,
             this_fn: self.this_fn.take(),
@@ -504,16 +475,14 @@ impl<ENV> GVm<ENV> {
             defers: std::mem::take(&mut self.defers),
             k_stack_top: self.k_stack_top.take(),
         });
-        self.stack_top = stack_top;
-        self.stack_max = stack_max;
-        self.make_registers();
+        self.stack.set_top(stack_top);
         Ok(())
     }
 
     fn end_nested(&mut self) {
         let state = self.nested.pop().expect("begin_nested was called");
-        self.stack_top = state.stack_top;
-        self.lower_stack_max(state.stack_max);
+        self.stack.set_top(state.stack_top);
+        self.stack.lower_max(state.stack_max);
         self.ip_ptr = state.ip;
         self.current_ip_ptr = state.current_ip;
         self.this_fn = state.this_fn;
@@ -521,30 +490,6 @@ impl<ENV> GVm<ENV> {
         self.defers = state.defers;
         self.k_stack_top = state.k_stack_top;
         self.call_id = state.call_id;
-        self.make_registers();
-    }
-
-    /// Lower stack_max to max and clear the registers above it.  A closed over variable (a
-    /// Value::Value) left in one would be written through by the next function to use the register,
-    /// so every way to leave a function does this (mark_roots checks it, see set_gc_stress).
-    #[inline]
-    fn lower_stack_max(&mut self, max: usize) {
-        for r in max + 1..=self.stack_max {
-            *self.stack_mut(r) = Value::Undefined;
-        }
-        self.stack_max = max;
-    }
-
-    /// Call before using registers up to stack_max (an index into the stack).
-    #[inline]
-    fn reserve_stack(&mut self, stack_max: usize) -> VMResult<()> {
-        if stack_max > self.stack_high {
-            if stack_max >= STACK_LIMIT {
-                return Err(VMError::new_vm("Stack overflow, the calls are too deep."));
-            }
-            self.stack_high = stack_max;
-        }
-        Ok(())
     }
 
     pub fn do_call(
@@ -553,14 +498,10 @@ impl<ENV> GVm<ENV> {
         params: &[Value],
         caps: Option<&[Handle]>,
     ) -> VMResult<Value> {
-        self.begin_nested(chunk.clone(), self.stack_max + 1, params.len())?;
-        // We don't have a call frame, this will cause RET/SRET to return control back when called.
-        *self.stack_mut(self.stack_top) = Value::Undefined;
-        let first = self.stack_top + 1;
-        self.stack_slice_mut()[first..first + params.len()].copy_from_slice(params);
-        for i in first + params.len()..=self.stack_max {
-            *self.stack_mut(i) = Value::Undefined;
-        }
+        // We don't have a call frame (the register for it is Undefined), this will cause RET/SRET to
+        // return control back when called.
+        self.begin_nested(chunk.clone(), self.stack.max() + 1, params.len())?;
+        self.stack.copy_in(self.stack.top() + 1, params);
         let caps = caps.unwrap_or_default();
         let rest = if chunk.rest {
             // The captures go in after this (they may use the registers of the rest arguments).
@@ -577,15 +518,15 @@ impl<ENV> GVm<ENV> {
         if !caps.is_empty() {
             let cap_first = (chunk.args + chunk.opt_args + 1) as usize;
             for (i, c) in caps.iter().enumerate() {
-                mov_register!(self, cap_first + i, Value::Value(*c));
+                self.mov_register(cap_first + i, Value::Value(*c));
             }
         }
         if let Some((rest_reg, h)) = rest {
-            mov_register!(self, rest_reg, h);
+            self.mov_register(rest_reg, h);
         }
         let res = self
             .execute2(chunk, false)
-            .map(|_| self.stack(self.stack_top));
+            .map(|_| self.stack.get(self.stack.top()));
         self.end_nested();
         self.keep_held(res)
     }
@@ -595,11 +536,10 @@ impl<ENV> GVm<ENV> {
     pub fn call_value(&mut self, callable: Value, args: &[Value]) -> VMResult<Value> {
         // The code that makes the call: only its registers are used.
         let caller = Arc::new(Chunk::new("call_value", 1));
-        self.begin_nested(caller.clone(), self.stack_max + 1, args.len())?;
-        // We don't have a call frame, this will cause RET/SRET to return control back when called.
-        *self.stack_mut(self.stack_top) = Value::Undefined;
-        let first = self.stack_top + 1;
-        self.stack_slice_mut()[first..first + args.len()].copy_from_slice(args);
+        // We don't have a call frame (the register for it is Undefined), this will cause RET/SRET to
+        // return control back when called.
+        self.begin_nested(caller.clone(), self.stack.max() + 1, args.len())?;
+        self.stack.copy_in(self.stack.top() + 1, args);
         self.keep(callable);
         // A tail call from the bottom: a builtin leaves its result in the first register.
         let res = match self.make_call(callable, caller, 0, args.len() as u16, true) {
@@ -608,7 +548,7 @@ impl<ENV> GVm<ENV> {
             Ok(_) => Ok(()),
             Err((err, _)) => Err(err),
         }
-        .map(|_| self.stack(self.stack_top));
+        .map(|_| self.stack.get(self.stack.top()));
         self.end_nested();
         self.keep_held(res)
     }
@@ -616,16 +556,12 @@ impl<ENV> GVm<ENV> {
     /// Run a chunk that is not a function.  See call_value to call one.
     pub fn execute(&mut self, chunk: Arc<Chunk>) -> VMResult<Value> {
         // At the bottom of the stack there is no register to keep.
-        let bottom = self.nested.is_empty() && self.stack_max == 0;
-        let stack_top = if bottom { 0 } else { self.stack_max + 1 };
+        let bottom = self.nested.is_empty() && self.stack.max() == 0;
+        let stack_top = if bottom { 0 } else { self.stack.max() + 1 };
         self.begin_nested(chunk.clone(), stack_top, 0)?;
-        if !bottom {
-            // No call frame, as in do_call.
-            *self.stack_mut(stack_top) = Value::Undefined;
-        }
         let res = self
             .execute2(chunk, false)
-            .map(|_| self.stack(self.stack_top));
+            .map(|_| self.stack.get(self.stack.top()));
         if res.is_err() && self.nested.len() == 1 {
             // Return on error without resetting the VM.
             // This is to allow debugging a live image/vm.
@@ -642,8 +578,8 @@ impl<ENV> GVm<ENV> {
         self.this_fn = None;
         self.on_error = None;
         self.err_frame = None;
-        self.stack_top = 0;
-        self.lower_stack_max(0);
+        self.stack.set_top(0);
+        self.stack.lower_max(0);
         self.ip_ptr = DEAD_CODE.as_ptr();
         self.current_ip_ptr = DEAD_CODE.as_ptr();
         self.unwind = None;
@@ -681,7 +617,7 @@ impl<ENV> GVm<ENV> {
                     self.err_frame = Some(CallFrame {
                         id: 0,
                         chunk: err_chunk.clone(),
-                        stack_top: self.stack_top,
+                        stack_top: self.stack.top(),
                         ip: self.ip_ptr,
                         current_ip: self.current_ip_ptr,
                         this_fn: self.this_fn,
@@ -750,16 +686,15 @@ impl<ENV> GVm<ENV> {
             }
             if let Some(stack_top) = self.k_stack_top.take() {
                 // A continuation was running the defers: the functions above this had theirs.
-                self.stack_top = stack_top;
+                self.stack.set_top(stack_top);
             }
-            let frame = self.stack_top;
+            let frame = self.stack.top();
             if self.pop_call_frame().is_none() {
                 return Ok(());
             }
-            self.make_registers();
-            // As a result would do.  It can be where the caller's own frame is looked for (the call
-            // of a form that is executed is in its register 0).
-            *self.stack_mut(frame) = Value::Undefined;
+            // It can be where the caller's own frame is looked for (the call of a form that is
+            // executed is in its register 0).
+            self.set_result(frame, Value::Undefined);
         }
     }
 
@@ -779,9 +714,9 @@ impl<ENV> GVm<ENV> {
         let chunk = Arc::new(chunk);
         self.this_fn = None;
         self.root_chunk(&chunk);
-        self.lower_stack_max(self.stack_top);
-        self.stack_max = self.stack_top + chunk.input_regs + chunk.extra_regs;
-        self.reserve_stack(self.stack_max)?;
+        self.stack.lower_max(self.stack.top());
+        self.stack
+            .raise_max(self.stack.top() + chunk.input_regs + chunk.extra_regs)?;
         Ok(chunk)
     }
 }
@@ -807,6 +742,27 @@ mod tests {
         }
     }
 
+    /// Set a register, counted from the bottom of the stack.
+    fn set(vm: &mut Vm, idx: usize, val: Value) {
+        vm.stack.raise_max(idx).unwrap();
+        vm.stack.set(idx, val);
+    }
+
+    /// Run a chunk but do not leave it, so the registers it used can be looked at.  They do not
+    /// have to be counted in extra_regs.
+    fn run(vm: &mut Vm, chunk: Arc<Chunk>) -> VMResult<()> {
+        let mut chunk = Chunk::clone(&chunk);
+        assert_eq!(chunk.code.pop(), Some(RET));
+        chunk.encode0(HALT, Some(1))?;
+        chunk.extra_regs = 600;
+        vm.stack.raise_max(chunk.extra_regs)?;
+        vm.ip_ptr = chunk.code.as_ptr();
+        match vm.exec_loop(Arc::new(chunk), true) {
+            Err((err, _)) if err.to_string().contains("HALT") => Ok(()),
+            res => res.map_err(|(err, _)| err),
+        }
+    }
+
     #[test]
     fn test_list() -> VMResult<()> {
         let mut chunk = Chunk::new("no_file", 1);
@@ -824,7 +780,7 @@ mod tests {
         let mut vm = Vm::new();
         chunk.add_constant(Value::Nil);
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         let result = vm.stack(0).get_int(&vm)?;
         assert!(result == 2);
 
@@ -833,7 +789,7 @@ mod tests {
         chunk.encode2(CAR, 0, 1, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         let result = vm.stack(0).get_int(&vm)?;
         assert!(result == 1);
 
@@ -844,7 +800,7 @@ mod tests {
         chunk.encode2(CAR, 0, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(0).is_nil());
 
         // car with nil on heap
@@ -854,7 +810,7 @@ mod tests {
         chunk.encode2(CAR, 0, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(0).is_nil());
 
         // cdr with nil
@@ -863,7 +819,7 @@ mod tests {
         chunk.encode2(CDR, 0, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(0).is_nil());
 
         // cdr with nil on heap
@@ -873,7 +829,7 @@ mod tests {
         chunk.encode2(CDR, 0, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(0).is_nil());
 
         let mut chunk = Arc::try_unwrap(chunk).unwrap();
@@ -883,7 +839,7 @@ mod tests {
         chunk.encode2(CAR, 0, 1, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         let result = vm.stack(0).get_int(&vm)?;
         assert!(result == 3);
 
@@ -894,7 +850,7 @@ mod tests {
         chunk.encode2(CDR, 0, 1, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         let result = vm.stack(0).get_int(&vm)?;
         assert!(result == 4);
 
@@ -908,7 +864,7 @@ mod tests {
         chunk.encode0(RET, Some(line))?;
         let mut chunk = Arc::new(chunk);
         assert!(
-            vm.execute(chunk.clone()).is_err(),
+            run(&mut vm, chunk.clone()).is_err(),
             "XAR on Nil is an error."
         );
 
@@ -923,7 +879,7 @@ mod tests {
         chunk.encode2(CAR, 3, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let mut chunk = Arc::new(chunk);
-        assert!(vm.execute(chunk.clone()).is_err(), "Can not XDR Nil");
+        assert!(run(&mut vm, chunk.clone()).is_err(), "Can not XDR Nil");
 
         // Previous error stashed a clone of chunk so make a new one.
         Arc::make_mut(&mut chunk);
@@ -936,7 +892,7 @@ mod tests {
         chunk.encode3(LIST, 0, 0, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         let result = vm.stack(0);
         if let Value::Pair(h) = result {
             let (car, cdr) = vm.heap().get_pair(h);
@@ -963,7 +919,7 @@ mod tests {
         chunk.encode3(LIST, 0, 1, 0, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let result = vm.stack(0);
         assert!(result.is_nil());
         Ok(())
@@ -983,7 +939,7 @@ mod tests {
 
         let mut vm = Vm::new();
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         let result = vm.stack(0).get_int(&vm)?;
         assert!(result == 255);
 
@@ -994,7 +950,7 @@ mod tests {
         chunk.encode0(RET, Some(line))?;
 
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         let result = vm.stack(0).get_int(&vm)?;
         assert!(result == 255 + 256);
 
@@ -1005,14 +961,15 @@ mod tests {
         let result = vm.stack(1).get_int(&vm)?;
         assert!(result == 256);
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         let result = vm.stack(1).get_int(&vm)?;
         assert!(result == 255 + 256);
 
         let mut vm = Vm::new();
-        *vm.stack_mut(0) = vm.new_upval(1.into());
-        *vm.stack_mut(1) = 10.into();
-        *vm.stack_mut(2) = 1.into();
+        let upval = vm.new_upval(1.into());
+        set(&mut vm, 0, upval);
+        set(&mut vm, 1, 10.into());
+        set(&mut vm, 2, 1.into());
         let mut chunk = Arc::try_unwrap(chunk).unwrap();
         chunk.code.clear();
         chunk.encode2(MOV, 1, 0, Some(line)).unwrap();
@@ -1021,7 +978,7 @@ mod tests {
         chunk.encode2(ADD, 1, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let result = vm.stack(0).unref(&vm).get_int(&vm)?;
         assert!(result == 1);
         let result = vm.stack(1).unref(&vm).get_int(&vm)?;
@@ -1042,7 +999,7 @@ mod tests {
         chunk.encode_refi(1, slot, Some(line))?;
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(1).unref(&vm).get_int(&vm)? == 11);
 
         let mut chunk = Arc::try_unwrap(chunk).unwrap();
@@ -1052,7 +1009,7 @@ mod tests {
         chunk.encode_refi(2, slot2, Some(line))?;
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(2).unref(&vm).get_int(&vm)? == 42);
 
         let mut chunk = Arc::try_unwrap(chunk).unwrap();
@@ -1067,7 +1024,7 @@ mod tests {
         chunk.encode_refi(2, slot2, Some(line))?;
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(2).unref(&vm).get_int(&vm)? == 43);
 
         let mut chunk = Arc::try_unwrap(chunk).unwrap();
@@ -1085,7 +1042,7 @@ mod tests {
         chunk.encode2(SET, 5, 3, Some(line))?;
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(2).unref(&vm).get_int(&vm)? == 43);
         assert!(vm.stack(5).unref(&vm).get_int(&vm)? == 53);
         assert_eq!(vm.globals.get(slot).get_int(&vm)?, 43);
@@ -1103,7 +1060,7 @@ mod tests {
         chunk.encode_refi(0, slot, Some(line))?;
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(0).unref(&vm).get_int(&vm)? == 44);
 
         let mut vm = Vm::new();
@@ -1119,7 +1076,7 @@ mod tests {
         chunk.encode_refi(0, slot, Some(line))?;
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk.clone())?;
+        run(&mut vm, chunk.clone())?;
         assert!(vm.stack(0).unref(&vm).get_int(&vm)? == 55);
 
         let mut vm = Vm::new();
@@ -1139,7 +1096,7 @@ mod tests {
         chunk.encode2(ADD, 5, 3, Some(line))?;
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         assert!(vm.stack(0).unref(&vm).get_int(&vm)? == 1);
         assert!(vm.stack(0).unref(&vm).get_int(&vm)? == 1);
         assert!(vm.stack(0).unref(&vm).get_int(&vm)? == 1);
@@ -1175,17 +1132,18 @@ mod tests {
 
         let mut chunk = Chunk::new("no_file", 1);
         let line = 1;
-        *vm.stack_mut(0) = add;
-        *vm.stack_mut(1) = add_ten;
-        *vm.stack_mut(3) = 5.into();
-        *vm.stack_mut(4) = 2.into();
-        *vm.stack_mut(6) = 2.into();
+        set(&mut vm, 0, add);
+        set(&mut vm, 1, add_ten);
+        set(&mut vm, 3, 5.into());
+        set(&mut vm, 4, 2.into());
         chunk.encode3(CALL, 0, 2, 2, Some(line)).unwrap();
+        // Not before the call: what is above its first register is not kept.
+        chunk.encode2(REGI, 6, 2, Some(line)).unwrap();
         chunk.encode3(CALL, 1, 1, 5, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
 
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let result = vm.stack(2).get_int(&vm)?;
         assert!(result == 7);
         let result = vm.stack(5).get_int(&vm)?;
@@ -1209,9 +1167,8 @@ mod tests {
     }
 
     #[test]
-    fn test_arguments_past_stack_max_are_kept() -> VMResult<()> {
-        // call/cc puts its argument past the registers of the chunk: a builtin called there must
-        // find it after it allocates and calls Lisp.
+    fn test_arguments_of_call_cc_are_kept() -> VMResult<()> {
+        // A builtin finds the continuation after it allocates and calls Lisp.
         fn check(vm: &mut Vm, registers: &[Value]) -> VMResult<Value> {
             vm.alloc_string("other".into());
             let mut chunk = Chunk::new("no_file", 1);
@@ -1231,30 +1188,21 @@ mod tests {
         chunk.encode2(CONST, 1, check, Some(1))?;
         chunk.encode2(CCC, 1, 2, Some(1))?;
         chunk.encode1(SRET, 2, Some(1))?;
-        chunk.extra_regs = 2;
+        chunk.extra_regs = 3;
         assert_eq!(vm.execute(Arc::new(chunk))?.get_int(&vm)?, 1);
-        assert_eq!(vm.stack_max, 0);
+        assert_eq!(vm.stack_max(), 0);
         Ok(())
     }
 
     #[test]
-    fn test_collection_clears_unused_registers() {
-        let mut vm = Vm::new();
-        vm.reserve_stack(10).unwrap();
-        *vm.stack_mut(10) = vm.new_string("stale".into());
-        vm.collect_and_live_objects().unwrap();
-        assert_eq!(vm.stack(10), Value::Undefined);
-    }
-
-    #[test]
-    #[should_panic(expected = "still has a closed over variable")]
-    fn test_stress_finds_a_closed_over_variable_left_behind() {
-        let mut vm = Vm::new();
-        vm.set_gc_stress(true);
-        let var = vm.alloc_value(1.into());
-        *vm.stack_mut(5) = var;
-        vm.stack_high = 5;
-        vm.alloc_string("collect".into());
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "register 3 (top 0) is not in use")]
+    fn test_a_chunk_must_count_its_registers() {
+        let mut chunk = Chunk::new("no_file", 1);
+        chunk.encode1(REGT, 3, Some(1)).unwrap();
+        chunk.encode0(RET, Some(1)).unwrap();
+        chunk.extra_regs = 2;
+        let _ = Vm::new().execute(Arc::new(chunk));
     }
 
     #[test]
@@ -1274,27 +1222,6 @@ mod tests {
         chunk.extra_regs = 2;
         let err = vm.execute(Arc::new(chunk)).unwrap_err();
         assert!(err.to_string().contains("Stack overflow"), "{err}");
-        Ok(())
-    }
-
-    #[test]
-    fn test_do_call_clears_stale_registers() -> VMResult<()> {
-        let mut vm = Vm::new();
-        // What an earlier, deeper call left above the live registers.
-        for i in 2..10 {
-            *vm.stack_mut(i) = vm.new_string("stale".into());
-        }
-        vm.collect_and_live_objects()?;
-        vm.set_gc_stress(true);
-        let mut chunk = Chunk::new("no_file", 1);
-        chunk.encode1(SRET, 1, Some(1))?;
-        chunk.args = 1;
-        chunk.rest = true;
-        chunk.input_regs = 2;
-        chunk.extra_regs = 6;
-        // The rest list is allocated while the call is set up.
-        let res = vm.do_call(Arc::new(chunk), &[1.into(), 2.into()], None)?;
-        assert_eq!(res.iter(&vm).count(), 2);
         Ok(())
     }
 
@@ -1325,18 +1252,18 @@ mod tests {
 
         let mut chunk = Chunk::new("no_file", 1);
         let line = 1;
-        *vm.stack_mut(1) = 5.into();
-        *vm.stack_mut(2) = 2.into();
-        *vm.stack_mut(4) = 2.into();
-        *vm.stack_mut(50) = add;
-        *vm.stack_mut(60) = add_ten;
+        set(&mut vm, 1, 5.into());
+        set(&mut vm, 2, 2.into());
+        set(&mut vm, 4, 2.into());
+        set(&mut vm, 50, add);
+        set(&mut vm, 60, add_ten);
         chunk.encode3(CALL, 60, 1, 3, Some(line)).unwrap();
         // tail call at the top level does not make sense
         //chunk.encode2(TCALL, 50, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
 
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         //let result = vm.stack(0).get_int(&vm)?;
         //assert!(result == 7);
         let result = vm.stack(3).get_int(&vm)?;
@@ -1377,6 +1304,7 @@ mod tests {
         chunk.encode1(SRET, 3, Some(line))?;
         chunk.args = 2;
         chunk.input_regs = 5;
+        chunk.extra_regs = 5;
         let add = vm.alloc_lambda(Arc::new(chunk));
 
         let mut chunk = Chunk::new("no_file", 1);
@@ -1387,6 +1315,7 @@ mod tests {
         chunk.encode0(RET, Some(line))?;
         chunk.args = 2;
         chunk.input_regs = 3;
+        chunk.extra_regs = 7;
         let tadd = vm.alloc_lambda(Arc::new(chunk));
 
         let mut chunk = Chunk::new("no_file", 1);
@@ -1402,27 +1331,26 @@ mod tests {
 
         let mut chunk = Chunk::new("no_file", 1);
         let line = 1;
-        *vm.stack_mut(0) = add;
-        *vm.stack_mut(1) = add_ten;
-        *vm.stack_mut(3) = 6.into();
-        *vm.stack_mut(4) = 3.into();
-        *vm.stack_mut(8) = 12.into();
+        set(&mut vm, 0, add);
+        set(&mut vm, 1, add_ten);
+        set(&mut vm, 3, 6.into());
+        set(&mut vm, 4, 3.into());
         chunk.encode3(CALL, 0, 2, 2, Some(line)).unwrap();
+        chunk.encode2(REGI, 8, 12, Some(line)).unwrap();
         chunk.encode3(CALL, 1, 1, 7, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let result = vm.stack(2).get_int(&vm)?;
         assert!(result == 9);
         let result = vm.stack(7).get_int(&vm)?;
         assert!(result == 22);
-        // This chunk does not declare its registers, so the call clears those below its own.
         let mut chunk = Chunk::new("no_file", 1);
         let const1 = chunk.add_constant(vm.add_builtin(make_str)) as u16;
         chunk.encode2(CONST, 15, const1, Some(line)).unwrap();
         chunk.encode3(CALL, 15, 0, 15, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
-        vm.execute(Arc::new(chunk))?;
+        run(&mut vm, Arc::new(chunk))?;
         match vm.stack(15) {
             Value::String(h) => assert!(vm.heap().get_string(h) == "builtin hello"),
             _ => panic!("bad make_str call"),
@@ -1431,29 +1359,28 @@ mod tests {
         let mut chunk = Chunk::new("no_file", 1);
         let line = 1;
         for i in 0..100 {
-            *vm.stack_mut(i) = Value::Undefined;
+            set(&mut vm, i, Value::Undefined);
         }
-        *vm.stack_mut(0) = tadd;
-        *vm.stack_mut(1) = add_ten;
-        *vm.stack_mut(3) = 6.into();
-        *vm.stack_mut(4) = 3.into();
-        *vm.stack_mut(6) = 12.into();
+        set(&mut vm, 0, tadd);
+        set(&mut vm, 1, add_ten);
+        set(&mut vm, 3, 6.into());
+        set(&mut vm, 4, 3.into());
         chunk.encode3(CALL, 0, 2, 2, Some(line)).unwrap();
+        chunk.encode2(REGI, 6, 12, Some(line)).unwrap();
         chunk.encode3(CALL, 1, 1, 5, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let result = vm.stack(2).get_int(&vm)?;
         assert!(result == 9);
         let result = vm.stack(5).get_int(&vm)?;
         assert!(result == 22);
-        // This chunk does not declare its registers, so the call clears those below its own.
         let mut chunk = Chunk::new("no_file", 1);
         let const1 = chunk.add_constant(vm.add_builtin(make_str)) as u16;
         chunk.encode2(CONST, 10, const1, Some(line)).unwrap();
         chunk.encode3(CALL, 10, 0, 11, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
-        vm.execute(Arc::new(chunk))?;
+        run(&mut vm, Arc::new(chunk))?;
         match vm.stack(11) {
             Value::String(h) => assert!(vm.heap().get_string(h) == "builtin hello"),
             _ => panic!("bad make_str call"),
@@ -1468,10 +1395,10 @@ mod tests {
         let mut chunk = Chunk::new("no_file", 1);
         let const0 = chunk.add_constant(2.into()) as u16;
         let const1 = chunk.add_constant(3.into()) as u16;
-        *vm.stack_mut(0) = Value::True;
-        *vm.stack_mut(1) = Value::False;
-        *vm.stack_mut(2) = Value::Nil;
-        *vm.stack_mut(3) = 0.into();
+        set(&mut vm, 0, Value::True);
+        set(&mut vm, 1, Value::False);
+        set(&mut vm, 2, Value::Nil);
+        set(&mut vm, 3, 0.into());
         let line = 1;
         chunk.encode2(CONST, 4, const0, Some(line))?;
         let jmp = chunk.add_jump(chunk.code.len() as u32 + 5);
@@ -1544,7 +1471,7 @@ mod tests {
 
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         assert!(vm.stack(4).get_int(&vm)? == 2);
         assert!(vm.stack(5).get_int(&vm)? == 3);
         assert!(vm.stack(6).get_int(&vm)? == 2);
@@ -1605,7 +1532,7 @@ mod tests {
         chunk.encode3(SETCOL, 3, 20, 3, Some(line))?;
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         assert!(vm.stack(5).get_int(&vm)? == 1);
         assert!(vm.stack(6).get_int(&vm)? == 0);
         assert!(vm.stack(7).get_int(&vm)? == 1);
@@ -1654,7 +1581,7 @@ mod tests {
         chunk.encode0(RET, Some(line))?;
         let mut vm = Vm::new();
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         assert!(vm.stack(0).get_int(&vm)? == 6);
 
         let mut chunk = Chunk::new("no_file", 1);
@@ -1668,7 +1595,7 @@ mod tests {
         chunk.encode2(ADD, 0, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let item = vm.stack(0);
         assert!(!item.is_int());
         assert!(item.is_number());
@@ -1689,7 +1616,7 @@ mod tests {
         chunk.encode2(MOV, 1, 500, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let item = vm.stack(0);
         let item2 = vm.stack(1);
         assert!(item.is_int());
@@ -1713,7 +1640,7 @@ mod tests {
         chunk.encode0(RET, Some(line))?;
         let mut vm = Vm::new();
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         assert_eq!(vm.stack(0).get_int(&vm)?, -2);
 
         let mut chunk = Chunk::new("no_file", 1);
@@ -1727,7 +1654,7 @@ mod tests {
         chunk.encode2(SUB, 0, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let item = vm.stack(0);
         assert!(!item.is_int(), "Item an int");
         assert!(item.is_number(), "Item not a number");
@@ -1748,7 +1675,7 @@ mod tests {
         chunk.encode2(MOV, 1, 500, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let item = vm.stack(0);
         let item2 = vm.stack(1);
         assert!(item.is_int(), "Item not an int");
@@ -1772,7 +1699,7 @@ mod tests {
         chunk.encode0(RET, Some(line))?;
         let mut vm = Vm::new();
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         assert!(vm.stack(0).get_int(&vm)? == 6);
 
         let mut chunk = Chunk::new("no_file", 1);
@@ -1786,7 +1713,7 @@ mod tests {
         chunk.encode2(MUL, 0, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let item = vm.stack(0);
         assert!(!item.is_int());
         assert!(item.is_number());
@@ -1807,7 +1734,7 @@ mod tests {
         chunk.encode2(MOV, 1, 500, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let item = vm.stack(0);
         let item2 = vm.stack(1);
         assert!(item.is_int());
@@ -1833,7 +1760,7 @@ mod tests {
         let val10 = 10_f32.into();
         let val0 = 0_f32.into();
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         assert!(vm.stack(0).get_int(&vm)? == 3);
 
         let mut chunk = Chunk::new("no_file", 1);
@@ -1847,7 +1774,7 @@ mod tests {
         chunk.encode2(DIV, 0, 2, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let item = vm.stack(0);
         assert!(!item.is_int());
         assert!(item.is_number());
@@ -1869,7 +1796,7 @@ mod tests {
         chunk.encode2(MOV, 1, 500, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        vm.execute(chunk)?;
+        run(&mut vm, chunk)?;
         let item = vm.stack(0);
         let item2 = vm.stack(1);
         assert!(item.is_int());
@@ -1884,7 +1811,7 @@ mod tests {
         chunk.encode2(DIV, 0, 1, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        let res = vm.execute(chunk);
+        let res = run(&mut vm, chunk);
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string() == "[rt]: Divide by zero error.");
 
@@ -1896,7 +1823,7 @@ mod tests {
         chunk.encode2(DIV, 0, 1, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        let res = vm.execute(chunk);
+        let res = run(&mut vm, chunk);
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string() == "[rt]: Divide by zero error.");
 
@@ -1907,7 +1834,7 @@ mod tests {
         chunk.encode2(DIV, 0, 1, Some(line)).unwrap();
         chunk.encode0(RET, Some(line))?;
         let chunk = Arc::new(chunk);
-        let res = vm.execute(chunk);
+        let res = run(&mut vm, chunk);
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string() == "[rt]: Divide by zero error.");
         Ok(())

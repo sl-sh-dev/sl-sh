@@ -265,6 +265,8 @@ fn compile_special(
                     return Err(VMError::new_compile("Requires one argument."));
                 }
                 compile(env, state, cdr[0], result)?;
+                // The call frame and the continuation.
+                state.use_reg(result + 1);
                 state
                     .chunk
                     .encode2(CCC, result as u16, result as u16, env.own_line())?;
@@ -309,6 +311,7 @@ fn compile_special(
                     if cdr.len() == 2 {
                         compile(env, state, cdr[1], result + 2)?;
                     } else {
+                        state.use_reg(result + 2);
                         state
                             .chunk
                             .encode1(REGN, result as u16 + 2, env.own_line())?
@@ -447,6 +450,7 @@ fn compile_special(
                 }
                 let load = compile_load(env, state, cdr[0])?;
                 let load_const = state.add_constant(load);
+                state.use_reg(result + 1);
                 state
                     .chunk
                     .encode2(CONST, result as u16 + 1, load_const as u16, env.own_line())?;
@@ -671,9 +675,7 @@ pub fn compile(
     exp: Value,
     result: usize,
 ) -> VMResult<()> {
-    if state.max_regs < result {
-        state.max_regs = result;
-    }
+    state.use_reg(result);
     match exp {
         Value::Pair(_) | Value::List(_, _) => {
             let (car, cdr) = exp.get_pair(env).expect("Pair/List not a Pair or List?");

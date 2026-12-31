@@ -255,7 +255,7 @@ mod tests {
                     Err(err) => panic!("{err}"),
                 };
                 vm.reset();
-                *vm.stack_mut(0) = Value::Undefined;
+                vm.stack.set(0, Value::Undefined);
                 assert!(survives(&mut vm, val), "fail {fail}, call {call}");
             }
         }
