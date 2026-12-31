@@ -347,6 +347,9 @@ impl<ENV> GVm<ENV> {
                     };
                     let frame = self.heap.get_callframe(frame);
                     self.roots.defers.clone_from(&frame.defers);
+                    // An error in one is for the handler of its function: that of the code this
+                    // leaves would go on in there, and run the defers again.
+                    self.roots.on_error = frame.on_error;
                     self.k_stack_top = Some(frame.next_defers());
                 }
                 if let Some(defer) = self.roots.defers.pop() {
