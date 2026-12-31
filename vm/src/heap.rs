@@ -808,14 +808,15 @@ impl Heap {
         // never closes must not hold its fd for the rest of the session.
         self.ios.set_all_dead(HeapIo::closed());
         // A collection costs about as much as there are live objects, whichever storage was full:
-        // let each one take that many before the next.  (Not ios, see new, nor continuations: each
-        // has a copy of the stack.)
+        // let each one take that many more before the next.  (Not ios, see new, nor continuations:
+        // each has a copy of the stack.)
         let live = self.live_objects();
-        self.objects.grow_to(live);
-        self.callframes.grow_to(live);
-        self.errors.grow_to(live);
-        self.pairs.grow_to(live);
-        self.values.grow_to(live);
+        self.objects.grow_to(self.objects.live_objects() + live);
+        self.callframes
+            .grow_to(self.callframes.live_objects() + live);
+        self.errors.grow_to(self.errors.live_objects() + live);
+        self.pairs.grow_to(self.pairs.live_objects() + live);
+        self.values.grow_to(self.values.live_objects() + live);
     }
 
     pub fn live_objects(&self) -> usize {
@@ -1096,12 +1097,29 @@ mod tests {
             Ok(())
         };
         heap.collect(mark_roots);
-        assert!(heap.pairs.capacity() == 1024);
+        assert!(heap.pairs.capacity() == 2048);
         assert!(heap.live_objects() == 1024);
         heap.alloc_string("steve".into(), MutState::Mutable, mark_roots);
-        assert!(heap.pairs.capacity() == 1024);
+        assert!(heap.pairs.capacity() == 2048);
         assert!(heap.live_objects() == 1025);
         Ok(())
+    }
+
+    #[test]
+    fn test_growing_live_data_collects_seldom() {
+        // Each collection must make room for as much as is live, or building something large takes
+        // quadratic time.
+        let mut heap = Heap::default();
+        let collections = std::cell::Cell::new(0);
+        let mut list = Value::Nil;
+        for i in 0..100_000 {
+            list = heap.alloc_pair(i.into(), list, MutState::Mutable, |_| {
+                collections.set(collections.get() + 1);
+                Ok(())
+            });
+        }
+        assert_eq!(heap.live_objects(), 100_000);
+        assert!(collections.get() < 20, "{} collections", collections.get());
     }
 
     #[test]
@@ -1141,7 +1159,7 @@ mod tests {
             }
         }
         heap.collect(mark_roots);
-        assert_eq!(heap.pairs.capacity(), 512);
+        assert_eq!(heap.pairs.capacity(), 1024);
         assert_eq!(heap.live_objects(), 512);
         /* XXXSLS
         for h in outers.borrow().iter() {
@@ -1202,7 +1220,7 @@ mod tests {
             }
         }
         heap.collect(mark_roots);
-        assert_eq!(heap.pairs.capacity(), 512);
+        assert_eq!(heap.pairs.capacity(), 513);
         assert_eq!(heap.live_objects(), 257);
         for h in outers.borrow().iter() {
             let v = heap.get_vector(h.get_handle().unwrap());
