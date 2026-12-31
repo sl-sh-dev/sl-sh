@@ -187,6 +187,7 @@ fn let_inner(
     for i in first_reg..symbols.borrow().regs_count() {
         if i != result {
             // TODO- should probably add a bulk opcode for this sort of clearing.
+            state.use_reg(i);
             state.chunk.encode1(CLRREG, i as u16, env.own_line())?;
         }
     }
@@ -326,6 +327,7 @@ fn let_while_inner(
     for i in first_reg..symbols.borrow().regs_count() {
         if i != result {
             // TODO- should probably add a bulk opcode for this sort of clearing.
+            state.use_reg(i);
             state.chunk.encode1(CLRREG, i as u16, env.own_line())?;
         }
     }

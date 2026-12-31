@@ -36,7 +36,10 @@ fn compile_inc_dec(
     opcode: OpCode,
 ) -> VMResult<()> {
     let mut global_slot = None;
-    let dest = if let Value::Symbol(si) = cdr[0] {
+    let Some(var) = cdr.first() else {
+        return Err(VMError::new_compile("inc!/dec!: needs a symbol."));
+    };
+    let dest = if let Value::Symbol(si) = *var {
         if let Some(idx) = state.get_symbol(si) {
             idx
         } else if let Some(slot) = env.global_intern_slot(si) {
