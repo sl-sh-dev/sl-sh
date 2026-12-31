@@ -21,3 +21,9 @@
 (assert-equal :rt (car (get-error (xa))))
 (assert-equal '(1 nil nil) (xa 1))
 (assert-equal '(1 2 (3 4)) (xa 1 2 3 4))
+
+; Pairs that end in a list which shares a vector (a rest argument).
+(defn onto (& r) (cons 0 r))
+(assert-equal 4 (len (onto 1 2 3)))
+(assert-equal '(0 1 2) (onto 1 2))
+(assert-equal "(0 1 2)" (str (onto 1 2)))

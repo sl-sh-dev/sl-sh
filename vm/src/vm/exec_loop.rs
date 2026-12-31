@@ -1267,6 +1267,9 @@ impl<ENV> GVm<ENV> {
                                 cdr = c;
                                 len += 1;
                             }
+                            if let Value::List(h, i) = cdr {
+                                len += self.get_vector(h).len() as i64 - i as i64;
+                            }
                             len
                         }
                         Value::Map(h) => self.get_map(h).len() as i64,

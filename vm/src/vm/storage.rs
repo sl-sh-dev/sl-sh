@@ -8,6 +8,9 @@ use crate::GVm;
 use crate::io::HeapIo;
 use crate::vm_hashmap::VMHashMap;
 
+/// A Value::List has its position in the vector in a u16.
+const MAX_SHARED_LIST: usize = u16::MAX as usize;
+
 pub struct CallStackIter<'vm, ENV> {
     vm: &'vm GVm<ENV>,
     current: usize,
@@ -122,6 +125,8 @@ impl<ENV> GVm<ENV> {
         alloc_vector_ro = new_vector_ro(v: Vec<Value>);
         alloc_map = new_map(map: VMHashMap);
         alloc_map_ro = new_map_ro(map: VMHashMap);
+        /// A list that shares one vector (Value::List), or of pairs if it is too long for that.
+        alloc_list = new_list(v: Vec<Value>);
         alloc_list_ro = new_list_ro(v: Vec<Value>);
         alloc_bytes = new_bytes(v: Vec<u8>);
         alloc_lambda = new_lambda(l: Arc<Chunk>);
@@ -210,16 +215,35 @@ impl<ENV> GVm<ENV> {
         res
     }
 
+    pub(crate) fn new_list(&mut self, v: Vec<Value>) -> Value {
+        if v.len() > MAX_SHARED_LIST {
+            return self.new_long_list(v, Self::new_pair);
+        }
+        let vector = self.new_vector(v);
+        Value::List(vector.get_handle().expect("a vector"), 0)
+    }
+
     pub(crate) fn new_list_ro(&mut self, v: Vec<Value>) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = Value::List(
-            heap.alloc_vector(v, MutState::Immutable, |heap| self.mark_roots(heap))
-                .get_handle()
-                .expect("Allocated vector not a vector?"),
-            0,
-        );
-        self.heap = Some(heap);
-        res
+        if v.len() > MAX_SHARED_LIST {
+            return self.new_long_list(v, Self::new_pair_ro);
+        }
+        let vector = self.new_vector_ro(v);
+        Value::List(vector.get_handle().expect("a vector"), 0)
+    }
+
+    fn new_long_list(
+        &mut self,
+        v: Vec<Value>,
+        new_pair: fn(&mut Self, Value, Value) -> Value,
+    ) -> Value {
+        let scope = self.begin_scope();
+        self.keep_all(&v);
+        let list = v
+            .iter()
+            .rev()
+            .fold(Value::Nil, |cdr, car| new_pair(self, *car, cdr));
+        self.end_scope(scope);
+        list
     }
 
     pub(crate) fn new_bytes(&mut self, v: Vec<u8>) -> Value {

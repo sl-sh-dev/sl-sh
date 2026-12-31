@@ -336,14 +336,17 @@ impl<ENV> GVm<ENV> {
                 }
             }
             (Value::Pair(_) | Value::List(_, _), Value::Pair(_) | Value::List(_, _)) => {
-                // XXX use iterators to reduce recursion?
-                // Make sure pair iter will work for non-lists...
-                let (car1, cdr1) = val1.get_pair(self).expect("Must be a pair or list!");
-                let (car2, cdr2) = val2.get_pair(self).expect("Must be a pair or list!");
-                val = self.is_equal_pair(car1, car2)?;
-                if val == Value::True {
-                    val = self.is_equal_pair(cdr1, cdr2)?;
+                // A loop, or a long list overflows the (Rust) stack.
+                let (mut rest1, mut rest2) = (val1, val2);
+                while let (Some((car1, cdr1)), Some((car2, cdr2))) =
+                    (rest1.get_pair(self), rest2.get_pair(self))
+                {
+                    if self.is_equal_pair(car1, car2)? == Value::False {
+                        return Ok(Value::False);
+                    }
+                    (rest1, rest2) = (cdr1, cdr2);
                 }
+                val = self.is_equal_pair(rest1, rest2)?;
             }
             (Value::Map(m1), Value::Map(m2)) => {
                 let m1 = self.heap().get_map(m1);

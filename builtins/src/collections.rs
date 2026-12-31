@@ -198,9 +198,7 @@ pub fn to_vec(environment: &mut SloshVm, src: Value) -> VMResult<Value> {
 /// Section: core
 #[sl_sh_fn(fn_name = "to-list", takes_env = true)]
 pub fn to_list(environment: &mut SloshVm, src: Value) -> VMResult<Value> {
-    let v = environment.alloc_vector(src.iter_all(environment).collect::<Vec<Value>>());
-    let h = v.get_handle().unwrap();
-    Ok(Value::List(h, 0))
+    Ok(environment.alloc_list(src.iter_all(environment).collect::<Vec<Value>>()))
 }
 
 ///  Usage: (hash-keys hashmap)

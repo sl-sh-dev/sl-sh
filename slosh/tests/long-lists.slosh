@@ -1,0 +1,20 @@
+#!/usr/bin/env slosh
+; Lists longer than a shared list's index (a u16) or the Rust stack reaches.
+; Without a collection per allocation that is quick, see the size below.
+
+(load "test.slosh")
+(import test)
+
+(defn build (n l) (if (= n 0) l (recur (- n 1) (cons n l))))
+(def size (if (= (env "SLOSH_GC_STRESS") "1") 500 70000))
+(def big (vec))
+(def i 0)
+(while (< i size) (do (vec-push! big i) (set! i (+ i 1))))
+
+(def l (to-list big))
+(def c 0)
+(while l (do (set! c (+ c 1)) (set! l (cdr l))))
+(assert-equal size c)
+(let ([a & rest] big) (assert-equal (- size 1) (len rest)))
+(assert-true (= (build size nil) (build size nil)))
+(assert-false (= (build size nil) (build (- size 1) nil)))

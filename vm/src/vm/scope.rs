@@ -88,6 +88,13 @@ impl<ENV> GVm<ENV> {
         val
     }
 
+    /// Keep every value in vals.
+    pub fn keep_all(&mut self, vals: &[Value]) {
+        for val in vals {
+            self.keep(*val);
+        }
+    }
+
     /// Start a scope: pass the result to end_scope.  Returning early without that is safe, the
     /// values are only kept until the scope around this one ends.
     pub fn begin_scope(&self) -> Scope {
