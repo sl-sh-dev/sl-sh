@@ -345,13 +345,18 @@ impl Heap {
         &mut self,
         error: Error,
         mutable: MutState,
-        mark_roots: MarkFunc,
+        mut mark_roots: MarkFunc,
     ) -> Value
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
         if self.should_collect(self.errors.live_objects(), self.errors.capacity()) {
-            self.collect(mark_roots);
+            self.collect(|heap| {
+                mark_roots(heap)?;
+                // Nothing else may hold the data: execute2 takes it from a Rust error.
+                heap.mark(error.data);
+                Ok(())
+            });
         }
         Value::Error(self.errors.alloc(error, mutable.flag()).into())
     }
@@ -964,6 +969,17 @@ mod tests {
         heap.collect(no_roots);
         assert!(!heap.is_live(v));
         assert_eq!(heap.live_objects(), 0);
+    }
+
+    #[test]
+    fn test_new_error_keeps_its_data() {
+        let mut heap = Heap::default();
+        let no_roots = |_heap: &mut Heap| -> VMResult<()> { Ok(()) };
+        let data = heap.alloc_string("data".into(), MutState::Mutable, no_roots);
+        heap.set_stress(true);
+        let keyword = crate::Interner::with_capacity(8).intern("key");
+        heap.alloc_error(Error { keyword, data }, MutState::Mutable, no_roots);
+        assert!(heap.is_live(data));
     }
 
     #[test]

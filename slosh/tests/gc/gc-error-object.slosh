@@ -1,0 +1,20 @@
+;; An error object that crosses Rust (apply here) on its way to the handler is held only by the
+;; Rust error while the handler's own error is allocated.  A collection there swept its data.
+;; Which of the two error allocations collects depends on how many errors there were, so each pass
+;; shifts the count by a different step.
+(load "test.slosh")
+(import test)
+
+(def boom (fn () (err (mk-err :mine (list "payload" (str "a" "b" "c"))))))
+(def thru (fn () (apply apply (list boom nil))))
+(def want (str (get-error (thru))))
+(def bad 0)
+(def pass (fn (step n) (let (i 0)
+  (while (< i n)
+    (if (= 0 (% i step)) (mk-err :x 1))
+    (let (r (get-error (thru))) (if (not (= (str r) want)) (set! bad (+ bad 1))))
+    (set! i (+ i 1))))))
+(pass 2 1500)
+(pass 3 1500)
+(pass 7 1500)
+(assert-equal 0 bad)
