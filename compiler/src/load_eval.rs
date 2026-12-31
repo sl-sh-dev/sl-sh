@@ -65,6 +65,7 @@ pub fn exec_unrooted_chunk(vm: &mut SloshVm, chunk: Arc<Chunk>) -> VMResult<Valu
 /// With the given reader, for each sexp compile then load and execute.
 pub fn run_reader(reader: &mut Reader) -> VMResult<Value> {
     let mut last = Value::False;
+    let scope = reader.vm().begin_scope();
     while let Some(exp) = reader.next() {
         let reader_vm = reader.vm();
         let exp = exp
@@ -79,6 +80,7 @@ pub fn run_reader(reader: &mut Reader) -> VMResult<Value> {
 
         result?;
         last = exec_unrooted_chunk(reader_vm, Arc::new(state.chunk))?;
+        reader_vm.end_scope_with(scope, &last);
     }
     reader.vm().env_mut().set_namespace(Namespace::default());
     Ok(last)
@@ -124,6 +126,7 @@ pub fn load_internal(vm: &mut SloshVm, name: &'static str) -> VMResult<Value> {
     let mut reader = reader_for_file(vm, name)?;
     let mut doc_string = None;
     let mut last = Value::Nil;
+    let scope = reader.vm().begin_scope();
     while let Some(exp) = reader.next() {
         let reader_vm = reader.vm();
         let exp = exp.map_err(|e| VMError::new("read", e.to_string()))?;
@@ -147,6 +150,8 @@ pub fn load_internal(vm: &mut SloshVm, name: &'static str) -> VMResult<Value> {
             reader_vm.heap_unsticky(d);
         }
         last = res?;
+        // Hold only what the next form or the caller needs.
+        reader_vm.end_scope_with(scope, &(doc_string, last));
     }
     Ok(last)
 }

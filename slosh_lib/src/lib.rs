@@ -8,7 +8,6 @@ use std::fmt::Debug;
 use std::fs;
 use std::fs::{File, create_dir_all};
 use std::io::{BufRead, ErrorKind, Write};
-use std::ops::DerefMut;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,7 +52,7 @@ use shell::config::{ScriptMode, get_config};
 use shell::platform::{Platform, STDIN_FILENO, Sys};
 use sl_compiler::load_eval::{
     BUILTINS, COLORS_LISP_NAME, CORE_LISP_NAME, SLSHRC, SLSHRC_NAME, add_load_builtins,
-    load_internal,
+    apply_callable, load_internal,
 };
 use sl_compiler::pass1::pass1;
 use slvm::float::F56;
@@ -83,44 +82,31 @@ thread_local! {
 
 const PROMPT_FN: &str = "prompt";
 
+/// The text a prompt or line handler returned.
+fn result_text(env: &SloshVm, val: Value) -> String {
+    match val {
+        Value::StringConst(i) => env.get_interned(i).to_string(),
+        Value::String(h) => env.get_string(h).to_string(),
+        _ => val.display_value(env),
+    }
+}
+
 fn get_prompt(env: &mut SloshVm) -> String {
     let i_val = env.intern("__prompt");
-    if let Some(idx) = env.global_intern_slot(i_val) {
-        match env.get_global(idx) {
-            Value::Lambda(h) => {
-                let l = env.get_lambda(h);
-                match env.do_call(l, &[], None) {
-                    Ok(v) => match v {
-                        Value::StringConst(i) => env.get_interned(i).to_string(),
-                        Value::String(h) => env.get_string(h).to_string(),
-                        _ => v.display_value(env),
-                    },
-                    Err(e) => {
-                        eprintln!("Error getting prompt: {e}");
-                        "slosh> ".to_string()
-                    }
-                }
-            }
-            Value::Closure(h) => {
-                let (l, tcaps) = env.get_closure(h);
-                let caps = Vec::from(tcaps);
-                match env.do_call(l, &[], Some(&caps[..])) {
-                    Ok(v) => match v {
-                        Value::StringConst(i) => env.get_interned(i).to_string(),
-                        Value::String(h) => env.get_string(h).to_string(),
-                        _ => v.display_value(env),
-                    },
-                    Err(e) => {
-                        eprintln!("Error getting prompt: {e}");
-                        "slosh> ".to_string()
-                    }
-                }
-            }
-            _ => env.get_global(idx).display_value(env),
-        }
-    } else {
-        "slosh> ".to_string()
+    let Some(idx) = env.global_intern_slot(i_val) else {
+        return "slosh> ".to_string();
+    };
+    let prompt = env.get_global(idx);
+    if !matches!(prompt, Value::Lambda(_) | Value::Closure(_)) {
+        return prompt.display_value(env);
     }
+    env.with_scope(|env| match apply_callable(env, prompt, &[]) {
+        Ok(val) => result_text(env, val),
+        Err(e) => {
+            eprintln!("Error getting prompt: {e}");
+            "slosh> ".to_string()
+        }
+    })
 }
 
 /// Given a [`SloshVm`] and a String, usually the rc file for slosh, set
@@ -228,8 +214,7 @@ pub fn load_color(env: &mut SloshVm) {
 
 fn load_core_slosh() {
     ENV.with(|renv| {
-        let mut env = renv.borrow_mut();
-        load_core(&mut env)
+        renv.borrow_mut().with_scope(load_core);
     });
 }
 
@@ -241,8 +226,7 @@ fn load_sloshrc_inner() {
         return;
     }
     ENV.with(|renv| {
-        let mut env = renv.borrow_mut();
-        load_sloshrc(env.deref_mut(), None)
+        renv.borrow_mut().with_scope(|env| load_sloshrc(env, None));
     });
 }
 
@@ -326,57 +310,28 @@ pub(crate) fn share_file(name: &str) -> String {
 }
 
 fn get_color_closure() -> Option<ColorClosure> {
-    ENV.with(move |renv| -> Option<ColorClosure> {
+    ENV.with(|renv| {
         let mut env = renv.borrow_mut();
         let handler_interned = env.intern("__line_handler");
-        if let Some(idx) = env.global_intern_slot(handler_interned) {
-            match env.get_global(idx) {
-                Value::Lambda(h) => Some(Box::new(move |input: &str| -> String {
-                    ENV.with(|renv| {
-                        let mut env = renv.borrow_mut();
-                        let line_handler = env.get_lambda(h);
-                        let param = env.alloc_string(input.to_string());
-                        env.heap_sticky(param);
-                        let res = match env.do_call(line_handler, &[param], None) {
-                            Ok(v) => match v {
-                                Value::StringConst(i) => env.get_interned(i).to_string(),
-                                Value::String(h) => env.get_string(h).to_string(),
-                                _ => v.display_value(&env),
-                            },
-                            Err(e) => {
-                                format!("ERROR {e}")
-                            }
-                        };
-                        env.heap_unsticky(param);
-                        res
-                    })
-                })),
-                Value::Closure(h) => Some(Box::new(move |input: &str| -> String {
-                    ENV.with(|renv| {
-                        let mut env = renv.borrow_mut();
-                        let (line_handler, tcaps) = env.get_closure(h);
-                        let caps = Vec::from(tcaps);
-                        let param = env.alloc_string(input.to_string());
-                        env.heap_sticky(param);
-                        let res = match env.do_call(line_handler, &[param], Some(&caps[..])) {
-                            Ok(v) => match v {
-                                Value::StringConst(i) => env.get_interned(i).to_string(),
-                                Value::String(h) => env.get_string(h).to_string(),
-                                _ => v.display_value(&env),
-                            },
-                            Err(e) => {
-                                format!("ERROR {e}")
-                            }
-                        };
-                        env.heap_unsticky(param);
-                        res
-                    })
-                })),
-                _ => None,
-            }
-        } else {
-            None
+        let idx = env.global_intern_slot(handler_interned)?;
+        let handler = env.get_global(idx);
+        if !matches!(handler, Value::Lambda(_) | Value::Closure(_)) {
+            return None;
         }
+        Some(Box::new(move |input: &str| {
+            ENV.with(|renv| {
+                renv.borrow_mut().with_scope(|env| {
+                    let param = env.alloc_string(input.to_string());
+                    env.heap_sticky(param);
+                    let res = match apply_callable(env, handler, &[param]) {
+                        Ok(val) => result_text(env, val),
+                        Err(e) => format!("ERROR {e}"),
+                    };
+                    env.heap_unsticky(param);
+                    res
+                })
+            })
+        }) as ColorClosure)
     })
 }
 
@@ -488,8 +443,10 @@ pub fn set_environment(env: &mut SloshVm) {
 
 pub fn new_slosh_vm_with_builtins() -> SloshVm {
     let mut env = new_slosh_vm();
-    set_builtins(&mut env);
-    set_environment(&mut env);
+    env.with_scope(|env| {
+        set_builtins(env);
+        set_environment(env);
+    });
     env
 }
 
@@ -660,12 +617,13 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         config.repl_on_stdin = !config.posix_first();
         SHELL_ENV.with(|jobs| shell::startup::init(&config, &mut jobs.borrow_mut()));
         ENV.with(|renv| {
-            let mut env = renv.borrow_mut();
-            env.pause_gc();
-            set_builtins(&mut env);
-            modify_vm(&mut env);
-            set_shell_builtins(&mut env);
-            env.unpause_gc();
+            renv.borrow_mut().with_scope(|env| {
+                env.pause_gc();
+                set_builtins(env);
+                modify_vm(env);
+                set_shell_builtins(env);
+                env.unpause_gc();
+            });
         });
         let posix_first = config.posix_first();
         POSIX_FIRST.set(posix_first);
@@ -792,6 +750,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             // No job control for scripts (as in sh): commands stay in slosh's process group.
             status = ENV.with(|renv| {
                 let mut env = renv.borrow_mut();
+                let scope = env.begin_scope();
                 let script = env.intern(&script);
                 add_global_value(&mut env, "*run-script*", Value::StringConst(script),
                                  r#"Usage: (prn *run-script*)
@@ -805,13 +764,15 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                                  "#
                 );
                 let script = env.get_interned(script);
-                match load_internal(&mut env, script) {
+                let status = match load_internal(&mut env, script) {
                     Ok(_) => 0,
                     Err(err) => {
                         eprintln!("ERROR: {err}");
                         1
                     }
-                }
+                };
+                env.end_scope(scope);
+                status
             });
         }
         // The shell is exiting: its EXIT trap.
@@ -1052,10 +1013,11 @@ fn run_command(res: &str, last: bool) -> (i32, bool) {
         }
     });
     ENV.with(|env| {
-        let mut env = env.borrow_mut();
-        env.set_named_global("*last-status*", status.into());
-        let res = env.alloc_string(res.to_string());
-        env.set_named_global("*last-command*", res);
+        env.borrow_mut().with_scope(|env| {
+            env.set_named_global("*last-status*", status.into());
+            let res = env.alloc_string(res.to_string());
+            env.set_named_global("*last-command*", res);
+        });
     });
     (status, syntax_error)
 }
@@ -1572,6 +1534,10 @@ fn debug_if_interactive(env: &mut SloshVm) {
 /// stderr; returns false if there was one.  A form that fails to compile stops the rest, one
 /// that fails while running does not.
 fn exec_expression(res: String, env: &mut SloshVm) -> bool {
+    env.with_scope(|env| exec_expression_inner(res, env))
+}
+
+fn exec_expression_inner(res: String, env: &mut SloshVm) -> bool {
     let exps = read_expression_to_list(res, env);
     match exps {
         Ok(exps) => {
@@ -1584,7 +1550,10 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                 env.heap_sticky(*exp);
             }
             let mut ok = true;
+            // A scope for each form.  The forms themselves are held by the one around it.
+            let scope = env.begin_scope();
             for exp in &exps {
+                env.end_scope(scope);
                 let exp = *exp;
                 let line_num = env.line_num();
                 let mut state = CompileState::new_state(PROMPT_FN, line_num, None);

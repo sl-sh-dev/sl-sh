@@ -23,7 +23,9 @@ pub fn debug(env: &mut SloshVm) {
     if let Err(e) = con.history.set_file_name_and_load_history(&history) {
         println!("Error loading history: {e}");
     }
+    let scope = env.begin_scope();
     loop {
+        env.end_scope(scope);
         let res = match con.read_line(Prompt::from("DEBUG> "), None) {
             Ok(input) => input,
             Err(err) => match err.kind() {

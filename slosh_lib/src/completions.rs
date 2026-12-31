@@ -139,6 +139,7 @@ impl ShellCompleter {
             // XXX TODO- namespace this when we have namespaces.
             let i_val = env.intern("__completion_hook");
             if let Some(idx) = env.global_intern_slot(i_val) {
+                let scope = env.begin_scope();
                 let mut v: Vec<Value> = self
                     .args
                     .drain(..)
@@ -163,6 +164,7 @@ impl ShellCompleter {
                     _ => HookResult::Default,
                 };
                 v.drain(..).for_each(|val| env.heap_unsticky(val));
+                env.end_scope(scope);
                 res
             } else {
                 HookResult::Default

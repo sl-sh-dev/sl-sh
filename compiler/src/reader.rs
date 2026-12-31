@@ -1319,10 +1319,14 @@ impl<'vm> Reader<'vm> {
     }
 
     fn read_form(&mut self) -> Result<Option<Value>, ReadError> {
+        let scope = self.vm.begin_scope();
         self.vm.pause_gc();
         let mut buffer = String::new();
         let res = self.read_inner(&mut buffer, false, ReadReturn::None);
         self.vm.unpause_gc();
+        // Keep the form, not each part of it.
+        self.vm
+            .end_scope_with(scope, &res.as_ref().ok().copied().flatten());
         res
     }
 }
