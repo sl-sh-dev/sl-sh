@@ -415,16 +415,16 @@ fn compile_special(
                 let mut load_state = CompileState::new_state(name, 1, None);
                 load_state.chunk.dbg_args = Some(Vec::new());
                 // The compiled script's lambdas are only reachable from the heap once the
-                // wrapper lambda below is a constant of a chunk that is executing
-                // (exec_unrooted_chunk sticks those constants).  Pause GC across the
-                // compile and the wrapper allocation, then stick the wrapper: a collect
-                // before the enclosing chunk executes would otherwise sweep the wrapper
-                // and every lambda it holds, leaving stale handles in the constants that
-                // def into globals.  The enclosing chunk's exec_unrooted_chunk unsticks
-                // the wrapper when it finishes.  (Same pattern as compile_fn's pause
-                // around alloc_lambda and eval_exp's sticky around do_call.)  A load
-                // nested inside a loaded script leaves its wrapper stuck for the
-                // session: rare, bounded, and harmless.
+                // wrapper lambda below is a constant of a chunk that is executing.  Pause
+                // GC across the compile and the wrapper allocation, then stick the wrapper:
+                // a collect before the enclosing chunk executes would otherwise sweep the
+                // wrapper and every lambda it holds, leaving stale handles in the constants
+                // that def into globals.  (Same pattern as compile_fn's pause around
+                // alloc_lambda and eval_exp's sticky around do_call.)  The enclosing
+                // chunk's exec_unrooted_chunk releases only the sticky bits it set, so the
+                // wrapper's compile-time sticky stays for the session - one small lambda
+                // per load, with the script's definitions in globals anyway: rare, bounded,
+                // and harmless.
                 env.pause_gc();
                 let outcome = crate::load_eval::load(env, &mut load_state, name, 0)
                     .and_then(|()| load_state.chunk.encode0(RET, env.own_line()));
@@ -454,42 +454,20 @@ fn compile_special(
                     let new_doc_string =
                         load_one_expression(env, &mut inner, 0, *exp, name, doc_string, true)?;
                     doc_string = new_doc_string;
-                    // G4 (report-2026-12-30): the enclosing chunk's constants -
-                    // the lambdas compiled earlier in this same form - are not
-                    // stickied until the enclosing chunk runs, and it cannot run
-                    // until this form is fully compiled.  A collect inside the
-                    // inner exec would sweep them ("not a lambda!" when the
-                    // enclosing chunk finally stores or calls them).  Guard the
-                    // enclosing constants and the previous result across the
-                    // inner exec, restoring only what was not already stickied:
-                    // an outer window (e.g. the load wrapper) may hold some of
-                    // them, and the bit is not counted.
-                    let mut guarded: Vec<Value> = state.chunk.constants.clone();
-                    if !last.is_nil() {
-                        guarded.push(last);
-                    }
-                    let pre: Vec<bool> = guarded.iter().map(|c| env.heap_is_sticky(*c)).collect();
-                    for c in &guarded {
-                        env.heap_sticky(*c);
-                    }
-                    let res = exec_unrooted_chunk(env, Arc::new(inner.chunk));
-                    for (c, was) in guarded.iter().zip(pre.iter()) {
-                        if !*was {
-                            env.heap_unsticky(*c);
-                        }
-                    }
-                    last = res?;
+                    // The compile pause held by the entry points (load_one_expression,
+                    // eval_exp, exec_expression) covers the inner exec below: GC
+                    // cannot run while the enclosing form compiles, so the
+                    // constants compiled earlier in this same form cannot be
+                    // swept mid-compile.  (An earlier guard stickied the
+                    // enclosing constants with save-and-restore stickies
+                    // around the inner exec; the pause subsumes it - and the
+                    // guard's final step cleared `last`'s sticky bit even when
+                    // an outer window held it.)
+                    last = exec_unrooted_chunk(env, Arc::new(inner.chunk))?;
                 }
-                // `last` is only referenced by this Rust local until compile()
-                // below; guard it across compile's allocations as well.
-                if !last.is_nil() {
-                    env.heap_sticky(last);
-                }
-                let res = compile(env, state, last, result);
-                if !last.is_nil() {
-                    env.heap_unsticky(last);
-                }
-                res?;
+                // `last` is a Rust local until the compile() below compiles
+                // it; the surrounding compile pause keeps it from being swept.
+                compile(env, state, last, result)?;
             }
             Value::Special(i) => panic!("Unknown special {} is not special!", env.get_interned(i)),
             _ => panic!("compile_special called with something mundane!"),
@@ -553,10 +531,10 @@ fn compile_list(
                         _ => panic!("Invalid macro!"),
                     };
                     env.pause_gc();
-                    // G3 (report-2026-12-30): capture the outcome and unpause
-                    // before propagating it - the `?` used to skip the
-                    // unpause_gc, leaving GC paused for the rest of the session
-                    // (the heap then grows without bound).
+                    // Capture the outcome and unpause before propagating it -
+                    // the `?` used to skip the unpause_gc, leaving GC paused
+                    // for the rest of the session (the heap then grows without
+                    // bound).
                     let expanded = env.do_call(mac, cdr, caps);
                     env.unpause_gc();
                     let exp = expanded?;

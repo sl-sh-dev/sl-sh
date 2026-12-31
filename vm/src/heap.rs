@@ -537,14 +537,18 @@ impl Heap {
         value_op!(self, val, is_sticky, false)
     }
 
-    /// Root val against the GC until it is unrooted.  Unlike sticky - which
-    /// exec_unrooted_chunk releases when the chunk that stuck the value finishes
-    /// - a root is an independent bit and survives the chunk boundary: for
-    /// long-lived holders of heap values (the completion registry's captured
-    /// handlers, for one) that outlive the chunk that created them.  (G1,
-    /// report-2026-12-30: an inline handler registered from init.slosh or the
-    /// prompt was swept when its chunk's constants were unstickied, and TAB
-    /// then killed the shell.)
+    /// Root val against the GC until it is unrooted.  Unlike sticky, which
+    /// exec_unrooted_chunk releases when the chunk that stuck the value
+    /// finishes, a root is an independent bit that survives the chunk
+    /// boundary: for long-lived holders of heap values (the completion
+    /// registry's captured handlers, for one) that outlive the chunk that
+    /// created them.  An inline handler registered from init.slosh or the
+    /// prompt was once swept when its chunk's constants were unstickied,
+    /// and TAB then killed the shell.
+    ///
+    /// One owner per value: the bit is not counted, so two holders sharing
+    /// a value must keep their own reference count and unroot only at the
+    /// last reference (as the completion registry does).
     pub fn root(&mut self, val: Value) {
         value_op!(self, val, root, ());
     }
@@ -761,6 +765,22 @@ impl Heap {
         for v in greys.drain(..) {
             self.mark_trace(v);
         }
+        // trace_all_live pre-set FLAG_TRACED on every object that was live at
+        // the start, so the grey loop below skips trace() for them - and
+        // trace() is where properties are followed.  Queue the properties of
+        // the objects marked so far here; objects that become live later are
+        // reached through trace() in the loop.  Without this, a value only
+        // reachable through a property (set-prop on a live object) is swept
+        // while the object itself lives.
+        let live_props = self.props.take().expect("missing heap props");
+        for (key, vals) in &live_props {
+            if self.is_live(*key) {
+                for v in vals.values() {
+                    self.mark_trace(*v);
+                }
+            }
+        }
+        self.props = Some(live_props);
         while let Some(val) = self.greys.pop() {
             if !self.is_traced_and_set(val) {
                 self.trace(val);
@@ -887,11 +907,11 @@ mod tests {
 
     #[test]
     fn test_root_survives_sticky_window() {
-        // G1 (report-2026-12-30): a long-lived holder (the completion registry)
-        // roots its value while a chunk window has it stickied as a constant of
-        // the chunk that is running.  The window's unsticky at chunk end must
-        // not release the root, or the value is swept and the holder's handle
-        // dies ("Handle N is not a lambda!" when the handler is called).
+        // A long-lived holder (the completion registry) roots its value while
+        // a chunk window has it stickied as a constant of the chunk that is
+        // running.  The window's unsticky at chunk end must not release the
+        // root, or the value is swept and the holder's handle dies ("Handle N
+        // is not a lambda!" when the handler is called).
         let mut heap = Heap::default();
         let no_roots = |_heap: &mut Heap| -> VMResult<()> { Ok(()) };
         let v = heap.alloc_string("rooted".to_string(), MutState::Immutable, no_roots);
@@ -900,12 +920,17 @@ mod tests {
         heap.unsticky(v); // the window ends: only the sticky bit goes.
         heap.collect(no_roots);
         assert!(heap.is_live(v));
+        // The root counts as live: dropping FLAG_ROOT from clear_marks' check
+        // would leave the value itself alive (the ROOT bit still makes it
+        // live) but the counter at 0 - only this assertion would catch it.
+        assert_eq!(heap.live_objects(), 1);
         let Value::String(h) = v else { panic!() };
         assert_eq!(heap.get_string(h), "rooted");
         // Unrooted, it is collectible again.
         heap.unroot(v);
         heap.collect(no_roots);
         assert!(!heap.is_live(v));
+        assert_eq!(heap.live_objects(), 0);
     }
 
     #[test]

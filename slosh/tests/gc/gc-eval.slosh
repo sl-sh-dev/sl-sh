@@ -1,0 +1,17 @@
+#!/usr/bin/env slosh
+; Regression: eval compiles its form while the lambda inside it is only a
+; constant of a chunk that has not run; the pad allocations of surrounding
+; iterations collect mid-compile and sweep it, so the eval'd call dies with
+; "not a lambda!" (3 of 8 padding values crash at the tuned count 6000).
+; The eval pause covers pass1/compile/encode.
+;
+; go's body is kept exactly as in the original repro and there is no
+; (load ...) preamble: both shift the heap enough that the unfixed build no
+; longer crashes, which would make the test vacuous.  The final check uses
+; the err builtin for the same reason (no test.slosh import).
+
+(defn pad (n) (if (> n 0) (do (fn () n) (pad (- n 1))) nil))
+(defn go (n) (if (> n 0) (do (pad 1) (if (not (= (eval '((fn (x) (+ x 1)) 1)) 2)) (prn "BAD")) (go (- n 1))) (prn "h4 ok")))
+(go 6000)
+; eval must still produce the right value after the churn.
+(if (not (= (eval '((fn (x) (+ x 1)) 1)) 2)) (err :r3-bad))

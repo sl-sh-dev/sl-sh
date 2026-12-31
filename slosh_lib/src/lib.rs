@@ -1575,11 +1575,11 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
     let exps = read_expression_to_list(res, env);
     match exps {
         Ok(exps) => {
-            // G2 (report-2026-12-30): the not-yet-run forms live only in this
-            // Rust-local Vec; they are not GC roots, so a collect during an
-            // early form's run swept them and the next form's handle died
-            // ("Handle N is not a vector!" when pass1 reads it).  Sticky them
-            // all for the duration, balanced on every exit path.
+            // The not-yet-run forms live only in this Rust-local Vec; they
+            // are not GC roots, so a collect during an early form's run swept
+            // them and the next form's handle died ("Handle N is not a
+            // vector!" when pass1 reads it).  Sticky them all for the
+            // duration, balanced on every exit path.
             for exp in &exps {
                 env.heap_sticky(*exp);
             }
@@ -1588,12 +1588,24 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                 let exp = *exp;
                 let line_num = env.line_num();
                 let mut state = CompileState::new_state(PROMPT_FN, line_num, None);
-                if let Err(e) = pass1(env, &mut state, exp) {
+                // Compile each phase with GC paused: the compiled constants
+                // live only in this Rust-local state until exec_unrooted_chunk
+                // below sticks them for the run, and compilation allocates
+                // (macro expansions, comp-time inner execs).  Capture the
+                // outcome and unpause before any break so the counter stays
+                // balanced on every path.
+                env.pause_gc();
+                let p1 = pass1(env, &mut state, exp);
+                env.unpause_gc();
+                if let Err(e) = p1 {
                     eprintln!("Compile error (pass1), line {}: {}", env.line_num(), e);
                     ok = false;
                     break;
                 }
-                if let Err(e) = compile(env, &mut state, exp, 0) {
+                env.pause_gc();
+                let comp = compile(env, &mut state, exp, 0);
+                env.unpause_gc();
+                if let Err(e) = comp {
                     if e.key == "compile" || e.key == "read" {
                         eprintln!("Compile error, line {}: {}", env.line_num(), e);
                         ok = false;
@@ -1624,7 +1636,13 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                     break;
                 }
                 let chunk = Arc::new(state.chunk.clone());
-                match env.execute(chunk.clone()) {
+                // Run through exec_unrooted_chunk: the chunk's constants (the
+                // lambdas defined by this form) are only reachable from the
+                // Rust-local chunk until the run sticks them, and a top-level
+                // loop that allocates is enough to collect mid-run and sweep
+                // one the later forms still need ("Handle N is not a
+                // lambda!").
+                match sl_compiler::load_eval::exec_unrooted_chunk(env, chunk.clone()) {
                     Ok(res) => {
                         // (Not println!: it panics on a closed pipe.)
                         if !res.is_nil()
@@ -1729,7 +1747,7 @@ mod tests {
 
     #[test]
     fn test_exec_expression_forms_survive_gc() {
-        // G2 (report-2026-12-30): for -c/stdin text, the not-yet-run forms
+        // For -c/stdin text, the not-yet-run forms
         // lived only in a Rust-local Vec; a collect during an early form's run
         // swept them and the next form's handle died ("Handle N is not a
         // vector!" when pass1 read it).  The churn form forces collects mid-run;
@@ -1747,12 +1765,31 @@ mod tests {
     }
 
     #[test]
+    fn test_exec_expression_chunk_constants_survive_gc() {
+        // For -c text, the run used env.execute, which does not stick the
+        // chunk's constants: a top-level loop that allocates is enough to
+        // collect mid-run and sweep the lambda constant compiled earlier in
+        // the same form ("Handle N is not a lambda!" when (f 1) runs).  The
+        // run now goes through exec_unrooted_chunk, which sticks the
+        // constants for the duration of the run.
+        let tmp_dir = TempDir::with_prefix("test_exec_gc2").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        let ok = temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            exec_expression(
+                "(def w (fn (n) nil)) (do (def i 0) (while (< i 3000) (str i \"-\" i) (set! i (+ i 1))) (def f (fn (x) (+ x 1))) (if (= (f 1) 2) 1 (/ 1 0)))".to_string(),
+                &mut vm,
+            )
+        });
+        assert!(ok);
+    }
+
+    #[test]
     fn test_macro_error_does_not_leave_gc_paused() {
-        // G3 (report-2026-12-30): the `?` on the macro expansion in compile_list
-        // used to skip the unpause_gc, leaving GC paused for the rest of the
-        // session (the heap then grows without bound: the report measured the
-        // next handle at 21022 after a 20k-step churn, against 765 without the
-        // error).
+        // The `?` on the macro expansion in compile_list used to skip the
+        // unpause_gc, leaving GC paused for the rest of the session (the heap
+        // then grows without bound: the next handle measured 21022 after a
+        // 20k-step churn, against 765 without the error).
         let tmp_dir = TempDir::with_prefix("test_macro_gc").unwrap();
         let home_dir = tmp_dir.path().to_str();
         temp_env::with_var("HOME", home_dir, || {
@@ -1771,19 +1808,20 @@ mod tests {
 
     #[test]
     fn test_comp_time_inside_do_keeps_earlier_lambdas() {
-        // G4 (report-2026-12-30, repro D): a comp-time form inside a `do`
-        // ran its inner chunk while the enclosing chunk's constants - the
-        // lambdas compiled earlier in the same form - were unrooted, because
-        // the enclosing chunk cannot run until the form is fully compiled.
-        // A collect inside the churn swept them and (f1 1) then died with
-        // "not a lambda!".
+        // A comp-time form inside a `do` ran its inner chunk while the
+        // enclosing chunk's constants - the lambdas compiled earlier in the
+        // same form - were unrooted, because the enclosing chunk cannot run
+        // until the form is fully compiled.  A collect inside the churn swept
+        // them and (f1 1) then died with "not a lambda!".  The compile pause
+        // in exec_expression now covers the inner exec.
         let tmp_dir = TempDir::with_prefix("test_comptime_gc").unwrap();
         let home_dir = tmp_dir.path().to_str();
         temp_env::with_var("HOME", home_dir, || {
             let mut vm = new_slosh_vm_with_builtins();
-            // exec_expression (the `slosh -c` path) compiles with GC active,
-            // like the main-script path in the report's repro D; the exec()
-            // harness pauses GC across compilation, which would mask the bug.
+            // exec_expression (the `slosh -c` path) now pauses GC across
+            // pass1/compile, so the comp-time form's inner exec runs inside
+            // that window; before the fix it compiled with GC active and the
+            // churn swept the lambdas.
             assert!(exec_expression(
                 "(def churn (fn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil)))"
                     .to_string(),
@@ -1806,13 +1844,12 @@ mod tests {
 
     #[test]
     fn test_apply_special_quoted_args_survive_gc() {
-        // G5 (report-2026-12-30): apply_callable's Special branch built the
-        // quoted form out of unrooted pairs - a collect during the
-        // construction (inside quote_list's allocs or alloc_list_ro) could
-        // sweep them, leaving eval_exp compiling dead handles.  The report
-        // could not repro this deterministically, so stress the path under
-        // churn and check the result each round; a wrong result (/ 1 0)
-        // fails the round.
+        // apply_callable's Special branch built the quoted form out of
+        // unrooted pairs - a collect during the construction (inside
+        // quote_list's allocs or alloc_list_ro) could sweep them, leaving
+        // eval_exp compiling dead handles.  This could not be reproduced
+        // deterministically, so stress the path under churn and check the
+        // result each round; a wrong result (/ 1 0) fails the round.
         let tmp_dir = TempDir::with_prefix("test_apply_gc").unwrap();
         let home_dir = tmp_dir.path().to_str();
         temp_env::with_var("HOME", home_dir, || {

@@ -274,6 +274,11 @@ impl<ENV> GVm<ENV> {
     /// exec_unrooted_chunk releases when the chunk finishes), a root survives
     /// chunk boundaries.  For long-lived holders of heap values - the completion
     /// registry's captured handlers, for one.
+    ///
+    /// One owner per value: the bit is not counted, so a second holder sharing
+    /// the value must keep its own reference count and unroot only at the last
+    /// reference (as the completion registry does); two holders rooting and
+    /// unrooting independently would cancel each other out.
     pub fn heap_root(&mut self, val: Value) {
         self.heap_mut().root(val);
     }

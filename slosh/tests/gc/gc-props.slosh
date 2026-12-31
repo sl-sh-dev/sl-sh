@@ -1,0 +1,15 @@
+#!/usr/bin/env slosh
+; Regression: a property value is reachable only from the object's property
+; map; collect followed the keys but not the values, so a collect during the
+; churn swept the value and its slot was reused - get-prop then returned a
+; string from the churn instead of "prop-value".  collect now traces the
+; values of live keys.
+
+(load "test.slosh")
+(import test)
+
+(defn churn (n) (if (> n 0) (do (list 1 (str "x" n)) (churn (- n 1))) nil))
+(def obj (vec 1 2 3))
+(set-prop obj 'pp (str "prop" "-" "value"))
+(churn 5000)
+(assert-equal "prop-value" (get-prop obj 'pp))

@@ -3,21 +3,21 @@
 ; lambdas are only constants of a chunk that has not run; a comp-time form
 ; inside the loaded file runs its inner chunk (churn -> collects) mid-compile
 ; and sweeps them, leaving dead handles that the wrapper later defs into
-; globals ("Handle N is not a lambda!" - report 2026-12-30, repro C).  The
-; fix pauses GC across the compile window and roots the wrapper.  The driver
-; must define churn before loading so the loaded comp-time form can use it.
+; globals ("Handle N is not a lambda!").  The fix pauses GC across the
+; compile window and roots the wrapper.  The driver must define churn before
+; loading so the loaded comp-time form can use it.
 
 (load "test.slosh")
 (import test)
 
 (defn churn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil))
 
-(sh "rm -rf /tmp/sl-gc-lwin")
-(sh "mkdir -p /tmp/sl-gc-lwin")
+; A unique scratch dir per run: concurrent test runs must not collide.
+(def dir (get-temp "/tmp" "sl-gc-lwin"))
 ; The reader drops one backslash level: '%s\\n' reaches printf as '%s\n'.
-(sh "printf '%s\\n' '(defn lw-a (x) (+ x 1))' '(defn lw-b (x) (let (g (fn (y) (* y 2))) (g x)))' '(comp-time (churn 5000) nil)' '(defn lw-c (x) (+ x 3))' > /tmp/sl-gc-lwin/lwin.slosh")
+(sh (str "printf '%s\\n' '(defn lw-a (x) (+ x 1))' '(defn lw-b (x) (let (g (fn (y) (* y 2))) (g x)))' '(comp-time (churn 5000) nil)' '(defn lw-c (x) (+ x 3))' > " dir "/lwin.slosh"))
 
-(load "/tmp/sl-gc-lwin/lwin.slosh")
+(load (str dir "/lwin.slosh"))
 
 ; Pressure after the load: the wrapper must survive to run.
 (churn 5000)
@@ -26,4 +26,4 @@
 (assert-true (= (lw-b 4) 8))
 (assert-true (= (lw-c 1) 4))
 
-(sh "rm -rf /tmp/sl-gc-lwin")
+(sh (str "rm -rf " dir))

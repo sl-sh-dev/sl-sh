@@ -45,12 +45,19 @@ pub const BUILTINS: [(&str, &str); 5] = [
 /// Execute a chunk that may not be rooted, will make sure any allocated consts don't get GCed
 /// out from under it...
 pub fn exec_unrooted_chunk(vm: &mut SloshVm, chunk: Arc<Chunk>) -> VMResult<Value> {
+    // Only release what this call stuck: an outer window may hold the same
+    // value (a nested script sharing a constant with its parent, say), and
+    // clearing the bit here would drop the outer window's protection.
+    let mut stuck = Vec::with_capacity(chunk.constants.len());
     for constant in &chunk.constants {
-        vm.heap_sticky(*constant);
+        if !vm.heap_is_sticky(*constant) {
+            vm.heap_sticky(*constant);
+            stuck.push(*constant);
+        }
     }
     let res = vm.execute(chunk.clone());
-    for constant in &chunk.constants {
-        vm.heap_unsticky(*constant);
+    for constant in stuck {
+        vm.heap_unsticky(constant);
     }
     res
 }
@@ -78,6 +85,29 @@ pub fn run_reader(reader: &mut Reader) -> VMResult<Value> {
 }
 
 pub fn load_one_expression(
+    vm: &mut SloshVm,
+    state: &mut CompileState,
+    result: usize,
+    exp: Value,
+    name: &'static str,
+    doc_string: Option<Value>,
+    terminal: bool,
+) -> VMResult<Option<Value>> {
+    // Compile with GC paused: the compiled constants live only in this
+    // Rust-local state until the chunk runs (exec_unrooted_chunk sticks them
+    // then), and compilation itself allocates - macro expansions, comp-time
+    // inner execs, nested function bodies.  A collect mid-compile swept the
+    // not-yet-run parts.  Pause is a counter, so nested compiles (comp-time
+    // inside a form, a load inside a script) stay covered by the outermost
+    // pause.
+    vm.pause_gc();
+    let r = load_one_expression_inner(vm, state, result, exp, name, doc_string, terminal);
+    vm.unpause_gc();
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_one_expression_inner(
     vm: &mut SloshVm,
     state: &mut CompileState,
     result: usize,
@@ -320,12 +350,22 @@ fn eval_exp(vm: &mut SloshVm, exp: Value) -> VMResult<Value> {
     let line_num = 1;
     let mut state = CompileState::new_state("none/eval", line_num, None);
     state.chunk.dbg_args = Some(Vec::new());
-    pass1(vm, &mut state, exp)?;
-    compile(vm, &mut state, exp, 0)?;
-    state.chunk.encode0(RET, vm.own_line())?;
+    // Compile with GC paused (see load_one_expression): the form's lambdas
+    // are constants of a Rust-local chunk until the wrapper below holds it,
+    // and the wrapper's own alloc_lambda could collect mid-window and sweep
+    // them (a collect reading dead handles on an unlucky heap size).
+    vm.pause_gc();
+    let outcome = pass1(vm, &mut state, exp)
+        .and_then(|()| compile(vm, &mut state, exp, 0))
+        .and_then(|()| state.chunk.encode0(RET, vm.own_line()));
     let chunk = Arc::new(state.chunk.clone());
     let l = vm.alloc_lambda(chunk.clone());
     vm.heap_sticky(l);
+    vm.unpause_gc();
+    if let Err(e) = outcome {
+        vm.heap_unsticky(l);
+        return Err(e);
+    }
     let ret = vm.do_call(chunk, &[], None);
     vm.heap_unsticky(l);
     ret
@@ -344,11 +384,10 @@ fn eval(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
 
 fn quote_list(vm: &mut SloshVm, exp: Value) -> Value {
     if matches!(exp, Value::List(_, _) | Value::Pair(_)) {
-        // G5 (report-2026-12-30): the intermediate pair lives only in this
-        // Rust local between the two allocs; a collect during the second
-        // alloc would sweep it, leaving the outer pair with a dead cdr.
-        // Pause is a counter, so this nests safely inside apply_callable's
-        // window.
+        // The intermediate pair lives only in this Rust local between the
+        // two allocs; a collect during the second alloc would sweep it,
+        // leaving the outer pair with a dead cdr.  Pause is a counter, so
+        // this nests safely inside apply_callable's window.
         vm.pause_gc();
         let cdr = vm.alloc_pair_ro(exp, Value::Nil);
         let q_i = vm.specials().quote;
@@ -394,13 +433,14 @@ pub fn apply_callable(vm: &mut SloshVm, lambda: Value, args: &[Value]) -> VMResu
             apply_callable(vm, lambda, args)
         }
         Value::Special(_i) => {
-            // G5 (report-2026-12-30): the quoted pairs and the list built here
-            // live only in Rust locals until `exp` is stickied; a collect during
-            // the construction (quote_list's allocs, alloc_list_ro) would sweep
-            // them, leaving eval_exp compiling dead handles.  Pause across the
-            // construction and sticky `exp` before unpausing.  (The continuation
-            // branch below is safe without a window: its args are register-rooted,
-            // it makes a single alloc, and it sticks immediately.)
+            // The quoted pairs and the list built here live only in Rust
+            // locals until `exp` is stickied; a collect during the
+            // construction (quote_list's allocs, alloc_list_ro) would sweep
+            // them, leaving eval_exp compiling dead handles.  Pause across
+            // the construction and sticky `exp` before unpausing.  (The
+            // continuation branch below is safe without a window: its args
+            // are register-rooted, it makes a single alloc, and it sticks
+            // immediately.)
             vm.pause_gc();
             let mut args_t;
             let mut args = if contains_list(args) {

@@ -3,8 +3,8 @@
 ; allocating the result; the intermediate pairs are not GC roots, so a collect
 ; that fires mid-build (the pair storage is cold - capacity 512, doubling as
 ; the heap fills - so an 8192-pair chain crosses it deterministically) sweeps
-; them.  Without the fix the chain comes back cyclic or dead (report
-; 2026-12-30, repro A: "BAD cycle"); walking every cdr with a cycle guard
+; them.  Without the fix the chain comes back cyclic or dead (the original
+; repro printed "BAD cycle"); walking every cdr with a cycle guard
 ; turns that into a failed assertion instead of a hang.
 ;
 ; Note: the comparisons bind through let first - a user-function call directly
