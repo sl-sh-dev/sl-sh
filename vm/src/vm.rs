@@ -14,6 +14,8 @@ pub mod macros;
 mod call;
 mod call_collection;
 mod exec_loop;
+mod scope;
+pub use scope::{Held, Scope};
 
 /// Size (in elements/Values) of the stack.
 pub const STACK_CAP: usize = 1024;
@@ -50,6 +52,10 @@ pub struct GVm<ENV> {
     current_ip_ptr: *const u8,
     callframe_id: usize,
     defers: Vec<Value>,
+    /// Values Rust code holds, see scope.rs.
+    kept: Vec<Value>,
+    /// The chunks do_call and execute are running: their constants are roots.
+    running: Vec<Arc<Chunk>>,
     env: ENV,
 }
 
@@ -99,6 +105,8 @@ impl<ENV> GVm<ENV> {
             current_ip_ptr: DEAD_CODE.as_ptr(),
             callframe_id: 0,
             defers: Vec::new(),
+            kept: Vec::new(),
+            running: Vec::new(),
             env,
         }
     }
@@ -445,6 +453,7 @@ impl<ENV> GVm<ENV> {
         params: &[Value],
         caps: Option<&[Handle]>,
     ) -> VMResult<Value> {
+        self.running.push(chunk.clone());
         let mut vm_state = self.save_state();
         self.this_fn = None;
         self.on_error = None;
@@ -480,6 +489,7 @@ impl<ENV> GVm<ENV> {
         }
         let res = self.execute2(chunk).map(|_| self.stack(self.stack_top));
         self.restore_state(&mut vm_state);
+        self.running.pop();
         res
     }
 
@@ -497,7 +507,10 @@ impl<ENV> GVm<ENV> {
 
         // Return on error without resetting the VM.
         // This is to allow debugging a live image/vm.
-        self.execute2(chunk)?;
+        self.running.push(chunk.clone());
+        let res = self.execute2(chunk);
+        self.running.pop();
+        res?;
         let res = self.stack(self.stack_top);
 
         self.stack_top = stack_top;

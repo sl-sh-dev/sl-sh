@@ -493,6 +493,12 @@ impl<ENV> GVm<ENV> {
 
     fn mark_roots(&mut self, heap: &mut Heap) -> VMResult<()> {
         self.globals.mark(heap);
+        for val in &self.kept {
+            heap.mark(*val);
+        }
+        for chunk in &self.running {
+            heap.mark_chunk(chunk);
+        }
         // TODO- add a bound to ENV so we can call a mark_roots?  I think we need this for the
         // temporarily held doc_string for instance but also generally useful?
         // stack_max is the top register in use (at rest it holds the last result), so include it.

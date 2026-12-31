@@ -631,7 +631,7 @@ impl Heap {
         self.greys.push(val);
     }
 
-    fn mark_chunk(&mut self, chunk: &Chunk) {
+    pub(crate) fn mark_chunk(&mut self, chunk: &Chunk) {
         for constant in &chunk.constants {
             self.mark_trace(*constant);
         }

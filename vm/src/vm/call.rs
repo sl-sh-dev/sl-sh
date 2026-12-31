@@ -152,26 +152,28 @@ impl<ENV> GVm<ENV> {
                 let last_reg = (first_reg + num_args + 1) as usize;
                 let f = &self.builtins[f_idx as usize];
                 let regs = self.register_slice();
+                let scope = self.begin_scope();
 
-                let res =
-                    (f.func)(self, &regs[(first_reg + 1) as usize..last_reg]).map_err(|e| {
-                        if self.err_frame().is_some() {
-                            // We should be OK making the frame here only when needed.  If a builtin
-                            // calls bytecode it should be using do_call() which will restore state.
-                            let frame = self.make_call_frame(chunk.clone(), lambda, false);
-                            let first_arg = self.stack_top + first_reg as usize + 1;
-                            // Only the Rust error holds a Lisp error's object.
-                            let err_obj = match &e.obj {
-                                VMErrorObj::Object(obj) => Some(*obj),
-                                VMErrorObj::Message(_) => None,
-                            };
-                            let call_frame =
-                                self.new_call_frame(frame, first_arg, num_args as usize, err_obj);
-                            mov_register!(self, first_reg as usize, call_frame);
-                            self.stack_top += first_reg as usize;
-                        }
-                        (e, chunk.clone())
-                    })?;
+                let res = (f.func)(self, &regs[(first_reg + 1) as usize..last_reg]).map_err(|e| {
+                    if self.err_frame().is_some() {
+                        // We should be OK making the frame here only when needed.  If a builtin
+                        // calls bytecode it should be using do_call() which will restore state.
+                        let frame = self.make_call_frame(chunk.clone(), lambda, false);
+                        let first_arg = self.stack_top + first_reg as usize + 1;
+                        // Only the Rust error holds a Lisp error's object.
+                        let err_obj = match &e.obj {
+                            VMErrorObj::Object(obj) => Some(*obj),
+                            VMErrorObj::Message(_) => None,
+                        };
+                        let call_frame =
+                            self.new_call_frame(frame, first_arg, num_args as usize, err_obj);
+                        mov_register!(self, first_reg as usize, call_frame);
+                        self.stack_top += first_reg as usize;
+                    }
+                    (e, chunk.clone())
+                });
+                self.end_scope(scope);
+                let res = res?;
                 Ok(self.finish_special_call(chunk, tail_call, first_reg, res))
             }
             Value::Lambda(handle) => {
