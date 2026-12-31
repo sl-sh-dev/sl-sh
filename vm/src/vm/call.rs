@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{CallFrame, Chunk, Continuation, GVm, VMError, VMResult, Value};
+use crate::{CallFrame, Chunk, Continuation, GVm, VMError, VMErrorObj, VMResult, Value};
 
 impl<ENV> GVm<ENV> {
     /// Setup the rest (&) arguments for a callable.
@@ -159,9 +159,14 @@ impl<ENV> GVm<ENV> {
                             // We should be OK making the frame here only when needed.  If a builtin
                             // calls bytecode it should be using do_call() which will restore state.
                             let frame = self.make_call_frame(chunk.clone(), lambda, false);
-                            self.pause_gc(); // We might have allocated incoming params that are not rooted yet (see the CCC opcode for instance).
-                            let call_frame = self.alloc_callframe(frame);
-                            self.unpause_gc();
+                            let first_arg = self.stack_top + first_reg as usize + 1;
+                            // Only the Rust error holds a Lisp error's object.
+                            let err_obj = match &e.obj {
+                                VMErrorObj::Object(obj) => Some(*obj),
+                                VMErrorObj::Message(_) => None,
+                            };
+                            let call_frame =
+                                self.new_call_frame(frame, first_arg, num_args as usize, err_obj);
                             mov_register!(self, first_reg as usize, call_frame);
                             self.stack_top += first_reg as usize;
                         }
@@ -178,9 +183,8 @@ impl<ENV> GVm<ENV> {
                 }
                 if !tail_call {
                     let frame = self.make_call_frame(chunk, lambda, true);
-                    self.pause_gc(); // We might have allocated incoming params that are not rooted yet (see the CCC opcode for instance).
-                    let aframe = self.alloc_callframe(frame);
-                    self.unpause_gc();
+                    let first_arg = self.stack_top + first_reg as usize + 1;
+                    let aframe = self.new_call_frame(frame, first_arg, num_args as usize, None);
                     mov_register!(self, first_reg as usize, aframe);
                     self.stack_top += first_reg as usize;
                 }
@@ -212,23 +216,18 @@ impl<ENV> GVm<ENV> {
                 // Put the heap back, if this doesn't happen will panic on next access attempt.
                 self.heap = Some(heap);
 
-                let frame = if !tail_call {
+                if !tail_call {
                     let frame = self.make_call_frame(chunk, lambda, true);
+                    let first_arg = self.stack_top + first_reg as usize + 1;
+                    let aframe = self.new_call_frame(frame, first_arg, num_args as usize, None);
+                    *self.stack_mut(stack_top + first_reg as usize) = aframe;
                     self.stack_top += first_reg as usize;
-                    Some(frame)
                 } else {
                     assert_eq!(first_reg, 0);
-                    None
-                };
+                }
                 self.stack_max = self.stack_top + l.input_regs + l.extra_regs;
                 self.this_fn = Some(lambda);
                 self.ip_ptr = get_code!(l);
-                if let Some(frame) = frame {
-                    self.pause_gc(); // We might have allocated incoming params that are not rooted yet (see the CCC opcode for instance).
-                    let aframe = self.alloc_callframe(frame);
-                    self.unpause_gc();
-                    *self.stack_mut(stack_top + first_reg as usize) = aframe;
-                }
                 self.clear_opts(&l, first_reg, num_args);
                 Ok(l)
             }

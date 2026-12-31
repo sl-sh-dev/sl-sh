@@ -1782,6 +1782,40 @@ mod tests {
     }
 
     #[test]
+    fn test_calls_do_not_grow_the_heap() {
+        // The GC was paused while a call frame was allocated, so code that only makes calls never
+        // collected: every frame stayed (90 bytes a call).
+        let tmp_dir = TempDir::with_prefix("test_call_frames").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let mut vm = new_slosh_vm_with_builtins();
+            let calls = "(def f (fn (n) n)) (def i 0) (while (< i 100000) (f i) (set! i (+ i 1)))";
+            assert!(exec_expression(calls.to_string(), &mut vm));
+            let live = vm.live_objects();
+            assert!(live < 20_000, "{live} objects after 100,000 calls");
+        });
+    }
+
+    #[test]
+    fn test_call_frame_allocation_keeps_arguments() {
+        // Allocating the frame of a call can collect: its arguments (the continuation call/cc makes
+        // among them) and the rest list must survive.
+        let tmp_dir = TempDir::with_prefix("test_frame_args").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let mut vm = new_slosh_vm_with_builtins();
+            vm.set_gc_stress(true);
+            for code in [
+                "(if (= (call/cc (fn (k) (k (str \"a\" \"b\")))) \"ab\") 1 (/ 1 0))",
+                r#"(def f (fn (a & c) (list a c)))
+                   (if (= (str (f (str 1 2) (str 3) (str 4))) "(\"12\" (\"3\" \"4\"))") 1 (/ 1 0))"#,
+                r#"(def g (fn (x) (fn (a & c) (list x a c))))
+                   (if (= (str ((g (str 0)) (str 1 2) (str 3))) "(\"0\" \"12\" (\"3\"))") 1 (/ 1 0))"#,
+            ] {
+                assert!(exec_expression(code.to_string(), &mut vm), "{code}");
+            }
+        });
+    }
+
+    #[test]
     fn test_last_result_is_a_root() {
         // At the prompt the last result stays in the bottom register.  It was not marked, so it
         // was swept, and then marked as live once a call (the prompt or the line handler) put its

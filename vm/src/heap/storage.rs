@@ -80,6 +80,15 @@ impl<T: Clone> Storage<T> {
         }
     }
 
+    /// Hold at least capacity objects before the next collection (never shrinks).
+    pub fn grow_to(&mut self, capacity: usize) {
+        if capacity > self.capacity {
+            self.capacity = capacity;
+            self.flags.reserve(capacity - self.flags.len());
+            self.vals.reserve(capacity - self.vals.len() + 1);
+        }
+    }
+
     pub fn clear_marks(&mut self) {
         self.live_objects = 0;
         self.next_free = 0;

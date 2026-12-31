@@ -223,6 +223,31 @@ impl<ENV> GVm<ENV> {
         res
     }
 
+    /// Allocate the frame of a call that is being set up.  Its nargs arguments may be past
+    /// stack_max (the CCC opcode puts one there), and held may be in no register at all: mark them
+    /// if this collects.
+    pub(crate) fn new_call_frame(
+        &mut self,
+        frame: CallFrame,
+        first_arg: usize,
+        nargs: usize,
+        held: Option<Value>,
+    ) -> Value {
+        let mut heap = self.heap.take().expect("VM must have a Heap!");
+        let res = heap.alloc_callframe(frame, |heap| {
+            self.mark_roots(heap)?;
+            for i in first_arg..first_arg + nargs {
+                heap.mark(self.stack(i));
+            }
+            if let Some(held) = held {
+                heap.mark(held);
+            }
+            Ok(())
+        });
+        self.heap = Some(heap);
+        res
+    }
+
     /// Allocate a Value on the heap.  Moving a value to the heap is useful for captured variable
     /// for instance.
     pub fn alloc_value(&mut self, val: Value) -> Value {
@@ -321,6 +346,11 @@ impl<ENV> GVm<ENV> {
         let n = heap.live_objects();
         self.heap = Some(heap);
         Ok(n)
+    }
+
+    /// The number of objects on the heap, counting the garbage the next collection will free.
+    pub fn live_objects(&self) -> usize {
+        self.heap().live_objects()
     }
 
     pub fn get_heap_property(&self, key_val: Value, prop: &str) -> Option<Value> {

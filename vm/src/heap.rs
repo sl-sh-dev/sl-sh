@@ -861,6 +861,15 @@ impl Heap {
         // Drop unreachable files so they are closed (flushed first if buffered): a file Lisp
         // never closes must not hold its fd for the rest of the session.
         self.ios.set_all_dead(HeapIo::closed());
+        // A collection costs about as much as there are live objects, whichever storage was full:
+        // let each one take that many before the next.  (Not ios, see new, nor continuations: each
+        // has a copy of the stack.)
+        let live = self.live_objects();
+        self.objects.grow_to(live);
+        self.callframes.grow_to(live);
+        self.errors.grow_to(live);
+        self.pairs.grow_to(live);
+        self.values.grow_to(live);
     }
 
     pub fn live_objects(&self) -> usize {
