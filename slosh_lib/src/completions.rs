@@ -140,15 +140,7 @@ impl ShellCompleter {
             let i_val = env.intern("__completion_hook");
             if let Some(idx) = env.global_intern_slot(i_val) {
                 let scope = env.begin_scope();
-                let mut v: Vec<Value> = self
-                    .args
-                    .drain(..)
-                    .map(|a| {
-                        let val = env.alloc_string(a);
-                        env.heap_sticky(val);
-                        val
-                    })
-                    .collect();
+                let v: Vec<Value> = self.args.drain(..).map(|a| env.alloc_string(a)).collect();
                 let res = match env.get_global(idx) {
                     Value::Lambda(h) => {
                         let l = env.get_lambda(h);
@@ -163,7 +155,6 @@ impl ShellCompleter {
                     }
                     _ => HookResult::Default,
                 };
-                v.drain(..).for_each(|val| env.heap_unsticky(val));
                 env.end_scope(scope);
                 res
             } else {

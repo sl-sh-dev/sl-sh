@@ -322,13 +322,10 @@ fn get_color_closure() -> Option<ColorClosure> {
             ENV.with(|renv| {
                 renv.borrow_mut().with_scope(|env| {
                     let param = env.alloc_string(input.to_string());
-                    env.heap_sticky(param);
-                    let res = match apply_callable(env, handler, &[param]) {
+                    match apply_callable(env, handler, &[param]) {
                         Ok(val) => result_text(env, val),
                         Err(e) => format!("ERROR {e}"),
-                    };
-                    env.heap_unsticky(param);
-                    res
+                    }
                 })
             })
         }) as ColorClosure)
@@ -618,11 +615,9 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         SHELL_ENV.with(|jobs| shell::startup::init(&config, &mut jobs.borrow_mut()));
         ENV.with(|renv| {
             renv.borrow_mut().with_scope(|env| {
-                env.pause_gc();
                 set_builtins(env);
                 modify_vm(env);
                 set_shell_builtins(env);
-                env.unpause_gc();
             });
         });
         let posix_first = config.posix_first();
@@ -1543,14 +1538,6 @@ fn exec_expression_inner(res: String, env: &mut SloshVm) -> bool {
     let exps = read_expression_to_list(res, env);
     match exps {
         Ok(exps) => {
-            // The not-yet-run forms live only in this Rust-local Vec; they
-            // are not GC roots, so a collect during an early form's run swept
-            // them and the next form's handle died ("Handle N is not a
-            // vector!" when pass1 reads it).  Sticky them all for the
-            // duration, balanced on every exit path.
-            for exp in &exps {
-                env.heap_sticky(*exp);
-            }
             let mut ok = true;
             // A scope for each form.  The forms themselves are held by the one around it.
             let scope = env.begin_scope();
@@ -1624,9 +1611,6 @@ fn exec_expression_inner(res: String, env: &mut SloshVm) -> bool {
                         ok = false;
                     }
                 }
-            }
-            for exp in &exps {
-                env.heap_unsticky(*exp);
             }
             ok
         }
