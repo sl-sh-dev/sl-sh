@@ -304,11 +304,18 @@ impl<ENV> GVm<ENV> {
         Ok(())
     }
 
-    /// If we are tail calling a builtin with no call frame then exit loop early.
-    /// Need to check this for some lambda -> builtin tail calls so SRET does not execute and
-    /// munge the return.
-    fn tail_builtin_exit(&self, lambda: Value) -> bool {
-        matches!(lambda, Value::Builtin(_)) && self.call_frame().is_none()
+    /// If a tail call has its result already (a builtin or a collection) and there is no call frame
+    /// then exit the loop: the SRET after it would replace the result.
+    fn tail_call_exit(&self, lambda: Value) -> bool {
+        let lambda = lambda.unref(self);
+        matches!(
+            lambda,
+            Value::Builtin(_)
+                | Value::Map(_)
+                | Value::Vector(_)
+                | Value::Pair(_)
+                | Value::List(_, _)
+        ) && self.call_frame().is_none()
     }
 
     /** Implementation of the INC bytecode. */
@@ -422,10 +429,13 @@ impl<ENV> GVm<ENV> {
         }
         let mut opcode = NOP;
         loop {
-            if wide && opcode != WIDE {
+            if !wide {
+                self.current_ip_ptr = self.ip_ptr;
+            } else if opcode != WIDE {
                 wide = false;
+                self.current_ip_ptr = self.ip_ptr;
             }
-            self.current_ip_ptr = self.ip_ptr;
+            // Else current_ip_ptr stays at the WIDE: an instruction can be run again from there.
             opcode = decode_u8!(self.ip_ptr);
             match opcode {
                 NOP => {}
@@ -650,7 +660,7 @@ impl<ENV> GVm<ENV> {
                 TCALL => {
                     let (lambda, num_args) = decode2!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
-                    let done = self.tail_builtin_exit(lambda);
+                    let done = self.tail_call_exit(lambda);
                     chunk = self.make_call(lambda, chunk, 0, num_args, true)?;
                     if done {
                         return Ok(());
@@ -664,7 +674,7 @@ impl<ENV> GVm<ENV> {
                     };
                     let num_args = decode1!(self.ip_ptr, wide);
                     let lambda = self.get_global(idx);
-                    let done = self.tail_builtin_exit(lambda);
+                    let done = self.tail_call_exit(lambda);
                     chunk = self.make_call(lambda, chunk, 0, num_args, true)?;
                     if done {
                         return Ok(());
