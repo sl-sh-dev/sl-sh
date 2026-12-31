@@ -176,15 +176,15 @@ fn get_home_dir() -> Option<PathBuf> {
 }
 
 pub fn load_test(env: &mut SloshVm) {
-    match load_internal(env, "test.slosh") {
-        Ok(_) => {}
+    match env.with_scope(|env| load_internal(env, "test.slosh").map(|_| ())) {
+        Ok(()) => {}
         Err(err) => eprintln!("ERROR: {err}"),
     }
 }
 
 pub fn load_builtins_lisp(env: &mut SloshVm) -> VMResult<()> {
     for (name, _) in BUILTINS.iter() {
-        load_internal(env, name)?;
+        env.with_scope(|env| load_internal(env, name).map(|_| ()))?;
     }
     Ok(())
 }
@@ -192,29 +192,29 @@ pub fn load_builtins_lisp(env: &mut SloshVm) -> VMResult<()> {
 pub fn load_builtins_lisp_less_sloshrc(env: &mut SloshVm) -> VMResult<()> {
     for (name, _) in BUILTINS.iter() {
         if SLSHRC_NAME != *name {
-            load_internal(env, name)?;
+            env.with_scope(|env| load_internal(env, name).map(|_| ()))?;
         }
     }
     Ok(())
 }
 
 pub fn load_core(env: &mut SloshVm) {
-    match load_internal(env, CORE_LISP_NAME) {
-        Ok(_) => {}
+    match env.with_scope(|env| load_internal(env, CORE_LISP_NAME).map(|_| ())) {
+        Ok(()) => {}
         Err(err) => eprintln!("ERROR: {err}"),
     }
 }
 
 pub fn load_color(env: &mut SloshVm) {
-    match load_internal(env, COLORS_LISP_NAME) {
-        Ok(_) => {}
+    match env.with_scope(|env| load_internal(env, COLORS_LISP_NAME).map(|_| ())) {
+        Ok(()) => {}
         Err(err) => eprintln!("ERROR: {err}"),
     }
 }
 
 fn load_core_slosh() {
     ENV.with(|renv| {
-        renv.borrow_mut().with_scope(load_core);
+        load_core(&mut renv.borrow_mut());
     });
 }
 
@@ -1768,10 +1768,9 @@ mod tests {
         let tmp_dir = TempDir::with_prefix("test_kept").unwrap();
         temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
             let mut vm = new_slosh_vm_with_builtins();
-            vm.with_scope(|vm| {
-                load_core(vm);
-                add_builtin(vm, "kept", kept, "");
-            });
+            load_core(&mut vm);
+            assert_eq!(vm.kept_values(), 0);
+            vm.with_scope(|vm| add_builtin(vm, "kept", kept, ""));
             assert_eq!(vm.kept_values(), 0);
             for code in [
                 "(list 1 2)",
