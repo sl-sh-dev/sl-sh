@@ -13,6 +13,14 @@ pub mod io;
 mod storage;
 pub mod vm_hashmap;
 
+/// A lambda that defer added and that has not run yet.
+#[derive(Clone, Copy, Debug)]
+pub struct Defer {
+    /// Different each time: a defer that captures nothing has the same lambda in each pass of a loop.
+    pub id: usize,
+    pub lambda: Value,
+}
+
 #[derive(Clone, Debug)]
 pub struct CallFrame {
     pub id: usize,
@@ -21,7 +29,7 @@ pub struct CallFrame {
     pub current_ip: *const u8,
     pub stack_top: usize,
     pub this_fn: Option<Value>,
-    pub defers: Vec<Value>,
+    pub defers: Vec<Defer>,
     pub on_error: Option<Value>,
     pub called: Value,
 }
@@ -603,7 +611,7 @@ impl Heap {
             self.mark_trace(this_fn);
         }
         for defer in &call_frame.defers {
-            self.mark_trace(*defer);
+            self.mark_trace(defer.lambda);
         }
         if let Some(on_error) = call_frame.on_error {
             self.mark_trace(on_error);
@@ -729,7 +737,7 @@ impl Heap {
             greys.push(this_fn);
         }
         for defer in &frame.defers {
-            greys.push(*defer);
+            greys.push(defer.lambda);
         }
         if let Some(on_error) = frame.on_error {
             greys.push(on_error);
@@ -1012,7 +1020,10 @@ mod tests {
                 h.alloc_callframe(frame(v, |f, v| f.this_fn = Some(v)), no_roots)
             }),
             ("frame defer", |h, v| {
-                h.alloc_callframe(frame(v, |f, v| f.defers.push(v)), no_roots)
+                h.alloc_callframe(
+                    frame(v, |f, v| f.defers.push(Defer { id: 1, lambda: v })),
+                    no_roots,
+                )
             }),
             ("frame on_error", |h, v| {
                 h.alloc_callframe(frame(v, |f, v| f.on_error = Some(v)), no_roots)

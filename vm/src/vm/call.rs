@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::{Unwind, unwind_error};
-use crate::{CallFrame, Chunk, Continuation, GVm, Handle, SRET, VMError, VMResult, Value};
+use crate::{CallFrame, Chunk, Continuation, Defer, GVm, Handle, SRET, VMError, VMResult, Value};
 
 impl<ENV> GVm<ENV> {
     /// Setup the rest (&) arguments for a callable.  This allocates: the caller makes sure the
@@ -32,7 +32,7 @@ impl<ENV> GVm<ENV> {
 
     /// If the function that runs is one the continuation goes back into: the defers it had when the
     /// continuation was captured.
-    fn defers_in_continuation<'a>(&'a self, k: &'a Continuation) -> Option<&'a [Value]> {
+    fn defers_in_continuation<'a>(&'a self, k: &'a Continuation) -> Option<&'a [Defer]> {
         let run = self.roots.nested.last()?;
         let top = self.roots.stack.top();
         let id = self.call_frame().map(|frame| frame.id);
@@ -78,7 +78,7 @@ impl<ENV> GVm<ENV> {
             let goes_on = stays.is_some();
             let keep = stays.map_or(0, |stays| {
                 let both = stays.iter().zip(&self.roots.defers);
-                both.take_while(|(a, b)| a == b).count()
+                both.take_while(|(a, b)| a.id == b.id).count()
             });
             if self.roots.defers.len() > keep {
                 return if left_caller {
@@ -112,7 +112,7 @@ impl<ENV> GVm<ENV> {
         let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
         // It must run, also if the stack is full.
         let limit = self.roots.stack.use_reserve();
-        let chunk = self.make_call(defer, chunk, first_reg, 0, false);
+        let chunk = self.make_call(defer.lambda, chunk, first_reg, 0, false);
         self.roots.stack.set_limit(limit);
         chunk
     }

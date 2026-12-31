@@ -55,6 +55,7 @@ pub struct GVm<ENV> {
     /// The builtin call that is running (one that has ended if none is), and the last id used.
     call_id: usize,
     last_call_id: usize,
+    last_defer_id: usize,
     env: ENV,
 }
 
@@ -86,6 +87,7 @@ impl<ENV> GVm<ENV> {
             native_stack: 0,
             call_id: 0,
             last_call_id: 0,
+            last_defer_id: 0,
             env,
         }
     }
@@ -627,7 +629,7 @@ impl<ENV> GVm<ENV> {
                 // As if each has a builtin of its own: a continuation captured in it is gone then.
                 self.last_call_id += 1;
                 self.call_id = self.last_call_id;
-                self.call_value(defer, &[])?;
+                self.call_value(defer.lambda, &[])?;
             }
             if self.leave_function().is_none() {
                 return Ok(());

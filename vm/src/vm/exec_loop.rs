@@ -1,8 +1,8 @@
 use crate::opcodes::*;
 use crate::vm_hashmap::{VMHashMap, ValHash};
 use crate::{
-    CallFrame, Chunk, Continuation, Error, GVm, PairIter, VMError, VMErrorObj, VMResult, Value,
-    from_i56,
+    CallFrame, Chunk, Continuation, Defer, Error, GVm, PairIter, VMError, VMErrorObj, VMResult,
+    Value, from_i56,
 };
 use std::marker::PhantomData;
 use std::num::TryFromIntError;
@@ -940,7 +940,9 @@ impl<ENV> GVm<ENV> {
                 DFR => {
                     let lambda = decode1!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
-                    self.roots.defers.push(lambda);
+                    self.last_defer_id += 1;
+                    let id = self.last_defer_id;
+                    self.roots.defers.push(Defer { id, lambda });
                 }
                 DFRPOP => {
                     if !self.roots.defers.is_empty() {

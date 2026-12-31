@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::rooted::RootTable;
 use super::stack::Stack;
-use crate::{CallFrame, Chunk, Globals, Heap, Value};
+use crate::{CallFrame, Chunk, Defer, Globals, Heap, Value};
 
 /// A chunk execute_chunk or call_value is running, and the state of the code around it to restore after.
 pub(super) struct Nested {
@@ -26,7 +26,7 @@ pub(super) struct Nested {
     pub current_ip: *const u8,
     pub this_fn: Option<Value>,
     pub on_error: Option<Value>,
-    pub defers: Vec<Value>,
+    pub defers: Vec<Defer>,
 }
 
 /// A call to a continuation that was captured outside the builtin it is called in.
@@ -42,7 +42,7 @@ pub(super) struct Roots {
     pub stack: Stack,
     pub this_fn: Option<Value>,
     pub on_error: Option<Value>,
-    pub defers: Vec<Value>,
+    pub defers: Vec<Defer>,
     pub err_frame: Option<CallFrame>,
     /// What execute_chunk and call_value are running.
     pub nested: Vec<Nested>,
@@ -91,7 +91,7 @@ impl Roots {
             .iter()
             .chain(&*this_fn)
             .chain(&*on_error)
-            .chain(&*defers)
+            .chain(defers.iter().map(|defer| &defer.lambda))
             .chain(&*kept)
         {
             heap.mark(*val);
@@ -116,7 +116,8 @@ impl Roots {
         } in nested
         {
             heap.mark_chunk(chunk);
-            for val in this_fn.iter().chain(&*on_error).chain(&*defers) {
+            let defers = defers.iter().map(|defer| &defer.lambda);
+            for val in this_fn.iter().chain(&*on_error).chain(defers) {
                 heap.mark(*val);
             }
         }
