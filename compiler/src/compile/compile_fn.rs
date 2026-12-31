@@ -15,6 +15,7 @@ pub fn mk_state(
     let mut new_state =
         CompileState::new_state(state.chunk.file_name, line, Some(state.symbols.clone()));
     let args_iter: Vec<Value> = get_args_iter(env, args, "fn")?.collect();
+    env.keep_all(&args_iter);
     let mut opt = false;
     let mut rest = false;
     let mut opt_comps = Vec::new();

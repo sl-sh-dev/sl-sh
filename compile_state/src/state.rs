@@ -1,4 +1,4 @@
-use slvm::{CallFuncSig, Chunk, GVm, Interned, Value, from_i56};
+use slvm::{CallFuncSig, Chunk, GVm, Interned, Rooted, Value, from_i56};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1339,7 +1339,7 @@ pub struct CompileEnvironment {
     /// e.g. make sure nothing can write to stdout; this field tracks the [`Value`]
     /// the function *should* point to so the user can swap that back in when they
     /// no longer want it to be a noop.
-    noop_map: HashMap<String, Value>,
+    noop_map: HashMap<String, Rooted>,
 }
 
 impl Default for CompileEnvironment {
@@ -1394,13 +1394,13 @@ impl CompileEnvironment {
 
     /// Set a given function's original [`Value`] function so that it can be replaced
     /// with noop fn but mapped back later.
-    pub fn save_noop(&mut self, s: String, v: Value) -> Option<Value> {
+    pub fn save_noop(&mut self, s: String, v: Rooted) -> Option<Rooted> {
         self.noop_map.insert(s, v)
     }
 
     /// Removes a key from the map, returning the value at the key if the key was previously
     /// in the map. This is that original function's [`Value`].
-    pub fn remove_noop(&mut self, t: impl AsRef<str>) -> Option<Value> {
+    pub fn remove_noop(&mut self, t: impl AsRef<str>) -> Option<Rooted> {
         self.noop_map.remove(t.as_ref())
     }
 }

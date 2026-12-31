@@ -146,6 +146,7 @@ fn let_inner(
     let args = cdr_iter.next().unwrap(); // unwrap safe, length is at least 1
     let mut right_exps: Vec<RightSideExp> = Vec::new();
     let args: Vec<Value> = get_args_iter(env, *args, "let")?.collect();
+    env.keep_all(&args);
     let mut args_iter = args.iter();
     while let Some(a) = args_iter.next() {
         let value = if let Some(r) = args_iter.next() {
@@ -232,11 +233,13 @@ fn let_while_inner(
         .next()
         .expect("had enough params (>= 3) must have init_bindings"); // unwrap safe, length is at least 1
     let init_bindings: Vec<Value> = get_args_iter(env, *init_bindings, "let-while")?.collect();
+    env.keep_all(&init_bindings);
     let init_bindings_iter = init_bindings.iter();
     let loop_bindings = cdr_iter
         .next()
         .expect("had enough params (>= 3) must have loop_bindings"); // unwrap safe, length is at least 2
     let loop_bindings: Vec<Value> = get_args_iter(env, *loop_bindings, "let-while")?.collect();
+    env.keep_all(&loop_bindings);
     let mut init_loop_bindings_iter = init_bindings_iter.chain(loop_bindings.iter());
     let mut right_exps: Vec<RightSideExp> = Vec::new();
     while let Some(a) = init_loop_bindings_iter.next() {

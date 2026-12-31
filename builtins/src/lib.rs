@@ -80,13 +80,14 @@ pub fn noop_swap_internal(
         // the value for fcn name is the same as noop slot, this means the function
         // is currently set to noop
         if let Some(original_value) = environment.env_mut().remove_noop(fcn) {
-            environment.set_global(sym_slot, original_value);
+            environment.set_global(sym_slot, original_value.value());
             return Ok(Value::True);
         }
-    } else if matches!(force_noop, NoopSwap::MakeNoop) {
+    } else if inplace_val != noop_val && matches!(force_noop, NoopSwap::MakeNoop) {
         // value is *not* noop, save off the original value and then replace the slot with the
         // noop value.
-        let _ = environment.env_mut().save_noop(fcn, inplace_val);
+        let original = environment.root(inplace_val);
+        let _ = environment.env_mut().save_noop(fcn, original);
         environment.set_global(sym_slot, noop_val);
         return Ok(Value::True);
     }

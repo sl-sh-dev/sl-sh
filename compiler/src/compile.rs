@@ -599,6 +599,8 @@ fn compile_list(
         Value::Continuation(h) => compile_call(env, state, Value::Continuation(h), cdr, result)?,
         Value::Pair(_) | Value::List(_, _) => {
             let (ncar, ncdr) = car.get_pair(env).expect("Pair/List not a Pair or List?");
+            env.keep(ncar);
+            env.keep(ncdr);
             if let Value::List(h, idx) = ncdr {
                 // This unsafe should be fine (it breaks the lifetime away from env) since the
                 // vector that backs a list is read only.
@@ -611,6 +613,7 @@ fn compile_list(
                 compile_list(env, state, ncar, ncdr, result)?;
             } else {
                 let ncdr: Vec<Value> = ncdr.iter(env).collect();
+                env.keep_all(&ncdr);
                 compile_list(env, state, ncar, &ncdr[..], result)?;
             }
             compile_call_reg(env, state, result as u16, cdr, result)?
@@ -672,6 +675,9 @@ pub fn compile(
         Value::Pair(_) | Value::List(_, _) => {
             let (car, cdr) = exp.get_pair(env).expect("Pair/List not a Pair or List?");
             env.set_line_val(state, exp);
+            // Only the form holds its parts, and a macro in it can change the form.
+            env.keep(car);
+            env.keep(cdr);
             if let Value::List(h, idx) = cdr {
                 // This unsafe should be fine (it breaks the lifetime away from env) since the
                 // vector that backs a list is read only.
@@ -684,6 +690,7 @@ pub fn compile(
                 compile_list(env, state, car, cdr, result)?;
             } else {
                 let cdr: Vec<Value> = cdr.iter(env).collect();
+                env.keep_all(&cdr);
                 compile_list(env, state, car, &cdr[..], result)?;
             }
         }

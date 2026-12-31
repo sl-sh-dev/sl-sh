@@ -420,6 +420,8 @@ fn apply_inner(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     } else {
         registers.to_vec()
     };
+    // Only the list held them, and the call may change it.
+    vm.keep_all(&v);
     apply_callable(vm, v[0], &v[1..])
 }
 
