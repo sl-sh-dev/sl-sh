@@ -318,11 +318,13 @@ fn get_color_closure() -> Option<ColorClosure> {
         if !matches!(handler, Value::Lambda(_) | Value::Closure(_)) {
             return None;
         }
+        // The line editor holds this closure while Lisp may redefine __line_handler.
+        let handler = env.root(handler);
         Some(Box::new(move |input: &str| {
             ENV.with(|renv| {
                 renv.borrow_mut().with_scope(|env| {
                     let param = env.alloc_string(input.to_string());
-                    match apply_callable(env, handler, &[param]) {
+                    match apply_callable(env, handler.value(), &[param]) {
                         Ok(val) => result_text(env, val),
                         Err(e) => format!("ERROR {e}"),
                     }
@@ -1813,6 +1815,26 @@ mod tests {
             assert!(!exec_expression("(list 1 (ns))".into(), &mut vm));
             get_prompt(&mut vm);
             assert_eq!(vm.kept_values(), 0);
+        });
+    }
+
+    #[test]
+    fn test_line_handler_outlives_its_global() {
+        // The line editor holds the handler while a line is edited, and Lisp can redefine
+        // __line_handler meanwhile (the completion hook does run then).
+        let tmp_dir = TempDir::with_prefix("test_line_handler").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let run = |code: &str| {
+                ENV.with(|env| assert!(exec_expression(code.into(), &mut env.borrow_mut())))
+            };
+            ENV.with(|env| set_builtins_and_shell_builtins(&mut env.borrow_mut()));
+            run("(def __line_handler (let (x (str \"<\" \">\")) (fn (line) (str x line))))");
+            let mut color = get_color_closure().expect("handler");
+            assert_eq!(color("a"), "<>a");
+            run("(set! __line_handler nil)");
+            ENV.with(|env| env.borrow_mut().set_gc_stress(true));
+            assert_eq!(color("b"), "<>b");
+            assert_eq!(color("c"), "<>c");
         });
     }
 

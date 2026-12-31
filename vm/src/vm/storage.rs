@@ -521,6 +521,7 @@ impl<ENV> GVm<ENV> {
         for val in &self.kept {
             heap.mark(*val);
         }
+        self.rooted.for_each(|val| heap.mark(val));
         for chunk in &self.running {
             heap.mark_chunk(chunk);
         }

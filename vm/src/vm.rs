@@ -14,7 +14,9 @@ pub mod macros;
 mod call;
 mod call_collection;
 mod exec_loop;
+mod rooted;
 mod scope;
+pub use rooted::Rooted;
 pub use scope::{Held, Scope};
 
 /// Size (in elements/Values) of the stack.
@@ -56,6 +58,8 @@ pub struct GVm<ENV> {
     kept: Vec<Value>,
     /// The chunks do_call and execute are running: their constants are roots.
     running: Vec<Arc<Chunk>>,
+    /// Values rooted by GVm::root.
+    rooted: rooted::RootTable,
     env: ENV,
 }
 
@@ -107,6 +111,7 @@ impl<ENV> GVm<ENV> {
             defers: Vec::new(),
             kept: Vec::new(),
             running: Vec::new(),
+            rooted: Default::default(),
             env,
         }
     }
