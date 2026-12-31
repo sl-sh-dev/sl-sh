@@ -1872,7 +1872,7 @@ mod tests {
             // Eval'd fns are discarded, so nothing legitimate stays live: the count
             // must not grow at all.  This is the sharpest check - before the fix it
             // grew by 2 per eval.
-            for i in 0..100 {
+            for _ in 0..100 {
                 assert!(exec_expression(
                     "(eval '(fn ([a b]) a))".to_string(),
                     &mut vm
