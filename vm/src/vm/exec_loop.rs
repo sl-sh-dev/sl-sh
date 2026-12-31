@@ -179,6 +179,7 @@ impl<ENV> GVm<ENV> {
                             } else {
                                 let iv = (idx as i64).into();
                                 car_out = self.make_err("vm-missing", iv);
+                                break;
                             }
                         }
                         car_out
