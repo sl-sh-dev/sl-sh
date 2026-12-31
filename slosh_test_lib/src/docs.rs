@@ -750,19 +750,10 @@ impl SlFrom<SloshDoc> for Value {
 fn doc_map(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     let mut i = registers.iter();
     match (i.next(), i.next()) {
-        (Some(Value::Symbol(g)), None) => {
-            // Pause GC so that we don't wind up collecting any strings used to build the doc map
-            // before they get rooted via the map.
-            vm.pause_gc();
-
-            let res = match SloshDoc::new(*g, vm, Namespace::Global) {
-                Ok(slosh_doc) => BridgeError::with_fn(Value::sl_from(slosh_doc, vm), "doc-map"),
-                Err(e) => Err(VMError::from(e)),
-            };
-            // Unpause GC, this MUST happen so no early returns (looking at you ?).
-            vm.unpause_gc();
-            res
-        }
+        (Some(Value::Symbol(g)), None) => match SloshDoc::new(*g, vm, Namespace::Global) {
+            Ok(slosh_doc) => BridgeError::with_fn(Value::sl_from(slosh_doc, vm), "doc-map"),
+            Err(e) => Err(VMError::from(e)),
+        },
         _ => Err(VMError::new_vm("takes one argument (symbol)".to_string())),
     }
 }
@@ -1455,15 +1446,13 @@ fn doc_search(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         let styled_output = generate_styled_output(vm, &results, &query, &style_options);
         vm.alloc_string(styled_output)
     } else {
-        // Generate vector of doc maps.  Only this Vec holds them until the vector is allocated.
-        vm.pause_gc();
+        // Generate vector of doc maps
         let maps: BridgeResult<Vec<Value>> = results
             .into_iter()
             .map(|doc| Value::sl_from(doc, vm))
             .collect();
-        let result = maps.map(|maps| vm.alloc_vector(maps));
-        vm.unpause_gc();
-        BridgeError::with_fn(result, "doc-search")?
+        let maps = BridgeError::with_fn(maps, "doc-search")?;
+        vm.alloc_vector(maps)
     };
 
     Ok(result)

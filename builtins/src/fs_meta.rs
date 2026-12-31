@@ -200,12 +200,6 @@ fn do_glob(environment: &mut SloshVm, args: VarArgs<String>) -> VMResult<Value> 
         ret
     }
     let mut files = Vec::new();
-    // The paths are converted to heap strings one at a time and live only in
-    // this Rust-local vector until the result vector is allocated: they are not
-    // GC roots, so a collect mid-loop would sweep them and leave dead handles.
-    // Pause GC across the whole build (the str_split pattern), unpausing on
-    // every exit path.
-    environment.pause_gc();
     for pat in args {
         let pat = expand_tilde(pat.into()).to_string_lossy().to_string();
         if let Ok(paths) = glob(&pat) {
@@ -218,7 +212,6 @@ fn do_glob(environment: &mut SloshVm, args: VarArgs<String>) -> VMResult<Value> 
                     }
                     Err(err) => {
                         let msg = format!("glob error on while iterating {}, {}", pat, err);
-                        environment.unpause_gc();
                         return Err(VMError::new("io", msg));
                     }
                 }
@@ -237,9 +230,7 @@ fn do_glob(environment: &mut SloshVm, args: VarArgs<String>) -> VMResult<Value> 
             files.push(environment.alloc_string(pat));
         }
     }
-    let ret = environment.alloc_vector(files);
-    environment.unpause_gc();
-    Ok(ret)
+    Ok(environment.alloc_vector(files))
 }
 
 /// Usage: (fs-parent /path/to/file/or/dir)
@@ -456,8 +447,11 @@ fn fs_crawl(
                 let mut cb = |entry: &DirEntry| -> VMResult<()> {
                     let path = entry.path();
                     if let Some(path) = path.to_str() {
-                        let path = environment.alloc_string(path.to_string());
-                        apply_callable(environment, lambda_exp, &[path])?;
+                        // A scope for each entry, not one for the whole walk.
+                        environment.with_scope(|env| {
+                            let path = env.alloc_string(path.to_string());
+                            apply_callable(env, lambda_exp, &[path]).map(|_| ())
+                        })?;
                     }
                     Ok(())
                 };

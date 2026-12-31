@@ -158,10 +158,11 @@ fn str_map_inner(vm: &mut SloshVm, func: Value, string: Value) -> VMResult<Strin
         }
     };
     let mut res = String::new();
+    // A scope for each character, not one for the whole string.
+    let scope = vm.begin_scope();
     for ch in UnicodeSegmentation::graphemes(string, true) {
+        vm.end_scope(scope);
         let param = vm.alloc_char(ch);
-        // Don't use '?' or return early until the heap_unsticky() call below.
-        vm.heap_sticky(param);
         let val = match func {
             Value::Lambda(handle) => {
                 let func = vm.get_lambda(handle);
@@ -178,7 +179,6 @@ fn str_map_inner(vm: &mut SloshVm, func: Value, string: Value) -> VMResult<Strin
                 "str-map: second arg must be callable".to_string(),
             )),
         };
-        vm.heap_unsticky(param);
         match val? {
             Value::StringConst(i) => res.push_str(vm.get_interned(i)),
             Value::String(h) => res.push_str(vm.get_string(h)),
@@ -271,7 +271,6 @@ fn str_split(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         let string = string.pretty_value(vm);
         let pat = pat.pretty_value(vm);
         let mut splits = Vec::new();
-        vm.pause_gc();
         if pat == ":whitespace" {
             for s in string.split_whitespace() {
                 splits.push(vm.alloc_string(s.to_string()));
@@ -281,9 +280,7 @@ fn str_split(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
                 splits.push(vm.alloc_string(s.to_string()));
             }
         }
-        let ret = vm.alloc_vector(splits);
-        vm.unpause_gc();
-        Ok(ret)
+        Ok(vm.alloc_vector(splits))
     } else {
         Err(VMError::new_vm(
             "str-split: takes a string and a pattern".to_string(),

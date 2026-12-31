@@ -1817,6 +1817,11 @@ mod tests {
                 assert!(exec_expression(test, &mut vm), "kept something: {code}");
                 assert_eq!(vm.kept_values(), 0, "left something kept: {code}");
             }
+            // A builtin that loops over calls lets go after each one.
+            let test = r#"(do (def n (kept))
+                (str-map "abcdef" (fn (c) (do (if (< (+ n 3) (kept)) (/ 1 0)) (str c c))))
+                nil)"#;
+            assert!(exec_expression(test.to_string(), &mut vm));
             assert!(!exec_expression(
                 "(err (mk-err :mine (list 1 2)))".into(),
                 &mut vm

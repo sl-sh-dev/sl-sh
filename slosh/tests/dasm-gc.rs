@@ -1,8 +1,7 @@
-//! Regression test for the dasm GC pause: `disassemble_value` compiles the
-//! form before printing it.  Without a pause across the compile, the churn
-//! inside the macro's `comp-time` can sweep the chunk's constants mid-way
-//! and the disassembly shows a fragment (one instruction) instead of the
-//! whole chunk.
+//! Regression test for dasm and the GC: `disassemble_value` compiles the
+//! form before printing it.  If nothing keeps the chunk's constants, the churn
+//! inside the macro's `comp-time` can sweep them mid-way and the disassembly
+//! shows a fragment (one instruction) instead of the whole chunk.
 
 use std::process::{Command, Stdio};
 

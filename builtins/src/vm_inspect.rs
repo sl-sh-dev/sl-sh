@@ -18,23 +18,11 @@ pub fn disassemble_value(vm: &mut SloshVm, exp: Value) -> VMResult<()> {
             l.disassemble_chunk(vm, 0)?;
             Ok(())
         }
-        Value::List(_handle, _start_idx) => {
+        Value::List(_, _) | Value::Pair(_) => {
             let mut state = CompileState::new_state("", 1, None);
-            vm.pause_gc();
-            let res = pass1(vm, &mut state, exp)
-                .and_then(|()| compile(vm, &mut state, exp, 0))
-                .and_then(|()| state.chunk.disassemble_chunk(vm, 0));
-            vm.unpause_gc();
-            res
-        }
-        Value::Pair(_handle) => {
-            let mut state = CompileState::new_state("", 1, None);
-            vm.pause_gc();
-            let res = pass1(vm, &mut state, exp)
-                .and_then(|()| compile(vm, &mut state, exp, 0))
-                .and_then(|()| state.chunk.disassemble_chunk(vm, 0));
-            vm.unpause_gc();
-            res
+            pass1(vm, &mut state, exp)?;
+            compile(vm, &mut state, exp, 0)?;
+            state.chunk.disassemble_chunk(vm, 0)
         }
         _ => Err(VMError::new_vm("DASM: Not a callable.")),
     }

@@ -59,18 +59,10 @@ pub fn vec_to_list(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         let unsafe_vm: &mut SloshVm = unsafe { (vm as *mut SloshVm).as_mut().unwrap() };
         let vector = vm.get_vector(vhandle);
 
-        // The partially built chain lives only in the Rust local `last`: it is
-        // not a GC root, so a collect triggered by any alloc_pair would sweep it
-        // and leave dead pair handles in the result.  Pause GC across the whole
-        // build (the str_split pattern); the source vector stays rooted in
-        // register[0] either way.
-        unsafe_vm.pause_gc();
         let mut last = Value::Nil;
         for item in vector.iter().rev() {
-            let old_last = last;
-            last = unsafe_vm.alloc_pair(*item, old_last);
+            last = unsafe_vm.alloc_pair(*item, last);
         }
-        unsafe_vm.unpause_gc();
         Ok(last)
     } else {
         Err(VMError::new_vm(
