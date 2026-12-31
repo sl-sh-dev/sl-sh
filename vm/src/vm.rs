@@ -3,8 +3,8 @@ use std::alloc::Layout;
 use std::sync::Arc;
 
 use crate::{
-    CallFrame, CallFunc, CallFuncSig, Chunk, Globals, HALT, Handle, Heap, Interner, VMError,
-    VMErrorObj, VMResult, Value, from_i56,
+    CALL, CONST, CallFrame, CallFunc, CallFuncSig, Chunk, Globals, HALT, Handle, Heap, Interner,
+    SRET, VMError, VMErrorObj, VMResult, Value, from_i56,
 };
 
 mod cons;
@@ -35,6 +35,8 @@ const DEAD_CODE: [u8; 3] = [HALT, HALT, HALT];
 /// A chunk do_call or execute is running, and the state of the code around it to restore after.
 /// These are on GVm (not in a local) so all they hold are roots.
 struct Nested {
+    /// The call to a builtin that runs it, 0 for Rust code outside of one.
+    call_id: usize,
     /// The outermost chunk running, no frame or this_fn holds it.
     chunk: Arc<Chunk>,
     stack_top: usize,
@@ -45,6 +47,24 @@ struct Nested {
     on_error: Option<Value>,
     defers: Vec<Value>,
     k_stack_top: Option<usize>,
+}
+
+/// The key of the error that takes a call to a continuation out of the builtins it leaves.
+const UNWIND_KEY: &str = "unwind";
+
+fn unwind_error() -> VMError {
+    VMError {
+        key: UNWIND_KEY,
+        obj: VMErrorObj::Message("A continuation was called.".into()),
+    }
+}
+
+/// A call to a continuation that was captured outside the builtin it is called in.
+struct Unwind {
+    continuation: Value,
+    arg: Value,
+    /// The run (its number in nested) that makes the call.
+    depth: usize,
 }
 
 pub struct GVm<ENV> {
@@ -74,6 +94,11 @@ pub struct GVm<ENV> {
     nested: Vec<Nested>,
     /// Where the native stack was for the first of nested.
     native_stack: usize,
+    /// The builtin call that is running (one that has ended if none is), and the last id used.
+    call_id: usize,
+    last_call_id: usize,
+    /// Set while an error with UNWIND_KEY goes up.
+    unwind: Option<Unwind>,
     /// Values rooted by GVm::root.
     rooted: rooted::RootTable,
     env: ENV,
@@ -129,6 +154,9 @@ impl<ENV> GVm<ENV> {
             kept: Vec::new(),
             nested: Vec::new(),
             native_stack: 0,
+            call_id: 0,
+            last_call_id: 0,
+            unwind: None,
             rooted: Default::default(),
             env,
         }
@@ -459,11 +487,13 @@ impl<ENV> GVm<ENV> {
         let marker = 0_u8;
         let native_stack = std::hint::black_box(&marker) as *const u8 as usize;
         if self.nested.is_empty() {
+            self.call_id = 0;
             self.native_stack = native_stack;
         } else if self.native_stack.abs_diff(native_stack) > NATIVE_STACK_LIMIT {
             return Err(VMError::new_vm("Stack overflow, the calls are too deep."));
         }
         self.nested.push(Nested {
+            call_id: self.call_id,
             chunk,
             stack_top: self.stack_top,
             stack_max: self.stack_max,
@@ -490,6 +520,7 @@ impl<ENV> GVm<ENV> {
         self.on_error = state.on_error;
         self.defers = state.defers;
         self.k_stack_top = state.k_stack_top;
+        self.call_id = state.call_id;
         self.make_registers();
     }
 
@@ -552,7 +583,9 @@ impl<ENV> GVm<ENV> {
         if let Some((rest_reg, h)) = rest {
             mov_register!(self, rest_reg, h);
         }
-        let res = self.execute2(chunk).map(|_| self.stack(self.stack_top));
+        let res = self
+            .execute2(chunk, false)
+            .map(|_| self.stack(self.stack_top));
         self.end_nested();
         self.keep_held(res)
     }
@@ -570,7 +603,8 @@ impl<ENV> GVm<ENV> {
         self.keep(callable);
         // A tail call from the bottom: a builtin leaves its result in the first register.
         let res = match self.make_call(callable, caller, 0, args.len() as u16, true) {
-            Ok(chunk) if self.this_fn.is_some() => self.execute2(chunk),
+            Ok(chunk) if matches!(callable, Value::Continuation(_)) => self.execute2(chunk, true),
+            Ok(chunk) if self.this_fn.is_some() => self.execute2(chunk, false),
             Ok(_) => Ok(()),
             Err((err, _)) => Err(err),
         }
@@ -589,7 +623,9 @@ impl<ENV> GVm<ENV> {
             // No call frame, as in do_call.
             *self.stack_mut(stack_top) = Value::Undefined;
         }
-        let res = self.execute2(chunk).map(|_| self.stack(self.stack_top));
+        let res = self
+            .execute2(chunk, false)
+            .map(|_| self.stack(self.stack_top));
         if res.is_err() && self.nested.len() == 1 {
             // Return on error without resetting the VM.
             // This is to allow debugging a live image/vm.
@@ -610,69 +646,143 @@ impl<ENV> GVm<ENV> {
         self.lower_stack_max(0);
         self.ip_ptr = DEAD_CODE.as_ptr();
         self.current_ip_ptr = DEAD_CODE.as_ptr();
-        self.callframe_id = 0;
+        self.unwind = None;
         self.k_stack_top = None;
         // XXX TODO- should probably run any defers before the reset.
         self.defers = Vec::new();
     }
 
-    fn execute2(&mut self, chunk: Arc<Chunk>) -> VMResult<()> {
-        let mut chunk = chunk;
+    /// Run chunk (from where a continuation left the VM if resume) until it returns to Rust.
+    fn execute2(&mut self, mut chunk: Arc<Chunk>, mut resume: bool) -> VMResult<()> {
+        while let Err((err, err_chunk)) = self.exec_loop(chunk, resume) {
+            chunk = self.handle_error(err, err_chunk)?;
+            resume = false;
+        }
+        self.err_frame = None;
+        Ok(())
+    }
 
-        let mut done = false;
-        let mut result = Ok(());
-        let mut skip_init = false;
-        while !done {
-            result = if let Err((e, echunk)) = self.exec_loop(chunk.clone(), skip_init) {
-                skip_init = false;
-                if self.err_frame.is_none() {
+    /// Return the chunk to go on with, or the error if the code around this run has to handle it.
+    fn handle_error(&mut self, mut err: VMError, err_chunk: Arc<Chunk>) -> VMResult<Arc<Chunk>> {
+        loop {
+            let unwind = if err.key == UNWIND_KEY {
+                self.unwind.take()
+            } else {
+                None
+            };
+            if let Some(unwind) = &unwind {
+                if unwind.depth == self.nested.len() {
+                    return self.call_instead(unwind.continuation, unwind.arg);
+                }
+            } else {
+                let handler = self.on_error.take();
+                // The frame of an error that comes from a builtin's callback is the one to show.
+                if handler.is_some() || self.err_frame.is_none() {
                     self.err_frame = Some(CallFrame {
                         id: 0,
-                        chunk: echunk,
+                        chunk: err_chunk.clone(),
                         stack_top: self.stack_top,
                         ip: self.ip_ptr,
                         current_ip: self.current_ip_ptr,
                         this_fn: self.this_fn,
-                        defers: std::mem::take(&mut self.defers),
-                        on_error: self.on_error,
+                        defers: self.defers.clone(),
+                        k_stack_top: self.k_stack_top,
+                        on_error: handler,
                         called: Value::Undefined,
                     });
                 }
-                if let Some(on_error) = self.on_error {
-                    self.make_registers();
-                    let keyword = self.intern(e.key);
-                    let data = match &e.obj {
-                        VMErrorObj::Message(msg) => Value::StringConst(self.intern(msg)),
-                        VMErrorObj::Object(v) => *v,
-                    };
-                    *self.register_mut(1) = self.new_error(crate::Error { keyword, data });
-                    self.on_error = None;
-                    match self.make_call(on_error, chunk.clone(), 0, 1, true) {
-                        Ok(c) => {
-                            chunk = c;
-                            if let Value::Continuation(_) = on_error {
-                                // Make sure to leave the new stack and ip_ptr alone when calling exec_loop().
-                                skip_init = true;
-                            }
-                            Err(e)
-                        }
-                        Err((ne, _c)) => {
-                            done = true;
-                            Err(ne)
-                        }
-                    }
-                } else {
-                    done = true;
-                    Err(e)
+                if let Some(handler) = handler {
+                    return self.call_handler(handler, err);
                 }
-            } else {
-                self.err_frame = None;
-                done = true;
-                Ok(())
-            };
+                if self.nested.iter().all(|run| run.on_error.is_none()) {
+                    // Leave everything as it is for the debugger.
+                    return Err(err);
+                }
+            }
+            // This run ends, its defers go first.
+            let scope = self.begin_scope();
+            self.keep_held(&err);
+            if let Some(unwind) = &unwind {
+                self.keep(unwind.continuation);
+                self.keep(unwind.arg);
+            }
+            let res = self.run_defers();
+            self.end_scope(scope);
+            match res {
+                Ok(()) => {
+                    self.unwind = unwind;
+                    return Err(err);
+                }
+                // It replaces err, the rest of the defers run for it.
+                Err(defer_err) => err = defer_err,
+            }
         }
+    }
 
-        result
+    /// Call the error handler that on-raised-error set.
+    fn call_handler(&mut self, handler: Value, err: VMError) -> VMResult<Arc<Chunk>> {
+        let scope = self.begin_scope();
+        self.keep(handler);
+        let keyword = self.intern(err.key);
+        let data = match err.obj {
+            // Not interned: a message can be different each time.
+            VMErrorObj::Message(msg) => self.alloc_string_ro(msg),
+            VMErrorObj::Object(val) => val,
+        };
+        let err = self.alloc_error(crate::Error { keyword, data });
+        // An error in one of the defers that run now goes to the same place.  Not for a handler
+        // that has errors of its own, that would not end.
+        if let Value::Continuation(k) = handler
+            && self.can_resume(self.get_continuation(k))
+        {
+            self.on_error = Some(handler);
+        }
+        let chunk = self.call_instead(handler, err);
+        self.end_scope(scope);
+        chunk
+    }
+
+    /// Leave all the functions of this run and run their defers, until one has an error.
+    fn run_defers(&mut self) -> VMResult<()> {
+        loop {
+            while let Some(defer) = self.defers.pop() {
+                self.call_value(defer, &[])?;
+            }
+            if let Some(stack_top) = self.k_stack_top.take() {
+                // A continuation was running the defers: the functions above this had theirs.
+                self.stack_top = stack_top;
+            }
+            let frame = self.stack_top;
+            if self.pop_call_frame().is_none() {
+                return Ok(());
+            }
+            self.make_registers();
+            // As a result would do.  It can be where the caller's own frame is looked for (the call
+            // of a form that is executed is in its register 0).
+            *self.stack_mut(frame) = Value::Undefined;
+        }
+    }
+
+    /// Replace the function that is running (it had an error) by a call to callable with arg, whose
+    /// result it returns.  The chunk to run is one that only makes the call, so any defers of the
+    /// function run first (or last, see make_call) as they do for a call in Lisp code.
+    fn call_instead(&mut self, callable: Value, arg: Value) -> VMResult<Arc<Chunk>> {
+        let mut chunk = Chunk::new("on-raised-error", 1);
+        let callable = chunk.add_constant(callable) as u16;
+        let arg = chunk.add_constant(arg) as u16;
+        chunk.encode2(CONST, 1, callable, Some(1))?;
+        chunk.encode2(CONST, 3, arg, Some(1))?;
+        chunk.encode3(CALL, 1, 1, 2, Some(1))?;
+        chunk.encode1(SRET, 2, Some(1))?;
+        chunk.input_regs = 1; // The call frame.
+        chunk.extra_regs = 2;
+        let chunk = Arc::new(chunk);
+        self.this_fn = None;
+        self.root_chunk(&chunk);
+        self.lower_stack_max(self.stack_top);
+        self.stack_max = self.stack_top + chunk.input_regs + chunk.extra_regs;
+        self.reserve_stack(self.stack_max)?;
+        Ok(chunk)
     }
 }
 

@@ -373,18 +373,8 @@ pub fn apply_callable(vm: &mut SloshVm, lambda: Value, args: &[Value]) -> VMResu
             let exp = vm.alloc_list_ro(args);
             eval_exp(vm, exp)
         }
-        Value::Builtin(_) | Value::Lambda(_) | Value::Closure(_) => vm.call_value(lambda, args),
-        Value::Continuation(_handle) => {
-            // It probably does not make sense to use apply with a continuation, it can only take
-            // one argument so just call it with it's arg...  But if someone does it is still
-            // a callable so basically eval it.
-            if args.len() != 1 {
-                return Err(VMError::new_vm("Continuation takes one argument."));
-            }
-            let mut args = args.to_vec();
-            args.insert(0, lambda);
-            let exp = vm.alloc_list_ro(args);
-            eval_exp(vm, exp)
+        Value::Builtin(_) | Value::Lambda(_) | Value::Closure(_) | Value::Continuation(_) => {
+            vm.call_value(lambda, args)
         }
         Value::Value(handle) => {
             // Need to deref and try again.

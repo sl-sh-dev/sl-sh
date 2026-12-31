@@ -1,0 +1,70 @@
+#!/usr/bin/env slosh
+; Continuations and builtins.  A continuation called in Lisp code that a builtin
+; runs leaves the builtin; one captured in there is gone when the builtin returns.
+
+(load "test.slosh")
+(import test)
+
+(def calls 0)
+(defn leave ()
+  (call/cc (fn (k) (str-map "abc" (fn (c) (do (set! calls (+ calls 1)) (k (str c "!"))))))))
+(assert-equal "a!" (leave))
+(assert-equal 1 calls)
+; The function goes on after the call/cc, once.
+(def after 0)
+(defn go-on (a b)
+  (let (r (call/cc (fn (k) (str-map "abc" (fn (c) (k (str a c)))))))
+    (set! after (+ after 1))
+    (list a b r)))
+(assert-equal '(1 2 "1a") (go-on 1 2))
+(assert-equal '("x1" 2 "x1a") (go-on (str "x" 1) 2))
+(assert-equal 2 after)
+
+; Through two builtins, with the defers of everything it leaves, inner first.
+(def log (vec))
+(defn nested ()
+  (do (defer (vec-push! log :outer))
+      (call/cc
+        (fn (k)
+          (do (defer (vec-push! log :middle))
+              (apply str-map (list "abc" (fn (c) (do (defer (vec-push! log :inner)) (k 9))))))))
+      10))
+(assert-equal 10 (nested))
+(assert-equal [:inner :middle :outer] log)
+
+; The Lisp code between two builtins has defers too.
+(def log2 (vec))
+(defn between (k)
+  (str-map "a" (fn (c)
+    (do (defer (vec-push! log2 :mid))
+        (str-map "b" (fn (d) (do (defer (vec-push! log2 :in)) (k 1))))
+        "x"))))
+(assert-equal 1 (call/cc between))
+(assert-equal [:in :mid] log2)
+
+(assert-equal :jumped (call/cc (fn (k) (apply k '(:jumped)))))
+(assert-equal "xxx" (str-map "abc" (fn (c) (block (return-from "x")))))
+
+; Its builtin has returned: an error, not a jump into nowhere.
+(def saved nil)
+(str-map "a" (fn (c) (call/cc (fn (k) (do (set! saved k) c)))))
+(assert-equal :rt (car (get-error (saved "z"))))
+
+; call/cc with a builtin.
+(assert-equal 1 (len (call/cc to-vec)))
+
+; A defer that leaves with a continuation, for an error that goes further.
+(defn stop-here (c)
+  (call/cc (fn (k) (do (defer (k "stopped")) (err :boom 1)))))
+(assert-equal "stopped" (get-error (str-map "a" (fn (c) (stop-here c)))))
+
+; A function's registers are not in use after a jump out of it: a closed over
+; variable in them was written through, here into a vector made later.
+(defn jump (v1 v2) (call/cc (fn (k) (v2 (k v1)))))
+(defn later () (list (jump 1 36) (list 5 6 7 (vec 1 2 3 4) (str "t" 9) (str "u" 9))))
+(assert-equal "(1 (5 6 7 [1 2 3 4] \"t9\" \"u9\"))" (str (later)))
+
+; Many of them: nothing is left behind.
+(def i 0)
+(while (< i 500) (do (leave) (set! i (+ i 1))))
+(assert-equal 502 (+ calls 1))

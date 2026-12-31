@@ -490,6 +490,10 @@ impl<ENV> GVm<ENV> {
                 heap.mark(*val);
             }
         }
+        if let Some(unwind) = &self.unwind {
+            heap.mark(unwind.continuation);
+            heap.mark(unwind.arg);
+        }
         // ENV is not marked: what it holds must be Rooted.
         // stack_max is the top register in use (at rest it holds the last result), so include it.
         for i in 0..=self.stack_max {

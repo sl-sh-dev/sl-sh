@@ -972,12 +972,15 @@ impl<ENV> GVm<ENV> {
                         stack_top: self.stack_top,
                         this_fn: self.this_fn,
                         defers,
+                        k_stack_top: None,
                         on_error: self.on_error,
                         called: Value::Undefined,
                     };
                     let stack = self.stack_slice()[0..=self.stack_max].to_vec();
                     let k = Continuation {
                         frame,
+                        depth: self.nested.len(),
+                        call_id: self.nested.last().map_or(0, |run| run.call_id),
                         arg_reg: self.stack_top + first_reg as usize, //stack_len,
                         stack,
                     };

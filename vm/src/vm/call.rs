@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::{Unwind, unwind_error};
 use crate::{CallFrame, Chunk, Continuation, GVm, VMError, VMResult, Value};
 
 impl<ENV> GVm<ENV> {
@@ -35,10 +36,10 @@ impl<ENV> GVm<ENV> {
                     if let Value::CallFrame(k_h) = k.stack[stack_top] {
                         let k_frame = self.heap().get_callframe(k_h);
                         if frame.id != k_frame.id {
-                            return Some((frame.stack_top, &frame.defers));
+                            return Some((frame.next_defers(), &frame.defers));
                         }
                     } else {
-                        return Some((frame.stack_top, &frame.defers));
+                        return Some((frame.next_defers(), &frame.defers));
                     }
                 }
             } else if let Value::CallFrame(h) = self.stack(stack_top) {
@@ -48,11 +49,17 @@ impl<ENV> GVm<ENV> {
                 return if k.frame.id == frame.id {
                     None
                 } else {
-                    Some((frame.stack_top, &frame.defers))
+                    Some((frame.next_defers(), &frame.defers))
                 };
             }
         }
         None
+    }
+
+    /// Rust code (a builtin) can't be resumed once it has returned, so nor can a continuation that
+    /// was captured in Lisp code it called.
+    pub(super) fn can_resume(&self, k: &Continuation) -> bool {
+        self.nested.get(k.depth - 1).map(|run| run.call_id) == Some(k.call_id)
     }
 
     fn k_defers(&self, k: &Continuation) -> Option<usize> {
@@ -88,6 +95,11 @@ impl<ENV> GVm<ENV> {
         } else {
             Vec::new()
         };
+        let k_stack_top = if with_defers {
+            self.k_stack_top.take()
+        } else {
+            None
+        };
         let frame = CallFrame {
             id: self.callframe_id,
             chunk,
@@ -96,6 +108,7 @@ impl<ENV> GVm<ENV> {
             stack_top: self.stack_top,
             this_fn: self.this_fn,
             defers,
+            k_stack_top,
             on_error: self.on_error,
             called,
         };
@@ -113,6 +126,7 @@ impl<ENV> GVm<ENV> {
         let current_ip = frame.current_ip;
         let this_fn = frame.this_fn;
         let on_error = frame.on_error;
+        let k_stack_top = frame.k_stack_top;
         let chunk = frame.chunk.clone();
         self.copy_frame_defers(); // Do this BEFORE we change stack_top...
         self.stack_top = stack_top;
@@ -121,6 +135,7 @@ impl<ENV> GVm<ENV> {
         self.current_ip_ptr = current_ip;
         self.this_fn = this_fn;
         self.on_error = on_error;
+        self.k_stack_top = k_stack_top;
         self.root_chunk(&chunk);
         Some(chunk)
     }
@@ -205,9 +220,14 @@ impl<ENV> GVm<ENV> {
                 let f = &self.builtins[f_idx as usize];
                 let regs = self.register_slice();
                 let scope = self.begin_scope();
+                self.last_call_id += 1;
+                self.call_id = self.last_call_id;
 
                 let res = (f.func)(self, &regs[(first_reg + 1) as usize..last_reg]).map_err(|e| {
-                    if self.err_frame().is_some() {
+                    // The error comes from code the builtin called: put the builtin on the
+                    // stack, for the debugger.  (Not for a tail call, the frame would replace that
+                    // of the function that makes the call and point to itself.)
+                    if self.err_frame().is_some() && self.on_error.is_none() && !tail_call {
                         // We should be OK making the frame here only when needed.  If a builtin
                         // calls bytecode it should be using do_call() which will restore state.
                         let frame = self.make_call_frame(chunk.clone(), lambda, false);
@@ -221,6 +241,8 @@ impl<ENV> GVm<ENV> {
                 });
                 self.end_scope(scope);
                 let res = res?;
+                // The builtin may have dropped the error of a continuation called in its callback.
+                self.unwind = None;
                 Ok(self.finish_special_call(chunk, tail_call, first_reg, stack_max, res))
             }
             Value::Lambda(handle) => {
@@ -297,6 +319,26 @@ impl<ENV> GVm<ENV> {
                 if num_args != 1 {
                     return Err((VMError::new_vm("Continuation takes one argument."), chunk));
                 }
+                let depth = k.depth;
+                if !self.can_resume(k) {
+                    return Err((
+                        VMError::new_vm(
+                            "The builtin this continuation was captured in has returned.",
+                        ),
+                        chunk,
+                    ));
+                }
+                if depth < self.nested.len() {
+                    // The builtins that run this code must return first: execute2 makes the call
+                    // when this error gets to where the continuation was captured.
+                    self.unwind = Some(Unwind {
+                        continuation: lambda,
+                        arg: self.register(first_reg as usize + 1),
+                        depth,
+                    });
+                    return Err((unwind_error(), chunk));
+                }
+                let k = self.heap().get_continuation(handle);
                 let from = self.k_defers(k);
                 if let Some(from) = from {
                     let frame = self.call_frame_idx(from).expect("Invalid frame index!");
@@ -307,7 +349,7 @@ impl<ENV> GVm<ENV> {
                         unsafe { (frame as *const CallFrame).as_ref().unwrap() };
                     self.defers.resize(frame.defers.len(), Value::Undefined);
                     self.defers.copy_from_slice(&frame.defers[..]);
-                    self.k_stack_top = Some(frame.stack_top);
+                    self.k_stack_top = Some(frame.next_defers());
                 }
                 if let Some(defer) = self.defers.pop() {
                     let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
@@ -346,6 +388,7 @@ impl<ENV> GVm<ENV> {
             // Had to break this out for continuations. Handling defers makes this necessary.
             match lambda {
                 Value::Continuation(h) => {
+                    self.err_frame = None;
                     // Take the heap so we can mutate self.  Put it back when down or will panic on next access.
                     let heap = self.heap.take().expect("VM must have a Heap!");
                     let k = heap.get_continuation(h);
