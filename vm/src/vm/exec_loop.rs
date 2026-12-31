@@ -304,6 +304,15 @@ impl<ENV> GVm<ENV> {
         Ok(())
     }
 
+    /// For an instruction that can run again (after a defer): that starts at the WIDE before it.
+    #[inline]
+    fn keep_wide(&mut self, wide: bool) {
+        if wide {
+            // SAFETY: the WIDE is the byte before the opcode.
+            self.current_ip_ptr = unsafe { self.current_ip_ptr.sub(1) };
+        }
+    }
+
     /// If a tail call has its result already (a builtin or a collection) and there is no call frame
     /// then exit the loop: the SRET after it would replace the result.
     fn tail_call_exit(&self, lambda: Value) -> bool {
@@ -429,13 +438,10 @@ impl<ENV> GVm<ENV> {
         }
         let mut opcode = NOP;
         loop {
-            if !wide {
-                self.current_ip_ptr = self.ip_ptr;
-            } else if opcode != WIDE {
+            if wide && opcode != WIDE {
                 wide = false;
-                self.current_ip_ptr = self.ip_ptr;
             }
-            // Else current_ip_ptr stays at the WIDE: an instruction can be run again from there.
+            self.current_ip_ptr = self.ip_ptr;
             opcode = decode_u8!(self.ip_ptr);
             match opcode {
                 NOP => {}
@@ -445,6 +451,7 @@ impl<ENV> GVm<ENV> {
                 RET => {
                     if !self.roots.defers.is_empty() {
                         // Then this instruction runs again.
+                        self.keep_wide(wide);
                         self.ip_ptr = self.current_ip_ptr;
                         chunk = self.call_defer(chunk)?;
                     } else {
@@ -458,6 +465,7 @@ impl<ENV> GVm<ENV> {
                 SRET => {
                     if !self.roots.defers.is_empty() {
                         // Then this instruction runs again.
+                        self.keep_wide(wide);
                         self.ip_ptr = self.current_ip_ptr;
                         chunk = self.call_defer(chunk)?;
                     } else {
@@ -643,11 +651,13 @@ impl<ENV> GVm<ENV> {
                     self.set_register(dest as usize, new_closure);
                 }
                 CALL => {
+                    self.keep_wide(wide);
                     let (lambda, num_args, first_reg) = decode3!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
                     chunk = self.make_call(lambda, chunk, first_reg, num_args, false)?;
                 }
                 CALLG => {
+                    self.keep_wide(wide);
                     let idx = if wide {
                         decode_u32!(self.ip_ptr)
                     } else {
@@ -658,6 +668,7 @@ impl<ENV> GVm<ENV> {
                     chunk = self.make_call(lambda, chunk, first_reg, num_args, false)?;
                 }
                 TCALL => {
+                    self.keep_wide(wide);
                     let (lambda, num_args) = decode2!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
                     let done = self.tail_call_exit(lambda);
@@ -667,6 +678,7 @@ impl<ENV> GVm<ENV> {
                     }
                 }
                 TCALLG => {
+                    self.keep_wide(wide);
                     let idx = if wide {
                         decode_u32!(self.ip_ptr)
                     } else {
