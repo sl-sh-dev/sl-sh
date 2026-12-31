@@ -94,6 +94,8 @@ pub struct Heap {
     props: Option<FxHashMap<Value, Arc<FxHashMap<Interned, Value>>>>,
     greys: Vec<Value>,
     paused: u32,
+    /// Debug-only: collect before every allocation (see should_collect).
+    stress: bool,
 }
 
 impl Default for Heap {
@@ -160,7 +162,23 @@ impl Heap {
             props: Some(FxHashMap::default()),
             greys: vec![],
             paused: 0,
+            stress: std::env::var_os("SLOSH_GC_STRESS").is_some(),
         }
+    }
+
+    /// Debug-only: collect before every allocation, not just when a storage
+    /// fills.  A guard for tests: the heap is swept after every step, so a
+    /// window that leaves a needed object unrooted fails loudly instead of
+    /// only at the next natural collect.  Pauses are respected - or stress
+    /// mode would defeat the compile windows it is meant to test.
+    fn should_collect(&self, live: usize, capacity: usize) -> bool {
+        (self.stress || live >= capacity) && self.paused == 0
+    }
+
+    /// Turn the debug-only stress collection on or off (SLOSH_GC_STRESS sets
+    /// it at construction; this is the in-process switch for tests).
+    pub fn set_stress(&mut self, on: bool) {
+        self.stress = on;
     }
 
     fn props(&self) -> &FxHashMap<Value, Arc<FxHashMap<Interned, Value>>> {
@@ -195,7 +213,7 @@ impl Heap {
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
-        if self.objects.live_objects() >= self.objects.capacity() && self.paused == 0 {
+        if self.should_collect(self.objects.live_objects(), self.objects.capacity()) {
             self.collect(mark_roots);
         }
         Handle::new32(self.objects.alloc(obj, flags))
@@ -211,7 +229,7 @@ impl Heap {
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
-        if self.pairs.live_objects() >= self.pairs.capacity() && self.paused == 0 {
+        if self.should_collect(self.pairs.live_objects(), self.pairs.capacity()) {
             self.collect(mark_roots);
         }
         Value::Pair(self.pairs.alloc((car, cdr), mutable.flag()).into())
@@ -289,7 +307,10 @@ impl Heap {
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
-        if self.continuations.live_objects() >= self.continuations.capacity() && self.paused == 0 {
+        if self.should_collect(
+            self.continuations.live_objects(),
+            self.continuations.capacity(),
+        ) {
             self.collect(mark_roots);
         }
         Value::Continuation(Handle::new32(self.continuations.alloc(k, 0)))
@@ -299,7 +320,7 @@ impl Heap {
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
-        if self.callframes.live_objects() >= self.callframes.capacity() && self.paused == 0 {
+        if self.should_collect(self.callframes.live_objects(), self.callframes.capacity()) {
             self.collect(mark_roots);
         }
         Value::CallFrame(Handle::new32(self.callframes.alloc(frame, 0)))
@@ -314,7 +335,7 @@ impl Heap {
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
-        if self.values.live_objects() >= self.values.capacity() && self.paused == 0 {
+        if self.should_collect(self.values.live_objects(), self.values.capacity()) {
             self.collect(mark_roots);
         }
         Value::Value(self.values.alloc(val, mutable.flag()).into())
@@ -329,7 +350,7 @@ impl Heap {
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
-        if self.errors.live_objects() >= self.errors.capacity() && self.paused == 0 {
+        if self.should_collect(self.errors.live_objects(), self.errors.capacity()) {
             self.collect(mark_roots);
         }
         Value::Error(self.errors.alloc(error, mutable.flag()).into())
@@ -344,7 +365,7 @@ impl Heap {
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
-        if self.ios.live_objects() >= self.ios.capacity() && self.paused == 0 {
+        if self.should_collect(self.ios.live_objects(), self.ios.capacity()) {
             self.collect(mark_roots);
         }
         Value::Io(self.ios.alloc(io, mutable.flag()).into())

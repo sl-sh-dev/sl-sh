@@ -304,6 +304,13 @@ impl<ENV> GVm<ENV> {
         self.heap_mut().unpause_gc();
     }
 
+    /// Debug-only: collect before every allocation, not just when a storage
+    /// fills (see Heap::should_collect).  SLOSH_GC_STRESS sets it at
+    /// construction; this is the in-process switch for tests.
+    pub fn set_gc_stress(&mut self, on: bool) {
+        self.heap_mut().set_stress(on);
+    }
+
     /// Force a full collection and report the number of live heap objects.
     /// For tests and inspection (the load-leak measurement, for one): the
     /// mark phase uses the VM's own roots, so the count is what a collect at
