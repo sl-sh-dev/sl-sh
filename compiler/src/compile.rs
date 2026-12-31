@@ -402,13 +402,21 @@ fn compile_special(
                     let last_thing = cdr.len() - 1;
                     let old_tail = state.tail;
                     state.tail = false;
+                    // Restore the namespace on every path: a compile error in the
+                    // body would otherwise leave it set, and the namespace is VM
+                    // state that outlives the aborted chunk (unlike state.tail).
+                    let mut compiled = Ok(());
                     for (i, r) in cdr[1..].iter().enumerate() {
                         if i == last_thing {
                             state.tail = old_tail;
                         }
-                        compile(env, state, *r, result)?;
+                        if let Err(e) = compile(env, state, *r, result) {
+                            compiled = Err(e);
+                            break;
+                        }
                     }
                     env.env_mut().set_namespace(old_ns);
+                    compiled?;
                 }
             }
             Value::Special(i) if i == env.specials().import => {

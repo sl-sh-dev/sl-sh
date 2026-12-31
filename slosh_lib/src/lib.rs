@@ -1887,6 +1887,29 @@ mod tests {
     }
 
     #[test]
+    fn test_with_ns_error_restores_namespace() {
+        // with-ns is scoped: it sets the namespace for its body and restores
+        // it afterwards.  The namespace is VM state that outlives an aborted
+        // chunk, so a compile error in the body must restore it too - the REPL
+        // compiles each line separately and carries on after an error, so a
+        // leaked namespace would misresolve every symbol that follows.
+        let tmp_dir = TempDir::with_prefix("test_with_ns").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            load_core(&mut vm);
+            let before = vm.env().get_namespace().name().to_string();
+            // (ns) with no argument fails to compile inside the with-ns body.
+            let _ = exec_expression("(with-ns leaked-ns (ns))".to_string(), &mut vm);
+            let after = vm.env().get_namespace().name().to_string();
+            assert_eq!(
+                before, after,
+                "with-ns left the namespace set after a compile error in its body"
+            );
+        });
+    }
+
+    #[test]
     fn test_macro_error_does_not_leave_gc_paused() {
         // The `?` on the macro expansion in compile_list used to skip the
         // unpause_gc, leaving GC paused for the rest of the session (the heap
