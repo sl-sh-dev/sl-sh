@@ -114,8 +114,6 @@ pub fn eval_pol(n: i32, x: f32, expected: f32) -> VMResult<()> {
         (println pu)))
              */
     let mut vm = Vm::new();
-    // XXX TODO- get rid of this pause when gc fixed.
-    vm.pause_gc();
     let mut chunk = Chunk::new("no_file", 1);
     let n = chunk.add_constant(n.into()) as u16;
     let x = chunk.add_constant(x.into()) as u16;

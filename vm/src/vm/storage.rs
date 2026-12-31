@@ -304,55 +304,6 @@ impl<ENV> GVm<ENV> {
         self.heap_mut().immutable(val);
     }
 
-    pub fn heap_sticky(&mut self, val: Value) {
-        self.heap_mut().sticky(val);
-    }
-
-    pub fn heap_unsticky(&mut self, val: Value) {
-        self.heap_mut().unsticky(val);
-    }
-
-    /// Is the value sticky?  Lets a caller save and restore stickiness across a
-    /// nested window (comp-time guards the enclosing chunk's constants without
-    /// clearing ones an outer window already set).
-    pub fn heap_is_sticky(&self, val: Value) -> bool {
-        self.heap().is_sticky(val)
-    }
-
-    /// Root a value against the GC until it is unrooted: unlike sticky (which
-    /// exec_unrooted_chunk releases when the chunk finishes), a root survives
-    /// chunk boundaries.  For long-lived holders of heap values - the completion
-    /// registry's captured handlers, for one.
-    ///
-    /// One owner per value: the bit is not counted, so a second holder sharing
-    /// the value must keep its own reference count and unroot only at the last
-    /// reference (as the completion registry does); two holders rooting and
-    /// unrooting independently would cancel each other out.
-    pub fn heap_root(&mut self, val: Value) {
-        self.heap_mut().root(val);
-    }
-
-    pub fn heap_unroot(&mut self, val: Value) {
-        self.heap_mut().unroot(val);
-    }
-
-    /// The GC pause counter (0 = GC runs); see Heap::pause_gc.
-    pub fn gc_paused(&self) -> u32 {
-        self.heap().gc_paused()
-    }
-
-    /// Pause garbage collection.
-    /// Each pause_gc must have an unpause_gc before GC resumes (it is a counter that must be 0).
-    pub fn pause_gc(&mut self) {
-        self.heap_mut().pause_gc();
-    }
-
-    /// UnPause garbage collection.
-    /// Each pause_gc must have an unpause_gc before GC resumes (it is a counter that must be 0).
-    pub fn unpause_gc(&mut self) {
-        self.heap_mut().unpause_gc();
-    }
-
     /// Debug-only: collect before every allocation, not just when a storage
     /// fills (see Heap::should_collect).  SLOSH_GC_STRESS sets it at
     /// construction; this is the in-process switch for tests.

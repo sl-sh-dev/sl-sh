@@ -1,7 +1,16 @@
 //! Scopes: how heap values held by Rust code (a local, a Vec) stay alive.
 //!
-//! A value kept with GVm::keep is a root until the scope it was kept in ends.  Every builtin runs in
-//! a scope of its own, so it can hold values and allocate or call Lisp without doing anything else.
+//! What the alloc_ functions, do_call and execute return is a root until the scope they were called
+//! in ends, and every builtin runs in a scope of its own.  So, when writing a builtin:
+//!
+//! 1. Allocate and call Lisp freely, values can wait in locals and Vecs.
+//! 2. In a loop that calls Lisp, give each pass a scope, or everything it made is held until the
+//!    builtin returns.  (This only saves memory.)
+//! 3. Rust code that runs outside a builtin (the prompt, completion, startup) opens a scope itself,
+//!    or what it allocates is kept for good.
+//! 4. A value read out of a container is only held by the container: keep it before running Lisp
+//!    that could change that.
+//! 5. To store a value past the current call, use GVm::root.
 
 use crate::{GVm, VMError, VMErrorObj, Value};
 

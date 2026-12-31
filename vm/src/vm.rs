@@ -1025,15 +1025,13 @@ mod tests {
     #[test]
     fn test_call_frame_allocation_keeps_the_call() {
         let mut vm = Vm::new();
-        vm.set_gc_stress(true);
         // Arguments past stack_max, and the object of a builtin's error: no root reaches them.
         let first_arg = vm.stack_max + 10;
         *vm.stack_mut(first_arg) = Value::Undefined;
         *vm.stack_mut(first_arg + 1) = vm.new_string("arg".into());
         let arg = vm.stack(first_arg + 1);
-        vm.pause_gc();
         let held = vm.new_string("held".into());
-        vm.unpause_gc();
+        vm.set_gc_stress(true);
         let frame = vm.make_call_frame(Arc::new(Chunk::new("no_file", 1)), Value::Nil, false);
         vm.new_call_frame(frame, first_arg, 2, Some(held));
         assert!(vm.heap().is_live(arg));

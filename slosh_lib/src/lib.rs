@@ -1989,11 +1989,10 @@ mod tests {
     }
 
     #[test]
-    fn test_macro_error_does_not_leave_gc_paused() {
-        // The `?` on the macro expansion in compile_list used to skip the
-        // unpause_gc, leaving GC paused for the rest of the session (the heap
-        // then grows without bound: the next handle measured 21022 after a
-        // 20k-step churn, against 765 without the error).
+    fn test_macro_error_does_not_leak() {
+        // The `?` on the macro expansion in compile_list used to skip the end
+        // of a GC pause, so the heap then grew without bound for the rest of
+        // the session.  Nothing may stay kept, and garbage is still collected.
         let tmp_dir = TempDir::with_prefix("test_macro_gc").unwrap();
         let home_dir = tmp_dir.path().to_str();
         temp_env::with_var("HOME", home_dir, || {
@@ -2004,9 +2003,11 @@ mod tests {
                 "(defmacro bad (x) (/ 1 0))".to_string(),
                 &mut vm
             ));
-            // Expanding `bad` errors; the failure must not leak the pause.
             assert!(!exec_expression("(bad 1)".to_string(), &mut vm));
-            assert_eq!(vm.gc_paused(), 0);
+            assert_eq!(vm.kept_values(), 0);
+            let churn = "(def i 0) (while (< i 20000) (list i i) (set! i (+ i 1)))";
+            assert!(exec_expression(churn.to_string(), &mut vm));
+            assert!(vm.live_objects() < 15_000);
         });
     }
 
@@ -2072,8 +2073,7 @@ mod tests {
                     &mut vm
                 ));
             }
-            // The construction windows must be balanced.
-            assert_eq!(vm.gc_paused(), 0);
+            assert_eq!(vm.kept_values(), 0);
         });
     }
 }

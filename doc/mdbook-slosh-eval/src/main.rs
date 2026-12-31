@@ -164,9 +164,7 @@ mod slosh_eval_lib {
                         }
                         Event::End(TagEnd::CodeBlock) if tracking => {
                             let mut vm = state::new_slosh_vm();
-                            vm.pause_gc();
                             let _ = slosh_test_lib::vm_with_builtins_and_core(&mut vm, false);
-                            vm.unpause_gc();
                             let eval = exec_code(&mut vm, buf.clone());
 
                             let mut first = true;
@@ -286,9 +284,7 @@ mod slosh_eval_lib {
                 if gen_std_lib_docs {
                     log::info!("Evaluate docs.");
                     let mut vm = state::new_slosh_vm();
-                    vm.pause_gc();
                     let _ = slosh_test_lib::vm_with_builtins_and_core(&mut vm, false);
-                    vm.unpause_gc();
 
                     log::debug!("Add key doc-forms.");
                     let _ = docs::get_slosh_docs(&mut vm, &mut book, true)
@@ -299,9 +295,7 @@ mod slosh_eval_lib {
                 if gen_user_docs {
                     // first get provided sections
                     let mut vm = state::new_slosh_vm();
-                    vm.pause_gc();
                     let _ = slosh_test_lib::vm_with_builtins_and_core(&mut vm, false);
-                    vm.unpause_gc();
                     let provided_sections =
                         docs::get_slosh_docs(&mut vm, &mut book, false).unwrap_or_default();
 
@@ -319,11 +313,8 @@ mod slosh_eval_lib {
                             user_load_paths.clone()
                         };
 
-                        vm.pause_gc();
                         let _ = slosh_test_lib::vm_with_builtins_and_core(vm, true);
-                        vm.unpause_gc();
 
-                        vm.pause_gc();
                         // then load init.slosh
                         slosh_lib::load_sloshrc(vm, None);
                         slosh_test_lib::add_user_builtins(
@@ -331,7 +322,6 @@ mod slosh_eval_lib {
                             user_load_paths_local.as_slice(),
                             user_files_local.as_slice(),
                         );
-                        vm.unpause_gc();
                         let _ = docs::add_user_docs_to_mdbook_less_provided_sections(
                             vm,
                             &mut book,
@@ -348,9 +338,7 @@ mod slosh_eval_lib {
 
                 if slosh_eval_cfg.doc_supplementary.unwrap_or(false) {
                     let mut vm = state::new_slosh_vm();
-                    vm.pause_gc();
                     let _ = slosh_test_lib::vm_with_builtins_and_core(&mut vm, false);
-                    vm.unpause_gc();
 
                     log::debug!("Add supplementary docs.");
                     let _ = docs::link_supplementary_docs(&mut vm, &mut book);

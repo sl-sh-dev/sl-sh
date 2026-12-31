@@ -1,7 +1,4 @@
-use crate::bits::{
-    FLAG_MARK, FLAG_MUT, FLAG_ROOT, FLAG_STICKY, FLAG_TRACED, is_live, is_marked, is_mutable,
-    is_traced,
-};
+use crate::bits::{FLAG_MARK, FLAG_MUT, FLAG_TRACED, is_live, is_marked, is_mutable, is_traced};
 use crate::{clear_bit, is_bit_set, set_bit};
 
 #[derive(Debug)]
@@ -12,7 +9,6 @@ pub(super) struct Storage<T: Clone> {
     /// No slot before this one is free: slots are only freed by clear_marks.
     next_free: usize,
     live_objects: usize,
-    sticky_objects: usize,
     grow_factor: f64,
 }
 
@@ -25,7 +21,6 @@ impl<T: Clone> Storage<T> {
             capacity,
             next_free: 0,
             live_objects: 0,
-            sticky_objects: 0,
             grow_factor: 2.0,
         }
     }
@@ -95,11 +90,6 @@ impl<T: Clone> Storage<T> {
         for flag in self.flags.iter_mut() {
             clear_bit!(*flag, FLAG_MARK);
             clear_bit!(*flag, FLAG_TRACED);
-            // if it is sticky or rooted, mark it
-            if is_bit_set!(*flag, FLAG_STICKY) || is_bit_set!(*flag, FLAG_ROOT) {
-                self.live_objects += 1;
-                set_bit!(*flag, FLAG_MARK);
-            }
         }
     }
 
@@ -148,59 +138,6 @@ impl<T: Clone> Storage<T> {
             ret
         } else {
             panic!("Invalid object handle in traced!")
-        }
-    }
-
-    pub fn sticky(&mut self, idx: usize) {
-        if let Some(flag) = self.flags.get_mut(idx) {
-            if !is_bit_set!(*flag, FLAG_STICKY) {
-                self.sticky_objects += 1;
-                set_bit!(*flag, FLAG_STICKY);
-            }
-        } else {
-            panic!("Invalid object handle in sticky!")
-        }
-    }
-
-    pub fn unsticky(&mut self, idx: usize) {
-        if let Some(flag) = self.flags.get_mut(idx) {
-            if is_bit_set!(*flag, FLAG_STICKY) {
-                self.sticky_objects -= 1;
-                clear_bit!(*flag, FLAG_STICKY);
-            }
-        } else {
-            panic!("Invalid object handle in unsticky!")
-        }
-    }
-
-    /// Is the object at idx sticky?  (An invalid handle is not.)
-    pub fn is_sticky(&self, idx: usize) -> bool {
-        if let Some(flag) = self.flags.get(idx) {
-            is_bit_set!(*flag, FLAG_STICKY)
-        } else {
-            false
-        }
-    }
-
-    /// Root the object at idx against the GC until it is unrooted.  Unlike the
-    /// sticky bit - which a chunk window (exec_unrooted_chunk) releases when the
-    /// chunk finishes - a root is independent of it and survives the window.
-    /// No per-object counter: one bit is enough because a holder roots a value
-    /// once and unroots it once (a second holder sharing the value is the
-    /// holder's own bookkeeping, as the completion registry's does).
-    pub fn root(&mut self, idx: usize) {
-        if let Some(flag) = self.flags.get_mut(idx) {
-            set_bit!(*flag, FLAG_ROOT);
-        } else {
-            panic!("Invalid object handle in root!")
-        }
-    }
-
-    pub fn unroot(&mut self, idx: usize) {
-        if let Some(flag) = self.flags.get_mut(idx) {
-            clear_bit!(*flag, FLAG_ROOT);
-        } else {
-            panic!("Invalid object handle in unroot!")
         }
     }
 

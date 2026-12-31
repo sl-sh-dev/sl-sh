@@ -93,7 +93,6 @@ pub struct Heap {
     ios: Storage<HeapIo>,
     props: Option<FxHashMap<Value, Arc<FxHashMap<Interned, Value>>>>,
     greys: Vec<Value>,
-    paused: u32,
     /// Debug-only: collect before every allocation (see should_collect).
     stress: bool,
 }
@@ -161,7 +160,6 @@ impl Heap {
             ios: Storage::with_capacity(64),
             props: Some(FxHashMap::default()),
             greys: vec![],
-            paused: 0,
             stress: std::env::var_os("SLOSH_GC_STRESS").is_some(),
         }
     }
@@ -169,10 +167,9 @@ impl Heap {
     /// Debug-only: collect before every allocation, not just when a storage
     /// fills.  A guard for tests: the heap is swept after every step, so a
     /// window that leaves a needed object unrooted fails loudly instead of
-    /// only at the next natural collect.  Pauses are respected - or stress
-    /// mode would defeat the compile windows it is meant to test.
+    /// only at the next natural collect.
     fn should_collect(&self, live: usize, capacity: usize) -> bool {
-        (self.stress || live >= capacity) && self.paused == 0
+        self.stress || live >= capacity
     }
 
     /// Turn the debug-only stress collection on or off (SLOSH_GC_STRESS sets
@@ -191,18 +188,6 @@ impl Heap {
 
     pub fn sizeof_object() -> usize {
         std::mem::size_of::<Object>()
-    }
-
-    /// Pause garbage collection.
-    /// Each pause_gc must have an unpause_gc before GC resumes (it is a counter that must be 0).
-    pub fn pause_gc(&mut self) {
-        self.paused += 1;
-    }
-
-    /// UnPause garbage collection.
-    /// Each pause_gc must have an unpause_gc before GC resumes (it is a counter that must be 0).
-    pub fn unpause_gc(&mut self) {
-        self.paused -= 1;
     }
 
     pub fn set_grow_factor(&mut self, grow_factor: f64) {
@@ -579,45 +564,6 @@ impl Heap {
         value_op!(self, val, immutable, ());
     }
 
-    pub fn sticky(&mut self, val: Value) {
-        value_op!(self, val, sticky, ());
-    }
-
-    pub fn unsticky(&mut self, val: Value) {
-        value_op!(self, val, unsticky, ());
-    }
-
-    /// Is the value sticky?  Non-heap values are not (false), as for is_live.
-    pub fn is_sticky(&self, val: Value) -> bool {
-        value_op!(self, val, is_sticky, false)
-    }
-
-    /// Root val against the GC until it is unrooted.  Unlike sticky, which
-    /// exec_unrooted_chunk releases when the chunk that stuck the value
-    /// finishes, a root is an independent bit that survives the chunk
-    /// boundary: for long-lived holders of heap values (the completion
-    /// registry's captured handlers, for one) that outlive the chunk that
-    /// created them.  An inline handler registered from init.slosh or the
-    /// prompt was once swept when its chunk's constants were unstickied,
-    /// and TAB then killed the shell.
-    ///
-    /// One owner per value: the bit is not counted, so two holders sharing
-    /// a value must keep their own reference count and unroot only at the
-    /// last reference (as the completion registry does).
-    pub fn root(&mut self, val: Value) {
-        value_op!(self, val, root, ());
-    }
-
-    pub fn unroot(&mut self, val: Value) {
-        value_op!(self, val, unroot, ());
-    }
-
-    /// The GC pause counter (0 = GC runs).  Every pause_gc must have an
-    /// unpause_gc; an unbalanced one keeps GC off for the session.
-    pub fn gc_paused(&self) -> u32 {
-        self.paused
-    }
-
     pub fn is_traced_and_set(&mut self, val: Value) -> bool {
         value_op!(self, val, is_traced_and_set, true)
     }
@@ -943,9 +889,6 @@ mod tests {
         let (io, nested_path) = buffered_io("nested");
         let nested = heap.alloc_io(io, MutState::Mutable, no_roots);
         let vector = heap.alloc_vector(vec![nested], MutState::Mutable, no_roots);
-        let (io, sticky_path) = buffered_io("sticky");
-        let sticky = heap.alloc_io(io, MutState::Mutable, no_roots);
-        heap.sticky(sticky);
         // A clone held by Rust code (as the reader does) keeps its file open.
         let (io, clone_path) = buffered_io("clone");
         let cloned = io.clone();
@@ -960,8 +903,8 @@ mod tests {
         assert_eq!(file_text(&dead_path), "dead");
         let Value::Io(handle) = dead else { panic!() };
         assert!(std::io::Write::write_all(&mut heap.get_io(handle).get_io(), b"x").is_err());
-        // Reachable (directly, in a vector, or sticky): still open, the text still buffered.
-        for path in [&root_path, &nested_path, &sticky_path, &clone_path] {
+        // Reachable (directly, or in a vector): still open, the text still buffered.
+        for path in [&root_path, &nested_path, &clone_path] {
             assert_eq!(file_text(path), "", "{}", path.display());
         }
         let Value::Io(handle) = root else { panic!() };
@@ -971,42 +914,12 @@ mod tests {
         drop(cloned);
         assert_eq!(file_text(&clone_path), "clone");
 
-        // Once it is not sticky it is collected too.
-        heap.unsticky(sticky);
+        // Once it is not reachable it is collected too.
         heap.collect(no_roots);
-        assert_eq!(file_text(&sticky_path), "sticky");
         assert_eq!(file_text(&nested_path), "nested");
-        for path in [dead_path, root_path, nested_path, sticky_path, clone_path] {
+        for path in [dead_path, root_path, nested_path, clone_path] {
             let _ = std::fs::remove_file(path);
         }
-    }
-
-    #[test]
-    fn test_root_survives_sticky_window() {
-        // A long-lived holder (the completion registry) roots its value while
-        // a chunk window has it stickied as a constant of the chunk that is
-        // running.  The window's unsticky at chunk end must not release the
-        // root, or the value is swept and the holder's handle dies ("Handle N
-        // is not a lambda!" when the handler is called).
-        let mut heap = Heap::default();
-        let no_roots = |_heap: &mut Heap| -> VMResult<()> { Ok(()) };
-        let v = heap.alloc_string("rooted".to_string(), MutState::Immutable, no_roots);
-        heap.sticky(v); // the chunk window sticks it ...
-        heap.root(v); // ... the holder roots it independently ...
-        heap.unsticky(v); // the window ends: only the sticky bit goes.
-        heap.collect(no_roots);
-        assert!(heap.is_live(v));
-        // The root counts as live: dropping FLAG_ROOT from clear_marks' check
-        // would leave the value itself alive (the ROOT bit still makes it
-        // live) but the counter at 0 - only this assertion would catch it.
-        assert_eq!(heap.live_objects(), 1);
-        let Value::String(h) = v else { panic!() };
-        assert_eq!(heap.get_string(h), "rooted");
-        // Unrooted, it is collectible again.
-        heap.unroot(v);
-        heap.collect(no_roots);
-        assert!(!heap.is_live(v));
-        assert_eq!(heap.live_objects(), 0);
     }
 
     #[test]
@@ -1164,11 +1077,13 @@ mod tests {
         heap.collect(mark_roots);
         assert!(heap.pairs.capacity() == 1024);
         assert!(heap.live_objects() == 0);
-        for x in 0..512 {
-            let h = heap.alloc_pair(x.into(), Value::Nil, MutState::Mutable, mark_roots);
-            heap.sticky(h);
-        }
-        heap.collect(mark_roots);
+        let held: Vec<Value> = (0..512)
+            .map(|x| heap.alloc_pair(x.into(), Value::Nil, MutState::Mutable, mark_roots))
+            .collect();
+        heap.collect(|heap| {
+            held.iter().for_each(|h| heap.mark(*h));
+            Ok(())
+        });
         assert!(heap.pairs.capacity() == 1024);
         assert!(heap.live_objects() == 512);
         for x in 512..1024 {
