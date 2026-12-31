@@ -1455,18 +1455,15 @@ fn doc_search(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         let styled_output = generate_styled_output(vm, &results, &query, &style_options);
         vm.alloc_string(styled_output)
     } else {
-        // Generate vector of doc maps
-        let mut result_values = Vec::new();
-        for doc in results {
-            match BridgeError::with_fn(Value::sl_from(doc, vm), "doc-search") {
-                Ok(val) => result_values.push(val),
-                Err(e) => {
-                    vm.unpause_gc();
-                    return Err(e);
-                }
-            }
-        }
-        vm.alloc_vector(result_values)
+        // Generate vector of doc maps.  Only this Vec holds them until the vector is allocated.
+        vm.pause_gc();
+        let maps: BridgeResult<Vec<Value>> = results
+            .into_iter()
+            .map(|doc| Value::sl_from(doc, vm))
+            .collect();
+        let result = maps.map(|maps| vm.alloc_vector(maps));
+        vm.unpause_gc();
+        BridgeError::with_fn(result, "doc-search")?
     };
 
     Ok(result)
@@ -1618,6 +1615,39 @@ mod test {
     use std::collections::BTreeMap;
     use std::ops::DerefMut;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_doc_search_maps_survive_gc() {
+        // Only a Vec held the doc maps while the later ones were made, so a collection swept them:
+        // "Handle N is not a map!".
+        let tmp_dir = TempDir::with_prefix("test_doc_search").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let mut vm = new_slosh_vm();
+            set_builtins_and_shell_builtins(&mut vm);
+            let mut options = VMHashMap::new();
+            let styled = Value::Keyword(vm.intern_static("styled"));
+            options.insert(&vm, styled, Value::False);
+            let options = vm.alloc_map(options);
+            // A global roots the options, as a register would.
+            vm.set_named_global("options", options);
+            let query = Value::StringConst(vm.intern_static("vec-"));
+            vm.set_gc_stress(true);
+            let docs = doc_search(&mut vm, &[query, options]).unwrap();
+            vm.set_gc_stress(false);
+            let docs = docs.iter(&vm).collect::<Vec<_>>();
+            assert!(docs.len() > 2);
+            let usage = Value::Keyword(vm.intern_static("usage"));
+            for doc in docs {
+                let Value::Map(handle) = doc else {
+                    panic!("not a map: {doc:?}")
+                };
+                assert!(matches!(
+                    vm.get_map(handle).get(&vm, usage),
+                    Some(Value::String(_))
+                ));
+            }
+        });
+    }
 
     #[test]
     fn exec_global_slosh_tests_in_rust() {
