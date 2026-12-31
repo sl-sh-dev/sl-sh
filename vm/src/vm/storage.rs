@@ -42,6 +42,16 @@ impl<'vm, ENV> Iterator for CallStackIter<'vm, ENV> {
     }
 }
 
+/// Define the alloc_ function of each new_ one.
+macro_rules! kept_allocs {
+    ($($(#[$doc:meta])* $alloc:ident = $new:ident($($arg:ident: $t:ty),*);)*) => {
+        $($(#[$doc])* pub fn $alloc(&mut self, $($arg: $t),*) -> Value {
+            let val = self.$new($($arg),*);
+            self.keep(val)
+        })*
+    };
+}
+
 impl<ENV> GVm<ENV> {
     pub fn clear_err_frame(&mut self) {
         self.err_frame = None;
@@ -101,28 +111,57 @@ impl<ENV> GVm<ENV> {
         Heap::sizeof_object()
     }
 
-    pub fn alloc_pair(&mut self, car: Value, cdr: Value) -> Value {
+    // For Rust code (builtins, the compiler): what these return stays alive until the scope they
+    // are called in ends (see scope.rs), so it can wait in a local or a Vec.
+    kept_allocs! {
+        alloc_pair = new_pair(car: Value, cdr: Value);
+        alloc_pair_ro = new_pair_ro(car: Value, cdr: Value);
+        alloc_string = new_string(s: String);
+        alloc_string_ro = new_string_ro(s: String);
+        alloc_vector = new_vector(v: Vec<Value>);
+        alloc_vector_ro = new_vector_ro(v: Vec<Value>);
+        alloc_map = new_map(map: VMHashMap);
+        alloc_map_ro = new_map_ro(map: VMHashMap);
+        alloc_list_ro = new_list_ro(v: Vec<Value>);
+        alloc_bytes = new_bytes(v: Vec<u8>);
+        alloc_lambda = new_lambda(l: Arc<Chunk>);
+        alloc_closure = new_closure(l: Arc<Chunk>, v: Vec<Handle>);
+        alloc_continuation = new_continuation(k: Continuation);
+        /// Allocate a Value on the heap.  Moving a value to the heap is useful for captured
+        /// variable for instance.
+        alloc_value = new_value(val: Value);
+        alloc_error = new_error(err: Error);
+        /// Allocate an io (an open file) on the heap.  When it is no longer reachable the GC drops
+        /// it, which closes the file.
+        alloc_io = new_io(io: HeapIo);
+    }
+
+    // For the exec loop, which puts the result in a register right away: these don't keep it.
+    // (An alloc_ there would hold every object the loop makes until the builtin around it
+    // returns, or for good.)
+
+    pub(crate) fn new_pair(&mut self, car: Value, cdr: Value) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_pair(car, cdr, MutState::Mutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
 
-    pub fn alloc_pair_ro(&mut self, car: Value, cdr: Value) -> Value {
+    pub(crate) fn new_pair_ro(&mut self, car: Value, cdr: Value) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_pair(car, cdr, MutState::Immutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
 
-    pub fn alloc_string(&mut self, s: String) -> Value {
+    pub(crate) fn new_string(&mut self, s: String) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_string(s, MutState::Mutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
 
-    pub fn alloc_string_ro(&mut self, s: String) -> Value {
+    pub(crate) fn new_string_ro(&mut self, s: String) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_string(s, MutState::Immutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
@@ -143,35 +182,35 @@ impl<ENV> GVm<ENV> {
         }
     }
 
-    pub fn alloc_vector(&mut self, v: Vec<Value>) -> Value {
+    pub(crate) fn new_vector(&mut self, v: Vec<Value>) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_vector(v, MutState::Mutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
 
-    pub fn alloc_vector_ro(&mut self, v: Vec<Value>) -> Value {
+    pub(crate) fn new_vector_ro(&mut self, v: Vec<Value>) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_vector(v, MutState::Immutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
 
-    pub fn alloc_map(&mut self, map: VMHashMap) -> Value {
+    pub(crate) fn new_map(&mut self, map: VMHashMap) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_map(map, MutState::Mutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
 
-    pub fn alloc_map_ro(&mut self, map: VMHashMap) -> Value {
+    pub(crate) fn new_map_ro(&mut self, map: VMHashMap) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_map(map, MutState::Immutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
 
-    pub fn alloc_list_ro(&mut self, v: Vec<Value>) -> Value {
+    pub(crate) fn new_list_ro(&mut self, v: Vec<Value>) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = Value::List(
             heap.alloc_vector(v, MutState::Immutable, |heap| self.mark_roots(heap))
@@ -183,7 +222,7 @@ impl<ENV> GVm<ENV> {
         res
     }
 
-    pub fn alloc_bytes(&mut self, v: Vec<u8>) -> Value {
+    pub(crate) fn new_bytes(&mut self, v: Vec<u8>) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         // alloc must not save mark_roots (it does not) since we broke heap away from self.
         let res = heap.alloc_bytes(v, MutState::Mutable, |heap| self.mark_roots(heap));
@@ -191,7 +230,7 @@ impl<ENV> GVm<ENV> {
         res
     }
 
-    pub fn alloc_lambda(&mut self, l: Arc<Chunk>) -> Value {
+    pub(crate) fn new_lambda(&mut self, l: Arc<Chunk>) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         // alloc must not save mark_roots (it does not) since we broke heap away from self.
         let res = heap.alloc_lambda(l, |heap| self.mark_roots(heap));
@@ -199,7 +238,7 @@ impl<ENV> GVm<ENV> {
         res
     }
 
-    pub fn alloc_closure(&mut self, l: Arc<Chunk>, v: Vec<Handle>) -> Value {
+    pub(crate) fn new_closure(&mut self, l: Arc<Chunk>, v: Vec<Handle>) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         // alloc must not save mark_roots (it does not) since we broke heap away from self.
         let res = heap.alloc_closure(l, v, |heap| self.mark_roots(heap));
@@ -207,18 +246,10 @@ impl<ENV> GVm<ENV> {
         res
     }
 
-    pub fn alloc_continuation(&mut self, k: Continuation) -> Value {
+    pub(crate) fn new_continuation(&mut self, k: Continuation) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         // alloc must not save mark_roots (it does not) since we broke heap away from self.
         let res = heap.alloc_continuation(k, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
-    }
-
-    pub fn alloc_callframe(&mut self, frame: CallFrame) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        // alloc must not save mark_roots (it does not) since we broke heap away from self.
-        let res = heap.alloc_callframe(frame, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
@@ -248,28 +279,21 @@ impl<ENV> GVm<ENV> {
         res
     }
 
-    /// Allocate a Value on the heap.  Moving a value to the heap is useful for captured variable
-    /// for instance.
-    pub fn alloc_value(&mut self, val: Value) -> Value {
+    pub(crate) fn new_value(&mut self, val: Value) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_value(val, MutState::Mutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
 
-    /// Allocate an Error on the heap.
-    pub fn alloc_error(&mut self, err: Error) -> Value {
+    pub(crate) fn new_error(&mut self, err: Error) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_error(err, MutState::Mutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
 
-    /// Allocate an io (an open file) on the heap.  When it is no longer reachable the GC drops
-    /// it, which closes the file.  Like any new value it is not rooted: if it is held in Rust (a
-    /// local, a Vec) while more is allocated, make it sticky (heap_sticky) until it is reachable
-    /// (returned, or in a heap object), or a collection can close it and reuse its slot.
-    pub fn alloc_io(&mut self, io: HeapIo) -> Value {
+    pub(crate) fn new_io(&mut self, io: HeapIo) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
         let res = heap.alloc_io(io, MutState::Mutable, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
@@ -458,18 +482,19 @@ impl<ENV> GVm<ENV> {
         self.heap().get_io(handle)
     }
 
-    pub fn new_upval(&mut self, val: Value) -> Value {
-        self.alloc_value(val)
+    pub(crate) fn new_upval(&mut self, val: Value) -> Value {
+        self.new_value(val)
     }
 
     pub fn call_frame(&self) -> Option<&CallFrame> {
         self.call_frame_idx(self.stack_top)
     }
 
-    pub fn make_err(&mut self, key: &'static str, data: Value) -> Value {
+    /// Make an error for the exec loop (like the new_ functions, this does not keep it).
+    pub(crate) fn make_err(&mut self, key: &'static str, data: Value) -> Value {
         let keyword = self.intern_static(key);
         let err = Error { keyword, data };
-        self.alloc_error(err)
+        self.new_error(err)
     }
 
     pub(super) fn call_frame_idx(&self, idx: usize) -> Option<&CallFrame> {

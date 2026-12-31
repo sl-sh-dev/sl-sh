@@ -1424,7 +1424,9 @@ pub trait SloshVmTrait {
 pub fn new_slosh_vm() -> SloshVm {
     let temp_env = CompileEnvironment::new();
     let mut vm = GVm::new_with_env(temp_env);
+    let scope = vm.begin_scope();
     let specials = Specials::new(&mut vm);
+    vm.end_scope(scope);
     vm.env_mut().specials = Some(specials);
     vm
 }

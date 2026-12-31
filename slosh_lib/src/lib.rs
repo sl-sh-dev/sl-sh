@@ -855,6 +855,8 @@ fn run_shell_tty() -> i32 {
             jobs.set_option(shell::options::Opt::Xtrace, false);
             on
         });
+        // Anything still kept here stays for the session: some Rust code needs a scope.
+        debug_assert_eq!(ENV.with(|env| env.borrow().kept_values()), 0);
         // POSIX first the prompt is $PS1 (sh's), else init.slosh's.
         let prompt = if posix_first {
             // ! in $PS1: the number of this command (history may drop a repeated line).
@@ -1781,6 +1783,61 @@ mod tests {
             ] {
                 assert!(exec_expression(code.to_string(), &mut vm), "{code}");
             }
+        });
+    }
+
+    #[test]
+    fn test_running_lisp_keeps_nothing() {
+        // What the exec loop allocates belongs to the registers: keeping it too would hold every
+        // object a loop makes.  Nor may a top-level entry point leave anything kept.
+        fn kept(vm: &mut SloshVm, _registers: &[Value]) -> VMResult<Value> {
+            Ok((vm.kept_values() as i64).into())
+        }
+        let tmp_dir = TempDir::with_prefix("test_kept").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let mut vm = new_slosh_vm_with_builtins();
+            vm.with_scope(|vm| {
+                load_core(vm);
+                add_builtin(vm, "kept", kept, "");
+            });
+            assert_eq!(vm.kept_values(), 0);
+            for code in [
+                "(list 1 2)",
+                "`(1 ,@(list 2 3) 4)",
+                "(vec 1 2)",
+                "{:a 1}",
+                "(make-hash)",
+                "(cons 1 2)",
+                "(str 1 2)",
+                "((fn (& rest) rest) 1 2 3)",
+                "(let ([a & b] '(1 2 3)) b)",
+                "(let (x 1) (let (f (fn () (set! x (+ x 1)))) (f) x))",
+                "(call/cc (fn (k) (k (list 1 2))))",
+                "(get-error (/ 1 0))",
+                "(get-error (err (mk-err :mine (list 1 2))))",
+                "(eval '(list 1 2))",
+                "(apply list '(1 2))",
+                "(get (vec 1 2) 9)",
+                "(get (list 1 2) 9)",
+                "(get {:a 1} :b)",
+                "(get \"abc\" 9)",
+                "(str-split \",\" \"a,b\")",
+            ] {
+                // One form: each form of the text has a scope of its own.
+                let test = format!(
+                    "(do (def start (kept)) (def i 0) (while (< i 5) {code} (set! i (+ i 1)))
+                         (if (= start (kept)) nil (/ 1 0)))"
+                );
+                assert!(exec_expression(test, &mut vm), "kept something: {code}");
+                assert_eq!(vm.kept_values(), 0, "left something kept: {code}");
+            }
+            assert!(!exec_expression(
+                "(err (mk-err :mine (list 1 2)))".into(),
+                &mut vm
+            ));
+            assert!(!exec_expression("(list 1 (ns))".into(), &mut vm));
+            get_prompt(&mut vm);
+            assert_eq!(vm.kept_values(), 0);
         });
     }
 

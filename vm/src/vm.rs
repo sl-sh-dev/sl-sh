@@ -197,7 +197,7 @@ impl<ENV> GVm<ENV> {
             let v = self.register_unref(reg as usize);
             val.push_str(&v.pretty_value(self));
         }
-        let val = self.alloc_string(val);
+        let val = self.new_string(val);
         Ok(val)
     }
 
@@ -490,7 +490,7 @@ impl<ENV> GVm<ENV> {
         let res = self.execute2(chunk).map(|_| self.stack(self.stack_top));
         self.restore_state(&mut vm_state);
         self.running.pop();
-        res
+        self.keep_held(res)
     }
 
     /// Executes chunk.  Will save the current VM state and restore on success or leave it on error.
@@ -510,8 +510,9 @@ impl<ENV> GVm<ENV> {
         self.running.push(chunk.clone());
         let res = self.execute2(chunk);
         self.running.pop();
-        res?;
+        self.keep_held(res)?;
         let res = self.stack(self.stack_top);
+        self.keep(res);
 
         self.stack_top = stack_top;
         self.stack_max = stack_max;
@@ -565,7 +566,7 @@ impl<ENV> GVm<ENV> {
                         VMErrorObj::Message(msg) => Value::StringConst(self.intern(msg)),
                         VMErrorObj::Object(v) => *v,
                     };
-                    *self.register_mut(1) = self.alloc_error(crate::Error { keyword, data });
+                    *self.register_mut(1) = self.new_error(crate::Error { keyword, data });
                     self.on_error = None;
                     match self.make_call(on_error, chunk.clone(), 0, 1, true) {
                         Ok(c) => {
@@ -1009,7 +1010,7 @@ mod tests {
         // The other contents are in heap.rs (hashing a key takes a VM).
         let mut vm = Vm::new();
         vm.set_gc_stress(true);
-        let key = vm.alloc_string("key".into());
+        let key = vm.new_string("key".into());
         let mut map = crate::vm_hashmap::VMHashMap::new();
         map.insert(&vm, key, Value::Nil);
         vm.alloc_map(map);
@@ -1023,10 +1024,10 @@ mod tests {
         // Arguments past stack_max, and the object of a builtin's error: no root reaches them.
         let first_arg = vm.stack_max + 10;
         *vm.stack_mut(first_arg) = Value::Undefined;
-        *vm.stack_mut(first_arg + 1) = vm.alloc_string("arg".into());
+        *vm.stack_mut(first_arg + 1) = vm.new_string("arg".into());
         let arg = vm.stack(first_arg + 1);
         vm.pause_gc();
-        let held = vm.alloc_string("held".into());
+        let held = vm.new_string("held".into());
         vm.unpause_gc();
         let frame = vm.make_call_frame(Arc::new(Chunk::new("no_file", 1)), Value::Nil, false);
         vm.new_call_frame(frame, first_arg, 2, Some(held));
@@ -1039,7 +1040,7 @@ mod tests {
         let mut vm = Vm::new();
         // What an earlier, deeper call left above the live registers.
         for i in 2..10 {
-            *vm.stack_mut(i) = vm.alloc_string("stale".into());
+            *vm.stack_mut(i) = vm.new_string("stale".into());
         }
         vm.collect_and_live_objects()?;
         vm.set_gc_stress(true);

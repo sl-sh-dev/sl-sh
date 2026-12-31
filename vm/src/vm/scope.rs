@@ -31,6 +31,12 @@ impl Held for VMError {
     }
 }
 
+impl<T: Held> Held for &T {
+    fn for_each_held(&self, f: &mut dyn FnMut(Value)) {
+        (*self).for_each_held(f);
+    }
+}
+
 impl<T: Held> Held for Option<T> {
     fn for_each_held(&self, f: &mut dyn FnMut(Value)) {
         if let Some(held) = self {
@@ -87,9 +93,15 @@ impl<ENV> GVm<ENV> {
     /// End a scope, but keep the values in held in the scope around it.
     pub fn end_scope_with(&mut self, scope: Scope, held: &impl Held) {
         self.end_scope(scope);
+        self.keep_held(held);
+    }
+
+    /// Keep the values in held.
+    pub(super) fn keep_held<H: Held>(&mut self, held: H) -> H {
         held.for_each_held(&mut |val| {
             self.keep(val);
         });
+        held
     }
 
     /// Run f in a scope of its own.  What it returns stays kept in the scope around it.
@@ -109,13 +121,15 @@ impl<ENV> GVm<ENV> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{CALL, CONST, Chunk, RET, SRET, VEC, VMError, VMErrorObj, VMResult, Value, Vm};
+    use crate::{
+        CALL, CONST, Chunk, ERR, RET, SRET, VEC, VMError, VMErrorObj, VMResult, Value, Vm,
+    };
     use std::sync::Arc;
 
     /// A string that nothing holds, in a VM that collects on every allocation.
     fn string(vm: &mut Vm) -> Value {
         vm.set_gc_stress(true);
-        vm.alloc_string("a string".into())
+        vm.new_string("a string".into())
     }
 
     /// Would val survive a collection now?
@@ -171,6 +185,58 @@ mod tests {
             vm.keep(val);
         });
         assert_eq!(vm.kept_values(), 2);
+    }
+
+    #[test]
+    fn test_allocations_are_kept() {
+        let mut vm = Vm::new();
+        vm.set_gc_stress(true);
+        let scope = vm.begin_scope();
+        let vals: Vec<Value> = (0..10).map(|i| vm.alloc_string(i.to_string())).collect();
+        for (i, val) in vals.iter().enumerate() {
+            assert_eq!(val.get_string(&vm).unwrap(), i.to_string());
+        }
+        vm.end_scope(scope);
+        assert!(!survives(&mut vm, vals[0]));
+    }
+
+    #[test]
+    fn test_call_results_are_kept() -> VMResult<()> {
+        // A chunk that returns a new vector, and one that raises an error with it.
+        for fail in [false, true] {
+            for call in [false, true] {
+                let mut vm = Vm::new();
+                vm.set_gc_stress(true);
+                let mut chunk = Chunk::new("no_file", 1);
+                let key = vm.intern("key");
+                let key = chunk.add_constant(Value::Keyword(key)) as u16;
+                chunk.encode3(VEC, 1, 0, 0, Some(1))?;
+                if fail {
+                    chunk.encode2(CONST, 2, key, Some(1))?;
+                    chunk.encode2(ERR, 2, 1, Some(1))?;
+                }
+                chunk.encode1(SRET, 1, Some(1))?;
+                chunk.extra_regs = 4;
+                let chunk = Arc::new(chunk);
+                let res = if call {
+                    vm.do_call(chunk, &[], None)
+                } else {
+                    vm.execute(chunk)
+                };
+                let val = match res {
+                    Ok(val) => val,
+                    Err(VMError {
+                        obj: VMErrorObj::Object(val),
+                        ..
+                    }) => val,
+                    Err(err) => panic!("{err}"),
+                };
+                vm.reset();
+                *vm.stack_mut(0) = Value::Undefined;
+                assert!(survives(&mut vm, val), "fail {fail}, call {call}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -21,7 +21,7 @@ impl<ENV> GVm<ENV> {
             r.copy_from_slice(
                 &self.register_slice()[rest_reg as usize..(rest_reg as usize + rest_len)],
             );
-            self.alloc_list_ro(r)
+            self.new_list_ro(r)
         };
         (rest_reg.into(), v)
     }

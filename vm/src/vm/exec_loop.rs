@@ -153,7 +153,7 @@ impl<ENV> GVm<ENV> {
                 b[0..len].copy_from_slice(ch.as_bytes());
                 Value::CharCluster(len as u8, b)
             } else {
-                let h = self.alloc_string(ch.to_string());
+                let h = self.new_string(ch.to_string());
                 Value::CharClusterLong(h.get_handle().expect("just allocated, missing handle!"))
             }
         } else {
@@ -608,7 +608,7 @@ impl<ENV> GVm<ENV> {
                                 if rest.is_empty() {
                                     *self.register_mut(dest + (len - 1)) = Value::Nil;
                                 } else {
-                                    *self.register_mut(dest + (len - 1)) = self.alloc_list_ro(rest);
+                                    *self.register_mut(dest + (len - 1)) = self.new_list_ro(rest);
                                 }
                             }
                             _ => return Err((VMError::new_vm("not a sequence"), chunk)),
@@ -725,7 +725,7 @@ impl<ENV> GVm<ENV> {
                             chunk,
                         ));
                     };
-                    let new_closure = self.alloc_closure(lambda, caps);
+                    let new_closure = self.new_closure(lambda, caps);
                     set_register!(self, dest as usize, new_closure);
                 }
                 CALL => {
@@ -985,7 +985,7 @@ impl<ENV> GVm<ENV> {
                         ));
                     };
                     let err = Error { keyword, data };
-                    let err = self.alloc_error(err);
+                    let err = self.new_error(err);
                     set_register!(self, dest as usize, err);
                 }
                 CCC => {
@@ -1010,7 +1010,7 @@ impl<ENV> GVm<ENV> {
                         arg_reg: self.stack_top + first_reg as usize, //stack_len,
                         stack,
                     };
-                    let k_obj = self.alloc_continuation(k);
+                    let k_obj = self.new_continuation(k);
                     mov_register!(self, (first_reg + 1) as usize, k_obj);
                     chunk = self.make_call(lambda, chunk, first_reg, 1, false)?;
                     self.make_registers();
@@ -1066,7 +1066,7 @@ impl<ENV> GVm<ENV> {
                     let (dest, op2, op3) = decode3!(self.ip_ptr, wide);
                     let car = self.register(op2 as usize);
                     let cdr = self.register(op3 as usize);
-                    let pair = self.alloc_pair(car, cdr);
+                    let pair = self.new_pair(car, cdr);
                     set_register!(self, dest as usize, pair);
                 }
                 CAR => {
@@ -1114,9 +1114,9 @@ impl<ENV> GVm<ENV> {
                     self.list(wide).map_err(|e| (e, chunk.clone()))?
                 }
                 APND => {
-                    self.pause_gc();
+                    let scope = self.begin_scope();
                     let r = self.append(wide).map_err(|e| (e, chunk.clone()));
-                    self.unpause_gc();
+                    self.end_scope(scope);
                     r?;
                 }
                 XAR => self.xar(wide).map_err(|e| (e, chunk.clone()))?,
@@ -1124,14 +1124,14 @@ impl<ENV> GVm<ENV> {
                 VEC => {
                     let (dest, start, end) = decode3!(self.ip_ptr, wide);
                     if end == start {
-                        let vh = self.alloc_vector(Vec::new());
+                        let vh = self.new_vector(Vec::new());
                         set_register!(self, dest as usize, vh);
                     } else {
                         let mut v = Vec::new();
                         for i in start..end {
                             v.push(self.register(i as usize));
                         }
-                        let vh = self.alloc_vector(v);
+                        let vh = self.new_vector(v);
                         set_register!(self, dest as usize, vh);
                     }
                 }
@@ -1158,7 +1158,7 @@ impl<ENV> GVm<ENV> {
                         }
                         map
                     };
-                    let mh = self.alloc_map(map);
+                    let mh = self.new_map(map);
                     set_register!(self, dest as usize, mh);
                 }
                 VECMK => {
@@ -1167,7 +1167,7 @@ impl<ENV> GVm<ENV> {
                         .register(op as usize)
                         .get_int(self)
                         .map_err(|e| (e, chunk.clone()))?;
-                    let val = self.alloc_vector(Vec::with_capacity(len as usize));
+                    let val = self.new_vector(Vec::with_capacity(len as usize));
                     set_register!(self, dest as usize, val);
                 }
                 VECELS => {
@@ -1223,7 +1223,7 @@ impl<ENV> GVm<ENV> {
                     for _ in 0..len {
                         v.push(dfn);
                     }
-                    let val = self.alloc_vector(v);
+                    let val = self.new_vector(v);
                     set_register!(self, dest as usize, val);
                 }
                 LEN => {
