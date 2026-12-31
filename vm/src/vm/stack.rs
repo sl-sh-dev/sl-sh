@@ -14,6 +14,10 @@ pub const STACK_CAP: usize = 64 * 1024;
 /// The top register of a call must stay below this.
 const STACK_LIMIT: usize = STACK_CAP - 16;
 
+/// The registers that are only for the handling of an error: when the stack is full there is still
+/// a place to call the handler and the defers.
+const RESERVE: usize = 2048;
+
 pub(super) struct Stack {
     /// STACK_CAP values.  A pointer (not a Box), so the arguments of a builtin can be a slice of
     /// it while the builtin uses the VM, see args.
@@ -25,6 +29,8 @@ pub(super) struct Stack {
     max: usize,
     /// The highest max since the last collection, see check_unused.
     high: usize,
+    /// STACK_LIMIT, or less by the RESERVE.
+    limit: usize,
 }
 
 impl Stack {
@@ -37,6 +43,7 @@ impl Stack {
             top: 0,
             max: 0,
             high: 0,
+            limit: STACK_LIMIT - RESERVE,
         }
     }
 
@@ -147,12 +154,23 @@ impl Stack {
     #[inline]
     pub fn raise_max(&mut self, max: usize) -> VMResult<()> {
         if max > self.max {
-            if max >= STACK_LIMIT {
+            if max >= self.limit {
                 return Err(VMError::new_vm("Stack overflow, the calls are too deep."));
             }
             self.restore_max(max);
         }
         Ok(())
+    }
+
+    /// Allow the use of the RESERVE, until free_reserve is called when it is not in use.
+    pub fn use_reserve(&mut self) {
+        self.limit = STACK_LIMIT;
+    }
+
+    pub fn free_reserve(&mut self) {
+        if self.max < STACK_LIMIT - RESERVE {
+            self.limit = STACK_LIMIT - RESERVE;
+        }
     }
 
     /// Set max to what it was before a call.  This can be lower than the call frame, that of a
@@ -210,6 +228,17 @@ mod tests {
         assert_eq!(stack.max(), 4);
         assert!(stack.raise_max(STACK_LIMIT).is_err());
         assert_eq!(stack.max(), 4);
+
+        let reserved = STACK_LIMIT - 1;
+        assert!(stack.raise_max(reserved).is_err());
+        stack.use_reserve();
+        stack.raise_max(reserved).unwrap();
+        stack.free_reserve();
+        stack.lower_max(4);
+        stack.raise_max(reserved).unwrap();
+        stack.lower_max(4);
+        stack.free_reserve();
+        assert!(stack.raise_max(reserved).is_err());
     }
 
     /// A stack with something left in a register above those in use, as a bug could do.

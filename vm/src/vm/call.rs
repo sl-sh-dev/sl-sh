@@ -389,16 +389,18 @@ impl<ENV> GVm<ENV> {
 
     /// Go back to where a continuation was captured, arg is the result of the call/cc there.
     /// Returns the chunk to run.
-    fn resume(&mut self, continuation: Handle, arg: Value) -> Arc<Chunk> {
+    pub(super) fn resume(&mut self, continuation: Handle, arg: Value) -> Arc<Chunk> {
         let k = self.heap.get_continuation(continuation);
         let frame = &k.frame;
         let chunk = frame.chunk.clone();
         let stack = &mut self.roots.stack;
+        stack.use_reserve();
         stack.raise_max(k.stack.len() - 1).expect("it was in use");
         stack.copy_in(0, &k.stack);
         stack.set(k.arg_reg, arg);
         stack.set_top(frame.stack_top);
         stack.lower_max(frame.stack_top + chunk.input_regs + chunk.extra_regs);
+        stack.free_reserve();
         self.roots.defers.clone_from(&frame.defers);
         self.roots.this_fn = frame.this_fn;
         self.roots.on_error = frame.on_error;

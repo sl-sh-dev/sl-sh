@@ -404,6 +404,7 @@ impl<ENV> GVm<ENV> {
         if self.roots.nested.is_empty() {
             self.call_id = 0;
             self.native_stack = native_stack;
+            self.roots.stack.free_reserve();
         } else if self.native_stack.abs_diff(native_stack) > NATIVE_STACK_LIMIT {
             return Err(VMError::new_vm("Stack overflow, the calls are too deep."));
         }
@@ -503,14 +504,16 @@ impl<ENV> GVm<ENV> {
     fn run_chunk(&mut self, mut chunk: Arc<Chunk>, mut resume: bool) -> VMResult<()> {
         while let Err((err, err_chunk)) = self.exec_loop(chunk, resume) {
             chunk = self.handle_error(err, err_chunk)?;
-            resume = false;
+            resume = true;
         }
         self.roots.err_frame = None;
         Ok(())
     }
 
-    /// Return the chunk to go on with, or the error if the code around this run has to handle it.
+    /// Return the chunk to go on with (the VM is where it goes on), or the error if the code around
+    /// this run has to handle it.
     fn handle_error(&mut self, mut err: VMError, err_chunk: Arc<Chunk>) -> VMResult<Arc<Chunk>> {
+        self.roots.stack.use_reserve();
         loop {
             let unwind = if err.key == UNWIND_KEY {
                 self.roots.unwind.take()
@@ -613,6 +616,18 @@ impl<ENV> GVm<ENV> {
     /// result it returns.  The chunk to run is one that only makes the call, so any defers of the
     /// function run first (or last, see make_call) as they do for a call in Lisp code.
     fn call_instead(&mut self, callable: Value, arg: Value) -> VMResult<Arc<Chunk>> {
+        let top = self.roots.stack.top();
+        self.roots.stack.lower_max(top);
+        if let Err(full) = self.roots.stack.raise_max(top + 3) {
+            // Not even the reserve is left, after a lot of defers with errors.  This error is still
+            // caught, without the rest of the defers.
+            return match callable {
+                Value::Continuation(k) if self.can_resume(self.get_continuation(k)) => {
+                    Ok(self.resume(k, arg))
+                }
+                _ => Err(full),
+            };
+        }
         let mut chunk = Chunk::new("on-raised-error", 1);
         let callable = chunk.add_constant(callable) as u16;
         let arg = chunk.add_constant(arg) as u16;
@@ -625,10 +640,7 @@ impl<ENV> GVm<ENV> {
         let chunk = Arc::new(chunk);
         self.roots.this_fn = None;
         self.root_chunk(&chunk);
-        self.roots.stack.lower_max(self.roots.stack.top());
-        self.roots
-            .stack
-            .raise_max(self.roots.stack.top() + chunk.input_regs + chunk.extra_regs)?;
+        self.ip_ptr = get_code!(chunk);
         Ok(chunk)
     }
 }
