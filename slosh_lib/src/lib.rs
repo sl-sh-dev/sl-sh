@@ -1825,6 +1825,68 @@ mod tests {
     }
 
     #[test]
+    fn test_destructured_fns_do_not_leak() {
+        // The reader desugars a vector arg pattern [a b] into (vec a b); mk_state
+        // resolves that into a fresh literal vector and sticks it (see
+        // resolve_destruct_containers).  pass1's fn arm calls mk_state and throws
+        // the state away without destructuring, so those literals used to stay
+        // sticky for the rest of the session - one per fn with a destructured arg
+        // list, more for nested fns.  pass1 now releases them (see
+        // release_destructure_patterns); compile_fn sticks and releases its own
+        // when it destructures.
+        let tmp_dir = TempDir::with_prefix("test_destructured_leak").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            load_core(&mut vm);
+            // Plain fns: each def keeps one live lambda, the legitimate baseline.
+            for i in 0..100 {
+                assert!(exec_expression(format!("(defn n{i} (a b) a)"), &mut vm));
+            }
+            let after_plain = vm.collect_and_live_objects().unwrap();
+            // Destructured fns must not leak past that baseline: the resolved
+            // literals are released, so this grows by the same ~1 per def.  Before
+            // the fix it grew by 2 (the lambda plus a stuck literal).
+            for i in 0..100 {
+                assert!(exec_expression(format!("(defn d{i} ([a b]) a)"), &mut vm));
+            }
+            let after_destructured = vm.collect_and_live_objects().unwrap();
+            assert!(
+                after_destructured <= after_plain + 100 + 16,
+                "destructured fns leaked past the plain baseline: after_plain {after_plain}, after_destructured {after_destructured}"
+            );
+            // Nested fns: the outer and inner lambdas are both live (the inner is
+            // held by the outer chunk's constants), so ~2 per def is legitimate;
+            // neither pattern may leak.
+            for i in 0..100 {
+                assert!(exec_expression(
+                    format!("(defn e{i} ([a b]) (fn ([x y]) (+ x y)))"),
+                    &mut vm
+                ));
+            }
+            let after_nested = vm.collect_and_live_objects().unwrap();
+            assert!(
+                after_nested <= after_destructured + 200 + 16,
+                "nested destructured fns leaked: after_destructured {after_destructured}, after_nested {after_nested}"
+            );
+            // Eval'd fns are discarded, so nothing legitimate stays live: the count
+            // must not grow at all.  This is the sharpest check - before the fix it
+            // grew by 2 per eval.
+            for i in 0..100 {
+                assert!(exec_expression(
+                    "(eval '(fn ([a b]) a))".to_string(),
+                    &mut vm
+                ));
+            }
+            let after_eval = vm.collect_and_live_objects().unwrap();
+            assert!(
+                after_eval <= after_nested + 16,
+                "eval'd destructured fns leaked: after_nested {after_nested}, after_eval {after_eval}"
+            );
+        });
+    }
+
+    #[test]
     fn test_macro_error_does_not_leave_gc_paused() {
         // The `?` on the macro expansion in compile_list used to skip the
         // unpause_gc, leaving GC paused for the rest of the session (the heap

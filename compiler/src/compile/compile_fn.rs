@@ -7,6 +7,20 @@ use compile_state::state::SloshVmTrait;
 use slvm::{CLOSE, CONST, JMPNU, MOV, SRET, VMError, VMResult, Value};
 use std::sync::Arc;
 
+/// Release the sticky bit mk_state set on resolved destructuring patterns.
+/// pass1 calls mk_state and throws the state away without destructuring, so
+/// the literals resolve_destruct_containers stuck would otherwise stay stuck
+/// for the rest of the session (one per fn with a destructured arg list, more
+/// for nested fns).  compile_fn destructures its own, so it does not need this.
+pub fn release_destructure_patterns(env: &mut SloshVm, patterns: &[DestructType]) {
+    for d in patterns {
+        match d {
+            DestructType::Vector(h, _) => env.heap_unsticky(Value::Vector(*h)),
+            DestructType::Map(h, _) => env.heap_unsticky(Value::Map(*h)),
+        }
+    }
+}
+
 pub fn mk_state(
     env: &mut SloshVm,
     state: &mut CompileState,

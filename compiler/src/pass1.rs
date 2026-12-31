@@ -1,4 +1,4 @@
-use crate::compile_fn::mk_state;
+use crate::compile_fn::{mk_state, release_destructure_patterns};
 use crate::{CompileState, SloshVm};
 use slvm::{VMResult, Value, from_i56};
 
@@ -15,7 +15,17 @@ pub fn pass1(env: &mut SloshVm, state: &mut CompileState, exp: Value) -> VMResul
                 // XXX boo on this collect.
                 let cdr = cdr.iter(env).collect::<Vec<Value>>();
                 if !cdr.is_empty() {
-                    let (mut new_state, _, _) = mk_state(env, state, cdr[0])?;
+                    let (mut new_state, _, destructure_patterns) = mk_state(env, state, cdr[0])?;
+                    // mk_state resolves the (vec ...)/(make-hash ...) arg
+                    // patterns into fresh literals and sticks them (see
+                    // resolve_destruct_containers).  This state is thrown away
+                    // without destructuring them, so release them here: the
+                    // body pass1 below does not use them, and leaving them
+                    // stuck would leak one literal per fn with a destructured
+                    // arg list (more for nested fns) for the rest of the
+                    // session.  compile_fn sticks and releases its own when it
+                    // compiles the fn.
+                    release_destructure_patterns(env, &destructure_patterns);
                     for r in cdr[1..].iter() {
                         pass1(env, &mut new_state, *r)?;
                     }
