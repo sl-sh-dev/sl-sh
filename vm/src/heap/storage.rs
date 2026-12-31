@@ -9,6 +9,8 @@ pub(super) struct Storage<T: Clone> {
     flags: Vec<u8>,
     vals: Vec<T>,
     capacity: usize,
+    /// No slot before this one is free: slots are only freed by clear_marks.
+    next_free: usize,
     live_objects: usize,
     sticky_objects: usize,
     grow_factor: f64,
@@ -21,6 +23,7 @@ impl<T: Clone> Storage<T> {
             // Keep one extra slot to do sway on replace.
             vals: Vec::with_capacity(capacity + 1),
             capacity,
+            next_free: 0,
             live_objects: 0,
             sticky_objects: 0,
             grow_factor: 2.0,
@@ -63,10 +66,11 @@ impl<T: Clone> Storage<T> {
             self.live_objects += 1;
             idx as u32
         } else {
-            for (idx, flag) in self.flags.iter_mut().enumerate() {
+            for (idx, flag) in self.flags.iter_mut().enumerate().skip(self.next_free) {
                 if !is_live(*flag) {
                     self.live_objects += 1;
                     *flag = flags | FLAG_MARK;
+                    self.next_free = idx + 1;
                     self.vals.push(obj);
                     self.vals.swap_remove(idx);
                     return idx as u32;
@@ -78,7 +82,7 @@ impl<T: Clone> Storage<T> {
 
     pub fn clear_marks(&mut self) {
         self.live_objects = 0;
-        self.live_objects = 0;
+        self.next_free = 0;
         for flag in self.flags.iter_mut() {
             clear_bit!(*flag, FLAG_MARK);
             clear_bit!(*flag, FLAG_TRACED);
