@@ -1601,6 +1601,7 @@ dependencies = [
  "glob",
  "gungraun",
  "lazy_static",
+ "nix",
  "regex",
  "shell",
  "sl-compiler",
