@@ -722,7 +722,11 @@ impl Heap {
         greys.push(frame.called);
     }
 
-    fn collect<MarkFunc>(&mut self, mut mark_roots: MarkFunc)
+    /// Run one collection: clear marks, run `mark_roots` to mark the caller's
+    /// roots, trace, then sweep.  The VM's alloc paths call this when the heap
+    /// fills; `collect_and_live_objects` calls it on demand for tests and
+    /// inspection.
+    pub fn collect<MarkFunc>(&mut self, mut mark_roots: MarkFunc)
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {

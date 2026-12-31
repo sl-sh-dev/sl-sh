@@ -1785,6 +1785,49 @@ mod tests {
     }
 
     #[test]
+    fn test_load_does_not_leak_the_loaded_script() {
+        // Every load used to leave its wrapper sticky for the session: the
+        // wrapper keeps every function and quoted list in the file alive, and
+        // the leak grows with every load (reloading a file while editing it is
+        // normal).  The compile pause covers the window until the enclosing
+        // chunk runs, so the wrapper's sticky is not needed; the live count
+        // after a forced collection must not grow per load.
+        let tmp_dir = TempDir::with_prefix("test_load_leak").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            load_core(&mut vm);
+            let script = tmp_dir.path().join("leak.slosh");
+            std::fs::write(
+                &script,
+                "(defn l1-a (x) (+ x 1))\n(defn l1-b (x) (* x 2))\n(defn l1-c (x) (- x 3))\n",
+            )
+            .unwrap();
+            let path = script.to_str().unwrap();
+            let loads = (0..100)
+                .map(|_| format!("(load \"{path}\")"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let baseline = vm.collect_and_live_objects().unwrap();
+            assert!(exec_expression(loads.clone(), &mut vm));
+            let after100 = vm.collect_and_live_objects().unwrap();
+            assert!(exec_expression(loads, &mut vm));
+            let after200 = vm.collect_and_live_objects().unwrap();
+            // Measured: 4 objects per load leaked with the wrapper stuck (400
+            // per 100 loads); without the leak the count grows once (a few
+            // interned strings for the path) and then stays flat.
+            assert!(
+                after100 <= baseline + 16,
+                "the first 100 loads leaked: baseline {baseline}, after100 {after100}"
+            );
+            assert!(
+                after200 <= after100 + 4,
+                "the loads leaked per-load: after100 {after100}, after200 {after200}"
+            );
+        });
+    }
+
+    #[test]
     fn test_macro_error_does_not_leave_gc_paused() {
         // The `?` on the macro expansion in compile_list used to skip the
         // unpause_gc, leaving GC paused for the rest of the session (the heap

@@ -441,22 +441,23 @@ fn compile_special(
                 load_state.chunk.dbg_args = Some(Vec::new());
                 // The compiled script's lambdas are only reachable from the heap once the
                 // wrapper lambda below is a constant of a chunk that is executing.  Pause
-                // GC across the compile and the wrapper allocation, then stick the wrapper:
-                // a collect before the enclosing chunk executes would otherwise sweep the
-                // wrapper and every lambda it holds, leaving stale handles in the constants
-                // that def into globals.  (Same pattern as compile_fn's pause around
-                // alloc_lambda and eval_exp's sticky around do_call.)  The enclosing
-                // chunk's exec_unrooted_chunk releases only the sticky bits it set, so the
-                // wrapper's compile-time sticky stays for the session - one small lambda
-                // per load, with the script's definitions in globals anyway: rare, bounded,
-                // and harmless.
+                // GC across the compile and the wrapper allocation: a collect there would
+                // sweep the wrapper and every lambda it holds, leaving stale handles in
+                // the constants that def into globals.  (Same pattern as compile_fn's
+                // pause around alloc_lambda and eval_exp's sticky around do_call.)  The
+                // pause is not needed past the wrapper allocation: the enclosing form's
+                // compile still holds it (load_one_expression, eval_exp, exec_expression),
+                // and when that chunk runs exec_unrooted_chunk sticks the wrapper as one
+                // of its constants.  Sticking it here instead would keep the whole loaded
+                // script alive for the session - nothing else releases the bit, so every
+                // load would leak its wrapper, and with it the file's functions and
+                // quoted lists, old versions included.
                 env.pause_gc();
                 let outcome = crate::load_eval::load(env, &mut load_state, name, 0)
                     .and_then(|()| load_state.chunk.encode0(RET, env.own_line()));
                 let load = env.alloc_lambda(Arc::new(load_state.chunk));
                 env.unpause_gc();
                 outcome?;
-                env.heap_sticky(load);
                 env.set_line_num(old_line_num);
                 let load_const = state.add_constant(load);
                 state

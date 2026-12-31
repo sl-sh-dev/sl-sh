@@ -304,6 +304,18 @@ impl<ENV> GVm<ENV> {
         self.heap_mut().unpause_gc();
     }
 
+    /// Force a full collection and report the number of live heap objects.
+    /// For tests and inspection (the load-leak measurement, for one): the
+    /// mark phase uses the VM's own roots, so the count is what a collect at
+    /// this point would keep.
+    pub fn collect_and_live_objects(&mut self) -> VMResult<usize> {
+        let mut heap = self.heap.take().expect("VM must have a Heap!");
+        heap.collect(|heap| self.mark_roots(heap));
+        let n = heap.live_objects();
+        self.heap = Some(heap);
+        Ok(n)
+    }
+
     pub fn get_heap_property(&self, key_val: Value, prop: &str) -> Option<Value> {
         if let Some(interned) = self.get_if_interned(prop) {
             self.heap().get_property(key_val, interned)
