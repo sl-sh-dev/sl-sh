@@ -1,0 +1,41 @@
+#!/usr/bin/env slosh
+; Regression: a load inside another form used to end the enclosing chunk:
+; the wrapper lambda compiled the script's forms at register 0, which is
+; the callframe slot, so its return found no frame and the exec loop ended
+; the chunk - the rest of the enclosing form was silently dropped (a plain
+; (load ...) at the top level looked fine because there was nothing after
+; it).  The wrapper now compiles the script's forms at register 1 and
+; returns with SRET like a fn body does, which also overwrites the
+; callframe slot so the caller's terminator sees no stale frame.
+
+(load "test.slosh")
+(import test)
+
+; A unique scratch dir per run: concurrent test runs must not collide.
+(def dir (get-temp "/tmp" "sl-gc-lif"))
+; The reader drops one backslash level: '%s\\n' reaches printf as '%s\n'.
+(sh (str "printf '%s\\n' '(defn li-a (x) (+ x 1))' > " dir "/li.slosh"))
+
+; The forms after the load must run.
+(def li-after nil)
+(do (load (str dir "/li.slosh")) (set! li-after 1))
+(assert-equal 1 li-after)
+
+; The loaded definitions work.
+(assert-equal 2 (li-a 1))
+
+; The load's value is the script's last form: a fresh copy of the
+; definition, callable.  (A recompiled lambda is a different object, so
+; = would not compare it to li-a.)
+(assert-equal 2 ((load (str dir "/li.slosh")) 1))
+
+; Inside a function body, before the last form.
+(defn li-run () (load (str dir "/li.slosh")) (set! li-after 2) (li-a 40))
+(assert-equal 41 (li-run))
+(assert-equal 2 li-after)
+
+; And as the last form of a body (a tail call).
+(defn li-tail () (load (str dir "/li.slosh")))
+(assert-equal 2 ((li-tail) 1))
+
+(sh (str "rm -rf " dir))
