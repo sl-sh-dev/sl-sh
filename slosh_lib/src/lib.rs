@@ -1559,13 +1559,6 @@ fn exec_expression_inner(res: String, env: &mut SloshVm) -> bool {
                 let exp = *exp;
                 let line_num = env.line_num();
                 let mut state = CompileState::new_state(PROMPT_FN, line_num, None);
-                // The compiled constants live only in this Rust-local state
-                // until exec_unrooted_chunk below sticks them for the run,
-                // and compilation allocates (macro expansions, comp-time
-                // inner execs): the sites that run user code during a compile
-                // guard the chunk's constants with a sticky Guard (the
-                // compiler's gc_guard) rather than pausing GC across the
-                // whole compile.
                 let p1 = pass1(env, &mut state, exp);
                 if let Err(e) = p1 {
                     eprintln!("Compile error (pass1), line {}: {}", env.line_num(), e);
@@ -1604,13 +1597,7 @@ fn exec_expression_inner(res: String, env: &mut SloshVm) -> bool {
                     break;
                 }
                 let chunk = Arc::new(state.chunk.clone());
-                // Run through exec_unrooted_chunk: the chunk's constants (the
-                // lambdas defined by this form) are only reachable from the
-                // Rust-local chunk until the run sticks them, and a top-level
-                // loop that allocates is enough to collect mid-run and sweep
-                // one the later forms still need ("Handle N is not a
-                // lambda!").
-                match sl_compiler::load_eval::exec_unrooted_chunk(env, chunk.clone()) {
+                match env.execute(chunk.clone()) {
                     Ok(res) => {
                         // (Not println!: it panics on a closed pipe.)
                         if !res.is_nil()
@@ -1734,12 +1721,11 @@ mod tests {
 
     #[test]
     fn test_exec_expression_chunk_constants_survive_gc() {
-        // For -c text, the run used env.execute, which does not stick the
+        // For -c text, the run used env.execute, which did not root the
         // chunk's constants: a top-level loop that allocates is enough to
         // collect mid-run and sweep the lambda constant compiled earlier in
-        // the same form ("Handle N is not a lambda!" when (f 1) runs).  The
-        // run now goes through exec_unrooted_chunk, which sticks the
-        // constants for the duration of the run.
+        // the same form ("Handle N is not a lambda!" when (f 1) runs).
+        // execute now roots the chunk it runs.
         let tmp_dir = TempDir::with_prefix("test_exec_gc2").unwrap();
         let home_dir = tmp_dir.path().to_str();
         let ok = temp_env::with_var("HOME", home_dir, || {
@@ -1871,9 +1857,9 @@ mod tests {
         // Every load used to leave its wrapper sticky for the session: the
         // wrapper keeps every function and quoted list in the file alive, and
         // the leak grows with every load (reloading a file while editing it is
-        // normal).  The compile pause covers the window until the enclosing
-        // chunk runs, so the wrapper's sticky is not needed; the live count
-        // after a forced collection must not grow per load.
+        // normal).  The scope around the form now keeps the wrapper until the
+        // form is done; the live count after a forced collection must not
+        // grow per load.
         let tmp_dir = TempDir::with_prefix("test_load_leak").unwrap();
         let home_dir = tmp_dir.path().to_str();
         temp_env::with_var("HOME", home_dir, || {
@@ -1912,13 +1898,11 @@ mod tests {
     #[test]
     fn test_destructured_fns_do_not_leak() {
         // The reader desugars a vector arg pattern [a b] into (vec a b); mk_state
-        // resolves that into a fresh literal vector and sticks it (see
-        // resolve_destruct_containers).  pass1's fn arm calls mk_state and throws
-        // the state away without destructuring, so those literals used to stay
-        // sticky for the rest of the session - one per fn with a destructured arg
-        // list, more for nested fns.  pass1 now releases them (see
-        // release_destructure_patterns); compile_fn sticks and releases its own
-        // when it destructures.
+        // resolves that into a fresh literal vector (resolve_destruct_containers).
+        // pass1's fn arm calls mk_state and throws the state away without
+        // destructuring, so those literals used to stay sticky for the rest of the
+        // session - one per fn with a destructured arg list, more for nested fns.
+        // Now the scope lets go of them.
         let tmp_dir = TempDir::with_prefix("test_destructured_leak").unwrap();
         let home_dir = tmp_dir.path().to_str();
         temp_env::with_var("HOME", home_dir, || {
@@ -2022,16 +2006,11 @@ mod tests {
         // enclosing chunk's constants - the lambdas compiled earlier in the
         // same form - were unrooted, because the enclosing chunk cannot run
         // until the form is fully compiled.  A collect inside the churn swept
-        // them and (f1 1) then died with "not a lambda!".  The compile pause
-        // in exec_expression now covers the inner exec.
+        // them and (f1 1) then died with "not a lambda!".
         let tmp_dir = TempDir::with_prefix("test_comptime_gc").unwrap();
         let home_dir = tmp_dir.path().to_str();
         temp_env::with_var("HOME", home_dir, || {
             let mut vm = new_slosh_vm_with_builtins();
-            // exec_expression (the `slosh -c` path) now pauses GC across
-            // pass1/compile, so the comp-time form's inner exec runs inside
-            // that window; before the fix it compiled with GC active and the
-            // churn swept the lambdas.
             assert!(exec_expression(
                 "(def churn (fn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil)))"
                     .to_string(),

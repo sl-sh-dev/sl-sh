@@ -4,7 +4,7 @@
 ; carry the same list object.  The nested run's chunk window unstuck the
 ; shared constant at its end, dropping the driver's protection; the churn
 ; then swept it and (m) read a reused slot ((59975) instead of (41 42)).
-; exec_unrooted_chunk now releases only the sticky bits it set itself.
+; Each running chunk is now a root of its own, however many share a constant.
 
 (load "test.slosh")
 (import test)

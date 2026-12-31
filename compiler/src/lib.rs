@@ -13,7 +13,6 @@ pub use crate::backquote::*;
 pub mod compile;
 pub mod pass1;
 
-mod gc_guard;
 pub mod load_eval;
 #[cfg(test)]
 pub mod test_utils;

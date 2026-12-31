@@ -44,11 +44,7 @@ pub fn resolve_destruct_containers(env: &mut SloshVm, arg: Value) -> Value {
         match &v[s] {
             Value::Symbol(i) if *i == i_vec => {
                 let vals = v[s + 1..].to_vec();
-                env.pause_gc(); // The chunk being compiled is not rooted.
-                let v = env.alloc_vector(vals);
-                env.heap_sticky(v);
-                env.unpause_gc();
-                v
+                env.alloc_vector(vals)
             }
             Value::Symbol(i) if *i == i_hash => {
                 let mut iter = v[s + 1..].iter();
@@ -58,11 +54,7 @@ pub fn resolve_destruct_containers(env: &mut SloshVm, arg: Value) -> Value {
                         map.insert(env, *key, *val);
                     }
                 }
-                env.pause_gc();
-                let v = env.alloc_map(map);
-                env.heap_sticky(v);
-                env.unpause_gc();
-                v
+                env.alloc_map(map)
             }
             _ => arg,
         }
@@ -377,11 +369,9 @@ impl DestructState {
             match destruct_type {
                 DestructType::Vector(vector, reg) => {
                     self.do_vector_destructure(env, vector, reg, &mut stack, &mut next_reg)?;
-                    env.heap_unsticky(Value::Vector(vector));
                 }
                 DestructType::Map(map, reg) => {
                     self.do_map_destructure(env, map, reg, &mut stack, &mut next_reg)?;
-                    env.heap_unsticky(Value::Map(map));
                 }
             }
         }

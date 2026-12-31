@@ -34,7 +34,7 @@ pub(crate) fn compile_call(
     if b_reg > state.max_regs {
         state.max_regs = b_reg;
     }
-    let const_i = state.add_constant(callable);
+    let const_i = state.add_constant(env.keep(callable));
     let tail = state.tail && state.defers == 0;
     state.tail = false;
     compile_params(env, state, cdr, result + 1, tail)?;

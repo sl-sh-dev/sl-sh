@@ -4,24 +4,19 @@ use compile_state::state::{CompileState, SloshVm, SloshVmTrait};
 use slvm::{RET, Value};
 use std::sync::Arc;
 
-/// Read text for a test.  Will convert multiple forms into a vector of Values.
+/// Read text for a test.  Will convert multiple forms into a vector of Values.  (The caller has no
+/// scope, so they are kept for the life of the VM.)
 pub fn read_test<T>(vm: &mut SloshVm, text: T) -> Value
 where
     T: AsRef<str> + 'static,
 {
     let reader = Reader::from_string(text.as_ref().to_string(), vm, "", 1, 0);
     let exps: Vec<Value> = reader.collect::<Result<Vec<Value>, ReadError>>().unwrap();
-    // Don't exit early without unpausing....
-    vm.pause_gc();
-    let res = if exps.len() == 1 {
+    if exps.len() == 1 {
         exps[0]
     } else {
         vm.alloc_vector_ro(exps)
-    };
-    vm.unpause_gc();
-    // Make sure we don't GC this stuff.  Don't bother with unsticky since we are testing (not the GC).
-    vm.heap_sticky(res);
-    res
+    }
 }
 
 /// Read input, compile and execute the result and return the Value this produces.
@@ -32,25 +27,21 @@ where
     let exp = read_test(env, input);
     let mut state = CompileState::new();
     if let Value::Vector(_) = exp {
-        env.pause_gc();
         for e in exp.iter(env).collect::<Vec<Value>>() {
             pass1(env, &mut state, e).unwrap();
             compile(env, &mut state, e, 0).unwrap();
         }
         state.chunk.encode0(RET, Some(1)).unwrap();
         let chunk = Arc::new(state.chunk);
-        env.unpause_gc();
         let c_alloc = env.alloc_lambda(chunk.clone());
         // Keep chunk from getting GCed...
         env.set_named_global("#<remember-me>", c_alloc);
         env.execute(chunk).unwrap();
     } else {
-        env.pause_gc();
         pass1(env, &mut state, exp).unwrap();
         compile(env, &mut state, exp, 0).unwrap();
         state.chunk.encode0(RET, Some(1)).unwrap();
         let chunk = Arc::new(state.chunk);
-        env.unpause_gc();
         let c_alloc = env.alloc_lambda(chunk.clone());
         // Keep chunk from getting GCed...
         env.set_named_global("#<remember-me>", c_alloc);

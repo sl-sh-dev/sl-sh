@@ -1,25 +1,10 @@
 use crate::compile::destructure::{DestructState, DestructType, resolve_destruct_containers};
 use crate::compile::util::get_args_iter;
-use crate::gc_guard::Guard;
 use crate::pass1::pass1;
 use crate::{CompileState, SloshVm, compile};
 use compile_state::state::SloshVmTrait;
 use slvm::{CLOSE, CONST, JMPNU, MOV, SRET, VMError, VMResult, Value};
 use std::sync::Arc;
-
-/// Release the sticky bit mk_state set on resolved destructuring patterns.
-/// pass1 calls mk_state and throws the state away without destructuring, so
-/// the literals resolve_destruct_containers stuck would otherwise stay stuck
-/// for the rest of the session (one per fn with a destructured arg list, more
-/// for nested fns).  compile_fn destructures its own, so it does not need this.
-pub fn release_destructure_patterns(env: &mut SloshVm, patterns: &[DestructType]) {
-    for d in patterns {
-        match d {
-            DestructType::Vector(h, _) => env.heap_unsticky(Value::Vector(*h)),
-            DestructType::Map(h, _) => env.heap_unsticky(Value::Map(*h)),
-        }
-    }
-}
 
 pub fn mk_state(
     env: &mut SloshVm,
@@ -125,21 +110,6 @@ pub(crate) fn compile_fn(
     result: usize,
     is_macro: bool,
 ) -> VMResult<()> {
-    // The body has a state of its own: user code run while compiling it can't see this one.
-    let guard = Guard::state(env, state);
-    let res = compile_fn_inner(env, state, args, cdr, result, is_macro);
-    guard.release(env);
-    res
-}
-
-fn compile_fn_inner(
-    env: &mut SloshVm,
-    state: &mut CompileState,
-    args: Value,
-    cdr: &[Value],
-    result: usize,
-    is_macro: bool,
-) -> VMResult<()> {
     let (mut new_state, opt_comps, destructure_patterns) = mk_state(env, state, args)?;
     for r in cdr.iter() {
         pass1(env, &mut new_state, *r)?;
@@ -187,9 +157,7 @@ fn compile_fn_inner(
     }
     new_state.chunk.input_regs = reserved;
     new_state.chunk.extra_regs = new_state.max_regs - reserved;
-    env.pause_gc();
     let lambda = env.alloc_lambda(Arc::new(new_state.chunk));
-    env.unpause_gc();
     if is_macro {
         // Unwrap safe since we just allocated lambda on the heap.
         env.set_heap_property(lambda, ":macro", Value::True);

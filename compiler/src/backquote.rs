@@ -2,7 +2,6 @@ use compile_state::state::{CompileState, SloshVm, SloshVmTrait};
 use slvm::{Interned, VMError, VMResult, Value};
 
 use crate::compile;
-use crate::gc_guard::Guard;
 use crate::pass1::pass1;
 
 macro_rules! is_tag {
@@ -299,17 +298,11 @@ pub fn backquote(
     exp: Value,
     result: usize,
 ) -> VMResult<()> {
-    env.pause_gc();
     let line = env.line_num();
-    let expand = qq_expand(env, exp, line, 0);
-    let guard = Guard::new(env, expand.as_ref().ok().copied());
-    env.unpause_gc();
-    let result = expand.and_then(|expand| {
-        // XXX disable line numbering?
-        pass1(env, state, expand).and_then(|_| compile(env, state, expand, result))
-    });
-    guard.release(env);
-    result
+    let expand = qq_expand(env, exp, line, 0)?;
+    // XXX disable line numbering?
+    pass1(env, state, expand)?;
+    compile(env, state, expand, result)
 }
 
 #[cfg(test)]
@@ -323,15 +316,11 @@ mod tests {
     fn read_test(vm: &mut SloshVm, text: &'static str) -> Result<Value, ReadError> {
         let reader = Reader::from_string(text.to_string(), vm, "", 1, 0);
         let exps: Vec<Value> = reader.collect::<Result<Vec<Value>, ReadError>>()?;
-        // Don't exit early without unpausing....
-        vm.pause_gc();
-        let res = if exps.len() == 1 {
+        if exps.len() == 1 {
             Ok(exps[0])
         } else {
             Ok(vm.alloc_vector_ro(exps))
-        };
-        vm.unpause_gc();
-        res
+        }
     }
 
     fn exec(vm: &mut SloshVm, input: &'static str) -> VMResult<Value> {

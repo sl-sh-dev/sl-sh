@@ -2,8 +2,8 @@
 ; Regression: a comp-time form inside a nested fn body runs its inner chunk
 ; while the enclosing do form is still compiling - f1's and g's lambdas are
 ; only constants of a chunk that has not run - so the churn's collects sweep
-; them and (f1 1) dies with "not a lambda!".  The compile pause covers the
-; inner exec.
+; them and (f1 1) dies with "not a lambda!".  The compiler now keeps
+; its constants while the inner chunk runs.
 
 (load "test.slosh")
 (import test)

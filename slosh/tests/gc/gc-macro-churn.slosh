@@ -3,7 +3,7 @@
 ; expansion is compiled while the churn inside it runs at compile time, and
 ; the not-yet-compiled rest of the expansion lives only in Rust locals; the
 ; collects sweep it and the set! form is silently skipped (exit 0, wrong
-; value).  The compile pause covers the expansion's compile.
+; value).  The scope now keeps the expansion.
 
 (load "test.slosh")
 (import test)

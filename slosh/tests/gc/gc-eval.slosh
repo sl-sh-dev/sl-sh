@@ -3,7 +3,7 @@
 ; constant of a chunk that has not run; the pad allocations of surrounding
 ; iterations collect mid-compile and sweep it, so the eval'd call dies with
 ; "not a lambda!" (3 of 8 padding values crash at the tuned count 6000).
-; The eval pause covers pass1/compile/encode.
+; The compiler now keeps each constant until its scope ends.
 ;
 ; go's body is kept exactly as in the original repro and there is no
 ; (load ...) preamble: both shift the heap enough that the unfixed build no

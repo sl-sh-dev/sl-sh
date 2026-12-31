@@ -3,8 +3,8 @@
 ; lambdas are only constants of a chunk that has not run; a comp-time form
 ; inside the loaded file runs its inner chunk (churn -> collects) mid-compile
 ; and sweeps them, leaving dead handles that the wrapper later defs into
-; globals ("Handle N is not a lambda!").  The fix pauses GC across the
-; compile window and roots the wrapper.  The driver must define churn before
+; globals ("Handle N is not a lambda!").  The compiler now keeps its
+; constants, and the wrapper holds them after that.  The driver must define churn before
 ; loading so the loaded comp-time form can use it.
 
 (load "test.slosh")

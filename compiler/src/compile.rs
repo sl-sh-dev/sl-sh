@@ -14,8 +14,7 @@ use crate::compile::compile_let::{compile_let, compile_let_while};
 use crate::compile::compile_math::compile_math;
 use crate::compile::compile_seq::{compile_cons, compile_vec};
 use crate::compile::compile_store::{compile_def, compile_set};
-use crate::gc_guard::Guard;
-use crate::load_eval::{exec_unrooted_chunk, get_load_name, load_one_expression};
+use crate::load_eval::{get_load_name, load_one_expression};
 use crate::pass1::pass1;
 
 mod compile_call;
@@ -446,10 +445,7 @@ fn compile_special(
                         "load: wrong number of args, expected one",
                     ));
                 }
-                let guard = Guard::state(env, state);
-                let load = compile_load(env, state, cdr[0]);
-                guard.release(env);
-                let load = load?;
+                let load = compile_load(env, state, cdr[0])?;
                 let load_const = state.add_constant(load);
                 state
                     .chunk
@@ -462,14 +458,8 @@ fn compile_special(
                         "comp-time: wrong number of args, expected at least one",
                     ));
                 }
-                let guard = Guard::state(env, state);
-                let last = run_comp_time(env, state, cdr);
-                guard.release(env);
-                let last = last?;
-                let guard = Guard::new(env, [last]);
-                let res = compile(env, state, last, result);
-                guard.release(env);
-                res?;
+                let last = run_comp_time(env, state, cdr)?;
+                compile(env, state, last, result)?;
             }
             Value::Special(i) => panic!("Unknown special {} is not special!", env.get_interned(i)),
             _ => panic!("compile_special called with something mundane!"),
@@ -478,14 +468,14 @@ fn compile_special(
     Ok(())
 }
 
-/// Compile the script named by exp into a lambda (the caller guards state).
+/// Compile the script named by exp into a lambda.
 fn compile_load(env: &mut SloshVm, state: &CompileState, exp: Value) -> VMResult<Value> {
     let old_name = state.chunk.file_name;
     let mut name_state = CompileState::new_state(old_name, env.line_num(), None);
     name_state.chunk.dbg_args = Some(Vec::new());
     let exp = exp.unref(env);
     load_one_expression(env, &mut name_state, 0, exp, old_name, None, true)?;
-    let raw_name = exec_unrooted_chunk(env, Arc::new(name_state.chunk))?;
+    let raw_name = env.execute(Arc::new(name_state.chunk))?;
     let name = get_load_name(env, raw_name)?;
     let old_line_num = env.line_num();
     env.set_line_num(1);
@@ -518,14 +508,10 @@ fn compile_load(env: &mut SloshVm, state: &CompileState, exp: Value) -> VMResult
     compiled?;
     load_state.chunk.input_regs = 1;
     load_state.chunk.extra_regs = load_state.max_regs.saturating_sub(1);
-    // The allocation must not sweep the lambdas the new one is about to hold.
-    env.pause_gc();
-    let load = env.alloc_lambda(Arc::new(load_state.chunk));
-    env.unpause_gc();
-    Ok(load)
+    Ok(env.alloc_lambda(Arc::new(load_state.chunk)))
 }
 
-/// Compile and run the forms of a comp-time, returns the last result (the caller guards state).
+/// Compile and run the forms of a comp-time, returns the last result.
 fn run_comp_time(env: &mut SloshVm, state: &CompileState, cdr: &[Value]) -> VMResult<Value> {
     let mut last = Value::Nil;
     let mut doc_string = state.doc_string;
@@ -534,10 +520,7 @@ fn run_comp_time(env: &mut SloshVm, state: &CompileState, cdr: &[Value]) -> VMRe
         let mut inner = CompileState::new_state(name, env.line_num(), None);
         inner.chunk.dbg_args = Some(Vec::new());
         doc_string = load_one_expression(env, &mut inner, 0, *exp, name, doc_string, true)?;
-        let guard = Guard::new(env, doc_string);
-        let res = exec_unrooted_chunk(env, Arc::new(inner.chunk));
-        guard.release(env);
-        last = res?;
+        last = env.execute(Arc::new(inner.chunk))?;
     }
     Ok(last)
 }
@@ -596,19 +579,11 @@ fn compile_list(
                         }
                         _ => panic!("Invalid macro!"),
                     };
-                    // GC runs while the macro does.  (The macro itself is guarded because caps
-                    // points into it.)
-                    let guard = Guard::state(env, state);
-                    let guard_mac = Guard::new(env, [global]);
-                    let expanded = env.do_call(mac, cdr, caps);
-                    guard_mac.release(env);
-                    guard.release(env);
-                    let exp = expanded?;
-                    let guard = Guard::new(env, [exp]);
-                    let res =
-                        pass1(env, state, exp).and_then(|()| compile(env, state, exp, result));
-                    guard.release(env);
-                    res?
+                    // The macro may redefine itself while it runs, and caps points into it.
+                    env.keep(global);
+                    let exp = env.do_call(mac, cdr, caps)?;
+                    pass1(env, state, exp)?;
+                    compile(env, state, exp, result)?
                 } else {
                     compile_callg(env, state, slot, cdr, result)?
                 }
@@ -668,14 +643,14 @@ pub fn mkconst(
                     .chunk
                     .encode2(REGI, result as u16, i as u16, env.own_line())?;
             } else {
-                let const_i = state.add_constant(exp);
+                let const_i = state.add_constant(env.keep(exp));
                 state
                     .chunk
                     .encode2(CONST, result as u16, const_i as u16, env.own_line())?;
             }
         }
         _ => {
-            let const_i = state.add_constant(exp);
+            let const_i = state.add_constant(env.keep(exp));
             state
                 .chunk
                 .encode2(CONST, result as u16, const_i as u16, env.own_line())?;
@@ -744,14 +719,14 @@ pub fn compile(
                     .chunk
                     .encode2(REGI, result as u16, i as u16, env.own_line())?
             } else {
-                let const_i = state.add_constant(exp);
+                let const_i = state.add_constant(env.keep(exp));
                 state
                     .chunk
                     .encode2(CONST, result as u16, const_i as u16, env.own_line())?;
             }
         }
         _ => {
-            let const_i = state.add_constant(exp);
+            let const_i = state.add_constant(env.keep(exp));
             state
                 .chunk
                 .encode2(CONST, result as u16, const_i as u16, env.own_line())?;
