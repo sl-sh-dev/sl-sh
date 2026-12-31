@@ -196,7 +196,7 @@ impl<ENV> GVm<ENV> {
     }
 
     /// Main function to match and execute anything that is callable.
-    pub fn make_call(
+    pub(super) fn make_call(
         &mut self,
         lambda: Value,
         chunk: Arc<Chunk>,
@@ -233,7 +233,7 @@ impl<ENV> GVm<ENV> {
                     // of the function that makes the call and point to itself.)
                     if self.err_frame().is_some() && self.roots.on_error.is_none() && !tail_call {
                         // We should be OK making the frame here only when needed.  If a builtin
-                        // calls bytecode it should be using do_call() which will restore state.
+                        // calls Lisp it uses call_value, which restores the state.
                         let frame = self.make_call_frame(chunk.clone(), lambda, false);
                         // Only the Rust error holds a Lisp error's object.
                         self.keep_held(&e);
@@ -331,7 +331,7 @@ impl<ENV> GVm<ENV> {
                     ));
                 }
                 if depth < self.roots.nested.len() {
-                    // The builtins that run this code must return first: execute2 makes the call
+                    // The builtins that run this code must return first: run_chunk makes the call
                     // when this error gets to where the continuation was captured.
                     self.roots.unwind = Some(Unwind {
                         continuation: lambda,
@@ -434,19 +434,19 @@ fn check_num_args(l: &Chunk, num_args: u16) -> VMResult<()> {
         let required = if l.opt_args == 0 { l.args - 1 } else { l.args };
         if num_args < required {
             return Err(VMError::new_vm(format!(
-                "To few arguments, expected at least {required} got {num_args}."
+                "Too few arguments, expected at least {required} got {num_args}."
             )));
         }
     } else {
         if num_args < l.args {
             return Err(VMError::new_vm(format!(
-                "To few arguments, expected at least {} got {}.",
+                "Too few arguments, expected at least {} got {}.",
                 l.args, num_args
             )));
         }
         if num_args > (l.args + l.opt_args) {
             return Err(VMError::new_vm(format!(
-                "To many arguments, expected no more than {} got {}.",
+                "Too many arguments, expected no more than {} got {}.",
                 (l.args + l.opt_args),
                 num_args
             )));

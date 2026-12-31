@@ -36,7 +36,7 @@ where
         let c_alloc = env.alloc_lambda(chunk.clone());
         // Keep chunk from getting GCed...
         env.set_named_global("#<remember-me>", c_alloc);
-        env.execute(chunk).unwrap();
+        env.execute_chunk(chunk).unwrap();
     } else {
         pass1(env, &mut state, exp).unwrap();
         compile(env, &mut state, exp, 0).unwrap();
@@ -45,7 +45,7 @@ where
         let c_alloc = env.alloc_lambda(chunk.clone());
         // Keep chunk from getting GCed...
         env.set_named_global("#<remember-me>", c_alloc);
-        env.execute(chunk).unwrap();
+        env.execute_chunk(chunk).unwrap();
     }
     env.stack(0).unref(env)
 }
@@ -65,13 +65,13 @@ where
         }
         state.chunk.encode0(HALT, Some(1)).unwrap();
         // The error of the HALT leaves the registers as they are, a RET clears them.
-        let _ = env.execute(Arc::new(state.chunk.clone()));
+        let _ = env.execute_chunk(Arc::new(state.chunk.clone()));
     } else {
         pass1(env, &mut state, exp).unwrap();
         compile(env, &mut state, exp, 0).unwrap();
         state.chunk.encode0(HALT, Some(1)).unwrap();
         // The error of the HALT leaves the registers as they are, a RET clears them.
-        let _ = env.execute(Arc::new(state.chunk.clone()));
+        let _ = env.execute_chunk(Arc::new(state.chunk.clone()));
     }
 
     let mut reg_names = state.chunk.dbg_args.as_ref().map(|iargs| iargs.iter());
@@ -137,7 +137,7 @@ where
     compile(env, &mut state, exp, 0).unwrap();
     state.chunk.encode0(RET, Some(1)).unwrap();
     assert!(
-        env.execute(Arc::new(state.chunk)).is_err(),
+        env.execute_chunk(Arc::new(state.chunk)).is_err(),
         "expected runtime error"
     );
     env.reset();

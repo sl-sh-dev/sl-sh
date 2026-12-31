@@ -1,6 +1,6 @@
 //! Scopes: how heap values held by Rust code (a local, a Vec) stay alive.
 //!
-//! What the alloc_ functions, do_call and execute return is a root until the scope they were called
+//! What the alloc_ functions, call_value and execute_chunk return is a root until the scope they were called
 //! in ends, and every builtin runs in a scope of its own.  So, when writing a builtin:
 //!
 //! 1. Allocate and call Lisp freely, values can wait in locals and Vecs.
@@ -12,8 +12,8 @@
 //!    that could change that.
 //! 5. To store a value past the current call, use GVm::root.  That goes for ENV too: the collector
 //!    does not look into it.
-//! 6. Call Lisp with call_value.  It checks the arguments and keeps the callable; do_call does
-//!    neither, and execute is for a chunk that is not a function.
+//! 6. Call Lisp with call_value.  It checks the arguments and keeps the callable.  (execute_chunk
+//!    is for compiled code that is not a function.)
 //! 7. What with_scope returns is kept, what its closure puts somewhere else is not.
 //!
 //! A mistake shows up with SLOSH_GC_STRESS set (or set_gc_stress in a test): each allocation then
@@ -242,9 +242,10 @@ mod tests {
                 chunk.extra_regs = 4;
                 let chunk = Arc::new(chunk);
                 let res = if call {
-                    vm.do_call(chunk, &[], None)
+                    let func = vm.new_lambda(chunk);
+                    vm.call_value(func, &[])
                 } else {
-                    vm.execute(chunk)
+                    vm.execute_chunk(chunk)
                 };
                 let val = match res {
                     Ok(val) => val,
@@ -284,7 +285,7 @@ mod tests {
             chunk.encode3(CALL, 1, args, 1, Some(1))?;
             chunk.encode0(RET, Some(1))?;
             chunk.extra_regs = 4;
-            assert_eq!(vm.execute(Arc::new(chunk)).is_ok(), args == 0);
+            assert_eq!(vm.execute_chunk(Arc::new(chunk)).is_ok(), args == 0);
             assert_eq!(vm.kept_values(), 0, "after a call with {args} arguments");
             vm.reset();
         }
@@ -306,9 +307,10 @@ mod tests {
             chunk.extra_regs = 4;
             let chunk = Arc::new(chunk);
             let res = if call {
-                vm.do_call(chunk, &[], None)?
+                let func = vm.new_lambda(chunk);
+                vm.call_value(func, &[])?
             } else {
-                vm.execute(chunk)?
+                vm.execute_chunk(chunk)?
             };
             assert_eq!(res.get_string(&vm)?, "a string");
         }

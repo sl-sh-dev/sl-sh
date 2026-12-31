@@ -10,7 +10,7 @@ use super::rooted::RootTable;
 use super::stack::Stack;
 use crate::{CallFrame, Chunk, Globals, Heap, Value};
 
-/// A chunk execute or call_value is running, and the state of the code around it to restore after.
+/// A chunk execute_chunk or call_value is running, and the state of the code around it to restore after.
 pub(super) struct Nested {
     /// The call to a builtin that runs it, 0 for Rust code outside of one.
     pub call_id: usize,
@@ -41,7 +41,7 @@ pub(super) struct Roots {
     pub on_error: Option<Value>,
     pub defers: Vec<Value>,
     pub err_frame: Option<CallFrame>,
-    /// What execute and call_value are running.
+    /// What execute_chunk and call_value are running.
     pub nested: Vec<Nested>,
     /// Set while an error with UNWIND_KEY goes up.
     pub unwind: Option<Unwind>,

@@ -49,7 +49,7 @@ impl CallFrame {
 #[derive(Clone, Debug)]
 pub struct Continuation {
     pub frame: CallFrame,
-    /// Which run of do_call or execute it was captured in: how many there were, and the id of the
+    /// Which run of call_value or execute_chunk it was captured in: how many there were, and the id of the
     /// builtin call that made the last one.
     pub depth: usize,
     pub call_id: usize,
@@ -387,7 +387,7 @@ impl Heap {
         if self.should_collect(self.errors.live_objects(), self.errors.capacity()) {
             self.collect(|heap| {
                 mark_roots(heap);
-                // Nothing else may hold the data: execute2 takes it from a Rust error.
+                // Nothing else may hold the data: run_chunk takes it from a Rust error.
                 heap.mark(error.data);
             });
         }

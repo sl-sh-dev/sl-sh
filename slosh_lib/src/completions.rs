@@ -142,15 +142,8 @@ impl ShellCompleter {
                 let scope = env.begin_scope();
                 let v: Vec<Value> = self.args.drain(..).map(|a| env.alloc_string(a)).collect();
                 let res = match env.get_global(idx) {
-                    Value::Lambda(h) => {
-                        let l = env.get_lambda(h);
-                        let call_res = env.do_call(l, &v[..], None);
-                        self.process_hook(&mut env, call_res)
-                    }
-                    Value::Closure(h) => {
-                        let (l, tcaps) = env.get_closure(h);
-                        let caps = Vec::from(tcaps);
-                        let call_res = env.do_call(l, &v[..], Some(&caps[..]));
+                    hook @ (Value::Lambda(_) | Value::Closure(_)) => {
+                        let call_res = env.call_value(hook, &v);
                         self.process_hook(&mut env, call_res)
                     }
                     _ => HookResult::Default,

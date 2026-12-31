@@ -42,3 +42,18 @@
 (assert-equal 4 (len (onto 1 2 3)))
 (assert-equal '(0 1 2) (onto 1 2))
 (assert-equal "(0 1 2)" (str (onto 1 2)))
+
+; A macro is called like a function: its arguments are counted (they were Undefined, or
+; dropped).
+(defmacro two (a b) `(list ~a ~b))
+(assert-equal '(1 2) (eval '(two 1 2)))
+(assert-equal :rt (car (get-error (eval '(two 1)))))
+(assert-equal :rt (car (get-error (eval '(two 1 2 3)))))
+(assert-equal :rt (car (get-error (expand-macro '(two 1)))))
+(assert-equal '(list 1 2) (expand-macro '(two 1 2)))
+; One that has captures.
+(def more nil)
+(let (n 5) (set! more (fn (a & r) (cons n (cons a r)))))
+(assert-equal '(5 1) (expand-macro '(more 1)))
+(assert-equal '(5 1 2 3) (expand-macro '(more 1 2 3)))
+(assert-equal :rt (car (get-error (expand-macro '(more)))))

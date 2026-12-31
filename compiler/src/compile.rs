@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use compile_state::state::{CompileState, Namespace, SloshVm, SloshVmTrait};
 use slvm::opcodes::*;
-use slvm::{Handle, VMError, VMResult, Value, from_i56};
+use slvm::{VMError, VMResult, Value, from_i56};
 
 use crate::backquote;
 use crate::compile::compile_call::{
@@ -479,7 +479,7 @@ fn compile_load(env: &mut SloshVm, state: &CompileState, exp: Value) -> VMResult
     name_state.chunk.dbg_args = Some(Vec::new());
     let exp = exp.unref(env);
     load_one_expression(env, &mut name_state, 0, exp, old_name, None, true)?;
-    let raw_name = env.execute(Arc::new(name_state.chunk))?;
+    let raw_name = env.execute_chunk(Arc::new(name_state.chunk))?;
     let name = get_load_name(env, raw_name)?;
     let old_line_num = env.line_num();
     env.set_line_num(1);
@@ -524,7 +524,7 @@ fn run_comp_time(env: &mut SloshVm, state: &CompileState, cdr: &[Value]) -> VMRe
         let mut inner = CompileState::new_state(name, env.line_num(), None);
         inner.chunk.dbg_args = Some(Vec::new());
         doc_string = load_one_expression(env, &mut inner, 0, *exp, name, doc_string, true)?;
-        last = env.execute(Arc::new(inner.chunk))?;
+        last = env.execute_chunk(Arc::new(inner.chunk))?;
     }
     Ok(last)
 }
@@ -572,20 +572,7 @@ fn compile_list(
                 if let Value::Special(_) = global {
                     compile_special(env, state, global, cdr, result)?;
                 } else if is_macro(env, global) {
-                    let (mac, caps) = match global {
-                        Value::Lambda(h) => (env.get_lambda(h), None),
-                        Value::Closure(h) => {
-                            let (mac, caps) = env.get_closure(h);
-                            // Closures are read only so lets just break the lifetime away vs
-                            // allocate the same thing again...
-                            let caps = unsafe { (caps as *const [Handle]).as_ref().unwrap() };
-                            (mac, Some(caps))
-                        }
-                        _ => panic!("Invalid macro!"),
-                    };
-                    // The macro may redefine itself while it runs, and caps points into it.
-                    env.keep(global);
-                    let exp = env.do_call(mac, cdr, caps)?;
+                    let exp = env.call_value(global, cdr)?;
                     pass1(env, state, exp)?;
                     compile(env, state, exp, result)?
                 } else {

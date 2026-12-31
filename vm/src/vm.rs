@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::{
-    CALL, CONST, CallFrame, CallFunc, CallFuncSig, Chunk, HALT, Handle, Heap, Interner, SRET,
-    VMError, VMErrorObj, VMResult, Value, from_i56,
+    CALL, CONST, CallFrame, CallFunc, CallFuncSig, Chunk, HALT, Heap, Interner, SRET, VMError,
+    VMErrorObj, VMResult, Value, from_i56,
 };
 
 mod cons;
@@ -43,6 +43,8 @@ pub struct GVm<ENV> {
     roots: Roots,
     builtins: Vec<CallFunc<ENV>>,
     k_stack_top: Option<usize>, // Used for continuation/defer interaction.
+    /// The code that makes the calls of call_value, for its registers (it has none).
+    rust_caller: Arc<Chunk>,
     ip_ptr: *const u8,
     current_ip_ptr: *const u8,
     callframe_id: usize,
@@ -76,6 +78,7 @@ impl<ENV> GVm<ENV> {
             roots: Roots::new(),
             builtins: Vec::new(),
             k_stack_top: None,
+            rust_caller: Arc::new(Chunk::new("call_value", 1)),
             ip_ptr: DEAD_CODE.as_ptr(),
             current_ip_ptr: DEAD_CODE.as_ptr(),
             callframe_id: 0,
@@ -436,50 +439,10 @@ impl<ENV> GVm<ENV> {
         self.call_id = state.call_id;
     }
 
-    pub fn do_call(
-        &mut self,
-        chunk: Arc<Chunk>,
-        params: &[Value],
-        caps: Option<&[Handle]>,
-    ) -> VMResult<Value> {
-        // We don't have a call frame (the register for it is Undefined), this will cause RET/SRET to
-        // return control back when called.
-        self.begin_nested(chunk.clone(), self.roots.stack.max() + 1, params.len())?;
-        self.roots.stack.copy_in(self.roots.stack.top() + 1, params);
-        let caps = caps.unwrap_or_default();
-        let rest = if chunk.rest {
-            // The captures go in after this (they may use the registers of the rest arguments).
-            let scope = self.begin_scope();
-            for c in caps {
-                self.keep(Value::Value(*c));
-            }
-            let rest = self.setup_rest(&chunk, 0, params.len() as u16);
-            self.end_scope(scope);
-            Some(rest)
-        } else {
-            None
-        };
-        if !caps.is_empty() {
-            let cap_first = (chunk.args + chunk.opt_args + 1) as usize;
-            for (i, c) in caps.iter().enumerate() {
-                self.mov_register(cap_first + i, Value::Value(*c));
-            }
-        }
-        if let Some((rest_reg, h)) = rest {
-            self.mov_register(rest_reg, h);
-        }
-        let res = self
-            .execute2(chunk, false)
-            .map(|_| self.roots.stack.get(self.roots.stack.top()));
-        self.end_nested();
-        self.keep_held(res)
-    }
-
     /// Call anything callable with args, as Lisp code would: this checks the number of arguments,
-    /// and callable and args stay alive for the call.  Builtins that take a callback use this.
+    /// and callable and args stay alive for the call.  This is the one way to call Lisp from Rust.
     pub fn call_value(&mut self, callable: Value, args: &[Value]) -> VMResult<Value> {
-        // The code that makes the call: only its registers are used.
-        let caller = Arc::new(Chunk::new("call_value", 1));
+        let caller = self.rust_caller.clone();
         // We don't have a call frame (the register for it is Undefined), this will cause RET/SRET to
         // return control back when called.
         self.begin_nested(caller.clone(), self.roots.stack.max() + 1, args.len())?;
@@ -487,8 +450,8 @@ impl<ENV> GVm<ENV> {
         self.keep(callable);
         // A tail call from the bottom: a builtin leaves its result in the first register.
         let res = match self.make_call(callable, caller, 0, args.len() as u16, true) {
-            Ok(chunk) if matches!(callable, Value::Continuation(_)) => self.execute2(chunk, true),
-            Ok(chunk) if self.roots.this_fn.is_some() => self.execute2(chunk, false),
+            Ok(chunk) if matches!(callable, Value::Continuation(_)) => self.run_chunk(chunk, true),
+            Ok(chunk) if self.roots.this_fn.is_some() => self.run_chunk(chunk, false),
             Ok(_) => Ok(()),
             Err((err, _)) => Err(err),
         }
@@ -498,7 +461,7 @@ impl<ENV> GVm<ENV> {
     }
 
     /// Run a chunk that is not a function.  See call_value to call one.
-    pub fn execute(&mut self, chunk: Arc<Chunk>) -> VMResult<Value> {
+    pub fn execute_chunk(&mut self, chunk: Arc<Chunk>) -> VMResult<Value> {
         // At the bottom of the stack there is no register to keep.
         let bottom = self.roots.nested.is_empty() && self.roots.stack.max() == 0;
         let stack_top = if bottom {
@@ -508,7 +471,7 @@ impl<ENV> GVm<ENV> {
         };
         self.begin_nested(chunk.clone(), stack_top, 0)?;
         let res = self
-            .execute2(chunk, false)
+            .run_chunk(chunk, false)
             .map(|_| self.roots.stack.get(self.roots.stack.top()));
         if res.is_err() && self.roots.nested.len() == 1 {
             // Return on error without resetting the VM.
@@ -520,7 +483,7 @@ impl<ENV> GVm<ENV> {
         self.keep_held(res)
     }
 
-    /// Forget what an error left behind (see execute).  Not for code that Lisp called.
+    /// Forget what an error left behind (see execute_chunk).  Not for code that Lisp called.
     pub fn reset(&mut self) {
         debug_assert!(self.roots.nested.is_empty());
         self.roots.this_fn = None;
@@ -537,7 +500,7 @@ impl<ENV> GVm<ENV> {
     }
 
     /// Run chunk (from where a continuation left the VM if resume) until it returns to Rust.
-    fn execute2(&mut self, mut chunk: Arc<Chunk>, mut resume: bool) -> VMResult<()> {
+    fn run_chunk(&mut self, mut chunk: Arc<Chunk>, mut resume: bool) -> VMResult<()> {
         while let Err((err, err_chunk)) = self.exec_loop(chunk, resume) {
             chunk = self.handle_error(err, err_chunk)?;
             resume = false;
@@ -1124,7 +1087,8 @@ mod tests {
             chunk.encode3(VEC, 1, 0, 0, Some(1))?;
             chunk.encode1(SRET, 1, Some(1))?;
             chunk.extra_regs = 4;
-            vm.do_call(Arc::new(chunk), &[], None)?;
+            let func = vm.new_lambda(Arc::new(chunk));
+            vm.call_value(func, &[])?;
             assert!(matches!(registers[0], Value::Continuation(_)));
             assert!(vm.heap.is_live(registers[0]));
             Ok(1.into())
@@ -1138,7 +1102,7 @@ mod tests {
         chunk.encode2(CCC, 1, 2, Some(1))?;
         chunk.encode1(SRET, 2, Some(1))?;
         chunk.extra_regs = 3;
-        assert_eq!(vm.execute(Arc::new(chunk))?.get_int(&vm)?, 1);
+        assert_eq!(vm.execute_chunk(Arc::new(chunk))?.get_int(&vm)?, 1);
         assert_eq!(vm.stack_max(), 0);
         Ok(())
     }
@@ -1151,7 +1115,7 @@ mod tests {
         chunk.encode1(REGT, 3, Some(1)).unwrap();
         chunk.encode0(RET, Some(1)).unwrap();
         chunk.extra_regs = 2;
-        let _ = Vm::new().execute(Arc::new(chunk));
+        let _ = Vm::new().execute_chunk(Arc::new(chunk));
     }
 
     #[test]
@@ -1169,7 +1133,7 @@ mod tests {
         chunk.encode3(CALL, 1, 0, 1, Some(1))?;
         chunk.encode0(RET, Some(1))?;
         chunk.extra_regs = 2;
-        let err = vm.execute(Arc::new(chunk)).unwrap_err();
+        let err = vm.execute_chunk(Arc::new(chunk)).unwrap_err();
         assert!(err.to_string().contains("Stack overflow"), "{err}");
         Ok(())
     }

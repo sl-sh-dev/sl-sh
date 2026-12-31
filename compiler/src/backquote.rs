@@ -329,7 +329,7 @@ mod tests {
             let mut state = CompileState::new();
             compile(vm, &mut state, exp, 0)?;
             state.chunk.encode0(RET, Some(1))?;
-            vm.execute(Arc::new(state.chunk))?;
+            vm.execute_chunk(Arc::new(state.chunk))?;
             Ok(vm.stack(0))
         } else {
             panic!("Got unexpected token error: {exp:?}");

@@ -295,26 +295,11 @@ fn expand_macro(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
                 if let Some(idx) = vm.global_intern_slot(i) {
                     let car = vm.get_global(idx);
                     match car {
-                        Value::Lambda(h) => {
-                            let l = vm.get_lambda(h);
+                        Value::Lambda(_) | Value::Closure(_) => {
                             let args: Vec<Value> = cdr.iter(vm).collect();
-                            match vm.do_call(l, &args[..], None) {
-                                Ok(v) => Ok(v),
-                                Err(e) => {
-                                    Err(VMError::new_vm(format!("expand-macro: error on call {e}")))
-                                }
-                            }
-                        }
-                        Value::Closure(h) => {
-                            let (l, tcaps) = vm.get_closure(h);
-                            let caps = Vec::from(tcaps);
-                            let args: Vec<Value> = cdr.iter(vm).collect();
-                            match vm.do_call(l, &args[..], Some(&caps[..])) {
-                                Ok(v) => Ok(v),
-                                Err(e) => {
-                                    Err(VMError::new_vm(format!("expand-macro: error on call {e}")))
-                                }
-                            }
+                            vm.call_value(car, &args).map_err(|e| {
+                                VMError::new_vm(format!("expand-macro: error on call {e}"))
+                            })
                         }
                         _ => Err(VMError::new_vm("expand-macro: not a callable".to_string())),
                     }

@@ -55,7 +55,7 @@ pub fn run_reader(reader: &mut Reader) -> VMResult<Value> {
         let mut state = CompileState::new_state("", line_num, None);
         state.chunk.dbg_args = Some(Vec::new());
         load_one_expression(reader_vm, &mut state, 0, exp, "", None, true)?;
-        last = reader_vm.execute(Arc::new(state.chunk))?;
+        last = reader_vm.execute_chunk(Arc::new(state.chunk))?;
         reader_vm.end_scope_with(scope, &last);
     }
     reader.vm().env_mut().set_namespace(Namespace::default());
@@ -110,7 +110,7 @@ pub fn load_internal(vm: &mut SloshVm, name: &'static str) -> VMResult<Value> {
         let mut state = CompileState::new_state(name, line_num, None);
         state.chunk.dbg_args = Some(Vec::new());
         doc_string = load_one_expression(reader_vm, &mut state, 0, exp, name, doc_string, true)?;
-        last = reader_vm.execute(Arc::new(state.chunk))?;
+        last = reader_vm.execute_chunk(Arc::new(state.chunk))?;
         // Hold only what the next form or the caller needs.
         reader_vm.end_scope_with(scope, &(doc_string, last));
     }
@@ -299,7 +299,7 @@ fn eval_exp(vm: &mut SloshVm, exp: Value) -> VMResult<Value> {
     pass1(vm, &mut state, exp)?;
     compile(vm, &mut state, exp, 0)?;
     state.chunk.encode0(RET, vm.own_line())?;
-    vm.do_call(Arc::new(state.chunk), &[], None)
+    vm.execute_chunk(Arc::new(state.chunk))
 }
 
 /// Builtin eval implementation.  Tries to avoid compilation when possible (uses apply machinery).

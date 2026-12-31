@@ -97,7 +97,7 @@ fn main() -> Result<(), VMError> {
     chunk.extra_regs = 103;
 
     let chunk = Arc::new(chunk);
-    match vm.execute(chunk.clone()) {
+    match vm.execute_chunk(chunk.clone()) {
         Err(e) => {
             println!("ERROR: {e}");
             chunk

@@ -176,7 +176,7 @@ pub fn eval_pol(n: i32, x: f32, expected: f32) -> VMResult<()> {
     //assert!(false);
 
     let chunk = Arc::new(chunk);
-    let result = vm.execute(chunk)?.get_float(&vm)?;
+    let result = vm.execute_chunk(chunk)?.get_float(&vm)?;
 
     // NOTE: converting the result to f32 because the f64 expects more precision than our F56 can provide.
     assert_eq!(result as f32, expected);

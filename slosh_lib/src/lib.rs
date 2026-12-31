@@ -1601,7 +1601,7 @@ fn exec_expression_inner(res: String, env: &mut SloshVm) -> bool {
                     break;
                 }
                 let chunk = Arc::new(state.chunk.clone());
-                match env.execute(chunk.clone()) {
+                match env.execute_chunk(chunk.clone()) {
                     Ok(res) => {
                         // (Not println!: it panics on a closed pipe.)
                         if !res.is_nil()
@@ -1722,11 +1722,11 @@ mod tests {
 
     #[test]
     fn test_exec_expression_chunk_constants_survive_gc() {
-        // For -c text, the run used env.execute, which did not root the
+        // For -c text, the run used execute_chunk, which did not root the
         // chunk's constants: a top-level loop that allocates is enough to
         // collect mid-run and sweep the lambda constant compiled earlier in
         // the same form ("Handle N is not a lambda!" when (f 1) runs).
-        // execute now roots the chunk it runs.
+        // execute_chunk now roots the chunk it runs.
         let tmp_dir = TempDir::with_prefix("test_exec_gc2").unwrap();
         let home_dir = tmp_dir.path().to_str();
         let ok = temp_env::with_var("HOME", home_dir, || {
@@ -1869,11 +1869,8 @@ mod tests {
             vm.set_gc_stress(true);
             let slot = vm.intern("handler");
             let slot = vm.global_intern_slot(slot).unwrap();
-            let Value::Lambda(h) = vm.get_global(slot) else {
-                panic!("not a lambda")
-            };
-            let handler = vm.get_lambda(h);
-            assert!(vm.do_call(handler, &[], None).is_ok());
+            let handler = vm.get_global(slot);
+            assert!(vm.call_value(handler, &[]).is_ok());
         });
     }
 
