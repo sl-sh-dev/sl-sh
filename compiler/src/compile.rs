@@ -595,6 +595,7 @@ fn compile_list(
         }
         Value::Builtin(builtin) => compile_call(env, state, Value::Builtin(builtin), cdr, result)?,
         Value::Lambda(h) => compile_call(env, state, Value::Lambda(h), cdr, result)?,
+        Value::Closure(h) => compile_call(env, state, Value::Closure(h), cdr, result)?,
         Value::Continuation(h) => compile_call(env, state, Value::Continuation(h), cdr, result)?,
         Value::Pair(_) | Value::List(_, _) => {
             let (ncar, ncdr) = car.get_pair(env).expect("Pair/List not a Pair or List?");
@@ -607,7 +608,10 @@ fn compile_list(
             compile_call_reg(env, state, result as u16, cdr, result)?
         }
         _ => {
-            println!("Boo, {}", car.display_value(env));
+            return Err(VMError::new_compile(format!(
+                "Not a callable: {}",
+                car.display_value(env)
+            )));
         }
     }
     Ok(())
