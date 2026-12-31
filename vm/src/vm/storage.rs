@@ -21,7 +21,7 @@ impl<'vm, ENV> CallStackIter<'vm, ENV> {
     pub fn new(vm: &'vm GVm<ENV>) -> Self {
         CallStackIter {
             vm,
-            current: vm.stack.top(),
+            current: vm.roots.stack.top(),
             last_current: 1,
         }
     }
@@ -57,11 +57,11 @@ macro_rules! kept_allocs {
 
 impl<ENV> GVm<ENV> {
     pub fn clear_err_frame(&mut self) {
-        self.err_frame = None;
+        self.roots.err_frame = None;
     }
 
     pub fn err_frame(&self) -> &Option<CallFrame> {
-        &self.err_frame
+        &self.roots.err_frame
     }
 
     pub fn get_registers(&self, start: usize, end: usize) -> &[Value] {
@@ -69,8 +69,8 @@ impl<ENV> GVm<ENV> {
     }
 
     pub fn get_current_registers(&self) -> &[Value] {
-        let start = self.stack.top();
-        let end = self.stack.max();
+        let start = self.roots.stack.top();
+        let end = self.roots.stack.max();
         &self.stack_slice()[start..=end]
     }
 
@@ -79,7 +79,7 @@ impl<ENV> GVm<ENV> {
     }
 
     pub fn stack_max(&self) -> usize {
-        self.stack.max()
+        self.roots.stack.max()
     }
 
     pub fn get_interned(&self, i: Interned) -> &'static str {
@@ -99,11 +99,11 @@ impl<ENV> GVm<ENV> {
     }
 
     pub fn set_global(&mut self, slot: u32, value: Value) {
-        self.globals.set(slot, value);
+        self.roots.globals.set(slot, value);
     }
 
     pub fn reserve_global(&mut self) -> u32 {
-        self.globals.reserve()
+        self.roots.globals.reserve()
     }
 
     pub fn get_call_stack(&self) -> CallStackIter<'_, ENV> {
@@ -146,31 +146,23 @@ impl<ENV> GVm<ENV> {
     // returns, or for good.)
 
     pub(crate) fn new_pair(&mut self, car: Value, cdr: Value) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_pair(car, cdr, MutState::Mutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_pair(car, cdr, MutState::Mutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_pair_ro(&mut self, car: Value, cdr: Value) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_pair(car, cdr, MutState::Immutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_pair(car, cdr, MutState::Immutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_string(&mut self, s: String) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_string(s, MutState::Mutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_string(s, MutState::Mutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_string_ro(&mut self, s: String) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_string(s, MutState::Immutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_string(s, MutState::Immutable, |heap| self.roots.mark(heap))
     }
 
     pub fn alloc_char(&mut self, ch: &str) -> Value {
@@ -188,31 +180,23 @@ impl<ENV> GVm<ENV> {
     }
 
     pub(crate) fn new_vector(&mut self, v: Vec<Value>) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_vector(v, MutState::Mutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_vector(v, MutState::Mutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_vector_ro(&mut self, v: Vec<Value>) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_vector(v, MutState::Immutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_vector(v, MutState::Immutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_map(&mut self, map: VMHashMap) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_map(map, MutState::Mutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_map(map, MutState::Mutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_map_ro(&mut self, map: VMHashMap) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_map(map, MutState::Immutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_map(map, MutState::Immutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_list(&mut self, v: Vec<Value>) -> Value {
@@ -247,74 +231,52 @@ impl<ENV> GVm<ENV> {
     }
 
     pub(crate) fn new_bytes(&mut self, v: Vec<u8>) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        // alloc must not save mark_roots (it does not) since we broke heap away from self.
-        let res = heap.alloc_bytes(v, MutState::Mutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_bytes(v, MutState::Mutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_lambda(&mut self, l: Arc<Chunk>) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        // alloc must not save mark_roots (it does not) since we broke heap away from self.
-        let res = heap.alloc_lambda(l, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap.alloc_lambda(l, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_closure(&mut self, l: Arc<Chunk>, v: Vec<Handle>) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        // alloc must not save mark_roots (it does not) since we broke heap away from self.
-        let res = heap.alloc_closure(l, v, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap.alloc_closure(l, v, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_continuation(&mut self, k: Continuation) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        // alloc must not save mark_roots (it does not) since we broke heap away from self.
-        let res = heap.alloc_continuation(k, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_continuation(k, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_call_frame(&mut self, frame: CallFrame) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_callframe(frame, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_callframe(frame, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_value(&mut self, val: Value) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_value(val, MutState::Mutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_value(val, MutState::Mutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_error(&mut self, err: Error) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_error(err, MutState::Mutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_error(err, MutState::Mutable, |heap| self.roots.mark(heap))
     }
 
     pub(crate) fn new_io(&mut self, io: HeapIo) -> Value {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_io(io, MutState::Mutable, |heap| self.mark_roots(heap));
-        self.heap = Some(heap);
-        res
+        self.heap
+            .alloc_io(io, MutState::Mutable, |heap| self.roots.mark(heap))
     }
 
     pub fn heap_immutable(&mut self, val: Value) {
-        self.heap_mut().immutable(val);
+        self.heap.immutable(val);
     }
 
     /// Debug-only: collect before every allocation, not just when a storage
     /// fills (see Heap::should_collect).  SLOSH_GC_STRESS sets it at
     /// construction; this is the in-process switch for tests.
     pub fn set_gc_stress(&mut self, on: bool) {
-        self.heap_mut().set_stress(on);
+        self.heap.set_stress(on);
     }
 
     /// Force a full collection and report the number of live heap objects.
@@ -322,21 +284,18 @@ impl<ENV> GVm<ENV> {
     /// mark phase uses the VM's own roots, so the count is what a collect at
     /// this point would keep.
     pub fn collect_and_live_objects(&mut self) -> VMResult<usize> {
-        let mut heap = self.heap.take().expect("VM must have a Heap!");
-        heap.collect(|heap| self.mark_roots(heap));
-        let n = heap.live_objects();
-        self.heap = Some(heap);
-        Ok(n)
+        self.heap.collect(|heap| self.roots.mark(heap));
+        Ok(self.heap.live_objects())
     }
 
     /// The number of objects on the heap, counting the garbage the next collection will free.
     pub fn live_objects(&self) -> usize {
-        self.heap().live_objects()
+        self.heap.live_objects()
     }
 
     pub fn get_heap_property(&self, key_val: Value, prop: &str) -> Option<Value> {
         if let Some(interned) = self.get_if_interned(prop) {
-            self.heap().get_property(key_val, interned)
+            self.heap.get_property(key_val, interned)
         } else {
             None
         }
@@ -344,99 +303,99 @@ impl<ENV> GVm<ENV> {
 
     pub fn set_heap_property(&mut self, key_val: Value, prop: &str, value: Value) {
         let str_ref = self.intern(prop);
-        self.heap_mut().set_property(key_val, str_ref, value)
+        self.heap.set_property(key_val, str_ref, value)
     }
 
     pub fn get_heap_property_interned(&self, key_val: Value, prop: Interned) -> Option<Value> {
-        self.heap().get_property(key_val, prop)
+        self.heap.get_property(key_val, prop)
     }
 
     pub fn set_heap_property_interned(&mut self, key_val: Value, prop: Interned, value: Value) {
-        self.heap_mut().set_property(key_val, prop, value)
+        self.heap.set_property(key_val, prop, value)
     }
 
     pub fn get_global_property(&self, global: u32, prop: Interned) -> Option<Value> {
-        self.globals.get_property(global, prop)
+        self.roots.globals.get_property(global, prop)
     }
 
     pub fn set_global_property(&mut self, global: u32, prop: Interned, value: Value) {
-        self.globals.set_property(global, prop, value)
+        self.roots.globals.set_property(global, prop, value)
     }
 
     pub fn get_global(&self, idx: u32) -> Value {
-        self.globals.get(idx)
+        self.roots.globals.get(idx)
     }
 
     pub fn get_string(&self, handle: Handle) -> &str {
-        self.heap().get_string(handle)
+        self.heap.get_string(handle)
     }
 
     pub fn get_string_mut(&mut self, handle: Handle) -> VMResult<&mut String> {
-        self.heap_mut().get_string_mut(handle)
+        self.heap.get_string_mut(handle)
     }
 
     pub fn get_vector(&self, handle: Handle) -> &[Value] {
-        self.heap().get_vector(handle)
+        self.heap.get_vector(handle)
     }
 
     pub fn get_vector_mut(&mut self, handle: Handle) -> VMResult<&mut Vec<Value>> {
-        self.heap_mut().get_vector_mut(handle)
+        self.heap.get_vector_mut(handle)
     }
 
     pub fn get_map(&self, handle: Handle) -> &VMHashMap {
-        self.heap().get_map(handle)
+        self.heap.get_map(handle)
     }
 
     pub fn get_map_mut(&mut self, handle: Handle) -> VMResult<&mut VMHashMap> {
-        self.heap_mut().get_map_mut(handle)
+        self.heap.get_map_mut(handle)
     }
 
     pub fn get_bytes(&self, handle: Handle) -> &[u8] {
-        self.heap().get_bytes(handle)
+        self.heap.get_bytes(handle)
     }
 
     pub fn get_pair(&self, handle: Handle) -> (Value, Value) {
-        self.heap().get_pair(handle)
+        self.heap.get_pair(handle)
     }
 
     pub fn get_pair_mut(&mut self, handle: Handle) -> VMResult<(&mut Value, &mut Value)> {
-        self.heap_mut().get_pair_mut(handle)
+        self.heap.get_pair_mut(handle)
     }
 
     pub fn get_pair_mut_override(&mut self, handle: Handle) -> (&mut Value, &mut Value) {
-        self.heap_mut().get_pair_mut_override(handle)
+        self.heap.get_pair_mut_override(handle)
     }
 
     pub fn get_lambda(&self, handle: Handle) -> Arc<Chunk> {
-        self.heap().get_lambda(handle)
+        self.heap.get_lambda(handle)
     }
 
     pub fn get_closure(&self, handle: Handle) -> (Arc<Chunk>, &[Handle]) {
-        self.heap().get_closure(handle)
+        self.heap.get_closure(handle)
     }
 
     pub fn get_continuation(&self, handle: Handle) -> &Continuation {
-        self.heap().get_continuation(handle)
+        self.heap.get_continuation(handle)
     }
 
     pub fn get_callframe(&self, handle: Handle) -> &CallFrame {
-        self.heap().get_callframe(handle)
+        self.heap.get_callframe(handle)
     }
 
     pub fn get_value(&self, handle: Handle) -> Value {
-        self.heap().get_value(handle)
+        self.heap.get_value(handle)
     }
 
     pub fn get_value_mut(&mut self, handle: Handle) -> &mut Value {
-        self.heap_mut().get_value_mut(handle)
+        self.heap.get_value_mut(handle)
     }
 
     pub fn get_error(&self, handle: Handle) -> Error {
-        self.heap().get_error(handle)
+        self.heap.get_error(handle)
     }
 
     pub fn get_io(&self, handle: Handle) -> &HeapIo {
-        self.heap().get_io(handle)
+        self.heap.get_io(handle)
     }
 
     pub(crate) fn new_upval(&mut self, val: Value) -> Value {
@@ -444,7 +403,7 @@ impl<ENV> GVm<ENV> {
     }
 
     pub fn call_frame(&self) -> Option<&CallFrame> {
-        self.call_frame_idx(self.stack.top())
+        self.call_frame_idx(self.roots.stack.top())
     }
 
     /// Make an error for the exec loop (like the new_ functions, this does not keep it).
@@ -455,64 +414,18 @@ impl<ENV> GVm<ENV> {
     }
 
     pub(super) fn call_frame_idx(&self, idx: usize) -> Option<&CallFrame> {
-        match self.stack.get(idx) {
+        match self.roots.stack.get(idx) {
             Value::CallFrame(handle) => Some(self.get_callframe(handle)),
             _ => None,
         }
     }
 
     pub(super) fn copy_frame_defers(&mut self) {
-        if let Some(frame) = self.call_frame() {
-            // Need to break the call frame lifetime from self to avoid extra work (allocations).
-            // This should safe because the stack and heap are not touched so the reference is
-            // stable.  The unwrap() is OK because the frame can not be NULL.
-            let frame: &CallFrame = unsafe { (frame as *const CallFrame).as_ref().unwrap() };
-            self.defers.resize(frame.defers.len(), Value::Undefined);
-            // Generally self.defers will be empty but if not don't loose them!
-            self.defers.copy_from_slice(&frame.defers[..]);
+        if let Value::CallFrame(handle) = self.roots.stack.get(self.roots.stack.top()) {
+            // Generally roots.defers will be empty.
+            self.roots
+                .defers
+                .clone_from(&self.heap.get_callframe(handle).defers);
         }
-    }
-
-    fn mark_roots(&mut self, heap: &mut Heap) -> VMResult<()> {
-        self.globals.mark(heap);
-        for val in &self.kept {
-            heap.mark(*val);
-        }
-        self.rooted.for_each(|val| heap.mark(val));
-        for state in &self.nested {
-            heap.mark_chunk(&state.chunk);
-            for val in state
-                .this_fn
-                .iter()
-                .chain(&state.on_error)
-                .chain(&state.defers)
-            {
-                heap.mark(*val);
-            }
-        }
-        if let Some(unwind) = &self.unwind {
-            heap.mark(unwind.continuation);
-            heap.mark(unwind.arg);
-        }
-        // ENV is not marked: what it holds must be Rooted.
-        // At rest register 0 holds the last result.
-        for val in &self.stack.slice()[0..=self.stack.max()] {
-            heap.mark(*val);
-        }
-        self.stack.check_unused(heap.is_stress());
-        if let Some(this_fn) = self.this_fn {
-            heap.mark(this_fn);
-        }
-        if let Some(on_error) = self.on_error {
-            heap.mark(on_error);
-        }
-        // TODO: XXX do we need this?  Probably but maybe not.
-        if let Some(err_frame) = &self.err_frame {
-            heap.mark_call_frame(err_frame);
-        }
-        for defer in &self.defers {
-            heap.mark(*defer);
-        }
-        Ok(())
     }
 }

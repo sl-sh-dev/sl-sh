@@ -49,7 +49,7 @@ impl<ENV> GVm<ENV> {
     /// Root val until the Rooted returned is dropped.  For Rust code that stores a value (in a
     /// struct or a closure) past the current call; within one, its scope is enough.
     pub fn root(&mut self, val: Value) -> Rooted {
-        let table = self.rooted.clone();
+        let table = self.roots.rooted.clone();
         let mut slots = table.0.borrow_mut();
         let slot = if let Some(slot) = slots.free.pop() {
             slots.vals[slot] = Some(val);
@@ -69,7 +69,7 @@ mod tests {
 
     fn survives(vm: &mut Vm, val: Value) -> bool {
         vm.collect_and_live_objects().unwrap();
-        vm.heap().is_live(val)
+        vm.heap.is_live(val)
     }
 
     #[test]
@@ -86,7 +86,7 @@ mod tests {
             assert!(survives(&mut vm, other.value()));
         }
         // The slots are used again, and nothing is left in them.
-        assert_eq!(vm.rooted.0.borrow().vals.len(), 3);
+        assert_eq!(vm.roots.rooted.0.borrow().vals.len(), 3);
         assert!(!survives(&mut vm, a));
         assert!(!survives(&mut vm, b));
     }

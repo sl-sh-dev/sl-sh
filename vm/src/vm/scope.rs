@@ -90,7 +90,7 @@ impl<ENV> GVm<ENV> {
     /// Keep val alive until the scope this is called in ends.
     pub fn keep(&mut self, val: Value) -> Value {
         if val.get_handle().is_some() {
-            self.kept.push(val);
+            self.roots.kept.push(val);
         }
         val
     }
@@ -105,12 +105,12 @@ impl<ENV> GVm<ENV> {
     /// Start a scope: pass the result to end_scope.  Returning early without that is safe, the
     /// values are only kept until the scope around this one ends.
     pub fn begin_scope(&self) -> Scope {
-        Scope(self.kept.len())
+        Scope(self.roots.kept.len())
     }
 
     /// End a scope: let go of everything kept since it began.
     pub fn end_scope(&mut self, scope: Scope) {
-        self.kept.truncate(scope.0);
+        self.roots.kept.truncate(scope.0);
     }
 
     /// End a scope, but keep the values in held in the scope around it.
@@ -138,7 +138,7 @@ impl<ENV> GVm<ENV> {
     /// The number of values kept: 0 outside any scope, or something outside a builtin is missing
     /// one.
     pub fn kept_values(&self) -> usize {
-        self.kept.len()
+        self.roots.kept.len()
     }
 }
 
@@ -158,7 +158,7 @@ mod tests {
     /// Would val survive a collection now?
     fn survives(vm: &mut Vm, val: Value) -> bool {
         vm.collect_and_live_objects().unwrap();
-        vm.heap().is_live(val)
+        vm.heap.is_live(val)
     }
 
     #[test]
@@ -255,7 +255,7 @@ mod tests {
                     Err(err) => panic!("{err}"),
                 };
                 vm.reset();
-                vm.stack.set(0, Value::Undefined);
+                vm.roots.stack.set(0, Value::Undefined);
                 assert!(survives(&mut vm, val), "fail {fail}, call {call}");
             }
         }
@@ -268,7 +268,7 @@ mod tests {
             let a = string(vm);
             vm.keep(a);
             let b = string(vm);
-            assert!(vm.heap().is_live(a));
+            assert!(vm.heap.is_live(a));
             if registers.is_empty() {
                 Ok(b)
             } else {

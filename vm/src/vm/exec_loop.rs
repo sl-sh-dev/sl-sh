@@ -432,7 +432,7 @@ impl<ENV> GVm<ENV> {
                     return Err((VMError::new_vm("HALT: VM halted and on fire!"), chunk));
                 }
                 RET => {
-                    if let Some(defer) = self.defers.pop() {
+                    if let Some(defer) = self.roots.defers.pop() {
                         let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
                         self.ip_ptr = self.current_ip_ptr;
                         chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
@@ -445,18 +445,18 @@ impl<ENV> GVm<ENV> {
                     }
                 }
                 SRET => {
-                    if let Some(defer) = self.defers.pop() {
+                    if let Some(defer) = self.roots.defers.pop() {
                         let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
                         self.ip_ptr = self.current_ip_ptr;
                         chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
                     } else {
                         let src = decode1!(self.ip_ptr, wide);
                         let val = self.register(src as usize);
-                        let old_top = self.stack.top();
+                        let old_top = self.roots.stack.top();
                         if let Some(caller) = self.pop_call_frame() {
                             chunk = caller;
                         } else {
-                            self.stack.set(old_top, val);
+                            self.roots.stack.set(old_top, val);
                             return Ok(());
                         }
                         self.set_result(old_top, val);
@@ -530,7 +530,7 @@ impl<ENV> GVm<ENV> {
                 FRZ => {
                     let target = decode1!(self.ip_ptr, wide);
                     let target = self.register(target as usize);
-                    self.heap_mut().immutable(target);
+                    self.heap.immutable(target);
                 }
                 SET => {
                     let (dest, src) = decode2!(self.ip_ptr, wide);
@@ -560,7 +560,7 @@ impl<ENV> GVm<ENV> {
                         decode_u16!(self.ip_ptr) as u32
                     };
                     let val = self.register(src as usize);
-                    if let Value::Undefined = self.globals.get(idx) {
+                    if let Value::Undefined = self.roots.globals.get(idx) {
                         self.set_global(idx, val);
                     }
                 }
@@ -571,7 +571,7 @@ impl<ENV> GVm<ENV> {
                     } else {
                         decode_u16!(self.ip_ptr) as u32
                     };
-                    self.mov_register(dest as usize, self.globals.get(idx));
+                    self.mov_register(dest as usize, self.roots.globals.get(idx));
                 }
                 CLRREG => {
                     let dest = decode1!(self.ip_ptr, wide);
@@ -607,7 +607,7 @@ impl<ENV> GVm<ENV> {
                     //let lambda = self.register(src as usize);
                     let lambda = self.register_unref(src as usize);
                     let (lambda, caps) = if let Value::Lambda(h) = lambda {
-                        let l = self.heap().get_lambda(h);
+                        let l = self.heap.get_lambda(h);
                         let mut caps = Vec::new();
                         if let Some(captures) = &l.captures {
                             for c in captures {
@@ -671,7 +671,7 @@ impl<ENV> GVm<ENV> {
                 }
                 CALLM => {
                     let (num_args, first_reg) = decode2!(self.ip_ptr, wide);
-                    if let Some(this_fn) = self.this_fn {
+                    if let Some(this_fn) = self.roots.this_fn {
                         chunk = self.make_call(this_fn, chunk, first_reg, num_args, false)?;
                     } else {
                         let line = self.get_line(wide, &chunk);
@@ -686,7 +686,7 @@ impl<ENV> GVm<ENV> {
                 }
                 TCALLM => {
                     let num_args = decode1!(self.ip_ptr, wide);
-                    if let Some(this_fn) = self.this_fn {
+                    if let Some(this_fn) = self.roots.this_fn {
                         chunk = self.make_call(this_fn, chunk, 0, num_args, true)?;
                     } else {
                         let line = self.get_line(wide, &chunk);
@@ -888,26 +888,24 @@ impl<ENV> GVm<ENV> {
                 CCC => {
                     let (lambda, first_reg) = decode2!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
-                    let mut defers = vec![Value::Undefined; self.defers.len()];
-                    defers.copy_from_slice(&self.defers[..]);
                     let frame = CallFrame {
                         id: self.callframe_id, // This will duplicate the id for lambda ccc calls on purpose.
                         chunk: chunk.clone(),
                         ip: self.ip_ptr,
                         current_ip: self.current_ip_ptr,
-                        stack_top: self.stack.top(),
-                        this_fn: self.this_fn,
-                        defers,
+                        stack_top: self.roots.stack.top(),
+                        this_fn: self.roots.this_fn,
+                        defers: self.roots.defers.clone(),
                         k_stack_top: None,
-                        on_error: self.on_error,
+                        on_error: self.roots.on_error,
                         called: Value::Undefined,
                     };
-                    let stack = self.stack_slice()[0..=self.stack.max()].to_vec();
+                    let stack = self.stack_slice()[0..=self.roots.stack.max()].to_vec();
                     let k = Continuation {
                         frame,
-                        depth: self.nested.len(),
-                        call_id: self.nested.last().map_or(0, |run| run.call_id),
-                        arg_reg: self.stack.top() + first_reg as usize, //stack_len,
+                        depth: self.roots.nested.len(),
+                        call_id: self.roots.nested.last().map_or(0, |run| run.call_id),
+                        arg_reg: self.roots.stack.top() + first_reg as usize, //stack_len,
                         stack,
                     };
                     let k_obj = self.new_continuation(k);
@@ -917,10 +915,10 @@ impl<ENV> GVm<ENV> {
                 DFR => {
                     let lambda = decode1!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
-                    self.defers.push(lambda);
+                    self.roots.defers.push(lambda);
                 }
                 DFRPOP => {
-                    if let Some(defer) = self.defers.pop() {
+                    if let Some(defer) = self.roots.defers.pop() {
                         let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
                         chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
                     }
@@ -928,15 +926,15 @@ impl<ENV> GVm<ENV> {
                 ONERR => {
                     let on_error_reg = decode1!(self.ip_ptr, wide);
                     let on_error = self.register(on_error_reg as usize);
-                    if let Some(oe) = self.on_error {
+                    if let Some(oe) = self.roots.on_error {
                         self.mov_register(on_error_reg as usize, oe);
                     } else {
                         self.mov_register(on_error_reg as usize, Value::Nil);
                     }
                     if let Value::Nil = on_error {
-                        self.on_error = None;
+                        self.roots.on_error = None;
                     } else {
-                        self.on_error = Some(on_error);
+                        self.roots.on_error = Some(on_error);
                     }
                 }
                 ADD => binary_math!(self, chunk, self.ip_ptr, |a, b| a + b, wide),
@@ -1078,7 +1076,7 @@ impl<ENV> GVm<ENV> {
                         .map_err(|e| (e, chunk.clone()))?;
                     if let Value::Vector(h) = self.register(dest as usize) {
                         let v = self
-                            .heap_mut()
+                            .heap
                             .get_vector_mut(h)
                             .map_err(|e| (e, chunk.clone()))?;
                         resize(v, len, Value::Undefined).map_err(|e| (e, chunk.clone()))?;
@@ -1089,7 +1087,7 @@ impl<ENV> GVm<ENV> {
                     let val = self.register(op as usize);
                     if let Value::Vector(h) = self.register(dest as usize) {
                         let v = self
-                            .heap_mut()
+                            .heap
                             .get_vector_mut(h)
                             .map_err(|e| (e, chunk.clone()))?;
                         v.push(val);
@@ -1099,7 +1097,7 @@ impl<ENV> GVm<ENV> {
                     let (vc, dest) = decode2!(self.ip_ptr, wide);
                     let val = if let Value::Vector(h) = self.register(vc as usize) {
                         let v = self
-                            .heap_mut()
+                            .heap
                             .get_vector_mut(h)
                             .map_err(|e| (e, chunk.clone()))?;
                         if let Some(val) = v.pop() {
@@ -1172,7 +1170,7 @@ impl<ENV> GVm<ENV> {
                     match val {
                         Value::Vector(h) => {
                             let v = self
-                                .heap_mut()
+                                .heap
                                 .get_vector_mut(h)
                                 .map_err(|e| (e, chunk.clone()))?;
                             v.clear();
