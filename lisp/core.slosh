@@ -324,9 +324,11 @@ Example:
 %#
 (defmacro get-error (& body)
     ; The handler is only set for the fn: returning from it, and calling k, bring back the old one.
-    `(call/cc (fn (k)
-                  (on-raised-error k)
-                  ~@body)))
+    ; k is a gensym: body can have a variable with that name.
+    (let (k (gensym) args (list k))
+        `(call/cc (fn ~args
+                      (on-raised-error ~k)
+                      ~@body))))
 
 
 (defmacro block (& body)
