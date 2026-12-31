@@ -1,0 +1,202 @@
+#!/usr/bin/env slosh
+; What defers, continuations and error handlers promise, for what the model in
+; random-programs.rs does not do: continuations that are used again, handlers that return,
+; recursion.
+
+(load "test.slosh")
+(import test)
+
+(def log (vec))
+(defn note (x) (vec-push! log x) x)
+(defn logged () (let (l log) (set! log (vec)) l))
+(defn key (x) (if (err? x) (car x) x))
+(def saved nil)
+(def n 0)
+(defn tick () (set! n (+ n 1)) n)
+
+; Into the middle of a call: the arguments that were done are there again.
+(defn again ()
+  (set! n 0)
+  (let (r nil)
+    (set! r (list 1 (call/cc (fn (k) (set! saved k) 2)) (str "x" 3)))
+    (tick)
+    (note r)
+    (if (< n 4) (saved (* n 10)))
+    (list n r)))
+(assert-equal '(4 (1 30 "x3")) (again))
+(assert-equal ['(1 2 "x3") '(1 10 "x3") '(1 20 "x3") '(1 30 "x3")] (logged))
+
+; Into a function that has returned.
+(defn has-returned (a)
+  (let (b (str "b" a) r (call/cc (fn (k) (set! saved k) :first)))
+    (note (list a b r))
+    r))
+(defn use-returned ()
+  (set! n 0)
+  (let (r (has-returned 1)) (tick) (if (< n 3) (saved n)) (list r n)))
+(assert-equal '(2 3) (use-returned))
+(assert-equal ['(1 "b1" :first) '(1 "b1" 1) '(1 "b1" 2)] (logged))
+
+; Its defers run each time it is left.
+(defn has-defers ()
+  (defer (note :d1))
+  (defer (note :d2))
+  (note (call/cc (fn (k) (set! saved k) 0)))
+  :r)
+(defn use-defers ()
+  (set! n 0)
+  (let (r (has-defers)) (tick) (note :back) (if (< n 3) (saved n)) (list r n)))
+(assert-equal '(:r 3) (use-defers))
+(assert-equal [0 :d2 :d1 :back 1 :d2 :d1 :back 2 :d2 :d1 :back] (logged))
+; And those of the one that calls the continuation.
+(defn call-it (k) (defer (note :call-it)) (k 5))
+(defn use-call-it ()
+  (set! n 0)
+  (let (r (call/cc (fn (k) (set! saved k) (call-it k))))
+    (tick)
+    (if (< n 3) (call-it saved))
+    (list r n)))
+(assert-equal '(5 3) (use-call-it))
+(assert-equal [:call-it :call-it :call-it] (logged))
+
+; A variable that is closed over is shared, a jump back does not undo set!.  The others are
+; as they were when the continuation was captured.
+(defn shared ()
+  (let (x 1 y 1 f (fn () (set! x (+ x 1)) x))
+    (call/cc (fn (k) (set! saved k) nil))
+    (f)
+    (if (< x 4) (saved nil))
+    (list x y)))
+(assert-equal '(4 1) (shared))
+(defn not-shared ()
+  (set! n 0)
+  (let (x 0)
+    (call/cc (fn (k) (set! saved k) nil))
+    (set! x (+ x 1))
+    (tick)
+    (if (< n 3) (saved nil))
+    (list x n)))
+(assert-equal '(1 3) (not-shared))
+; All kinds of parameters.
+(defn params (a % b & c)
+  (let (r (call/cc (fn (k) (set! saved k) 0)))
+    (if (< r 2) (saved (+ r 1)))
+    (list a b c r)))
+(assert-equal '((1 nil nil 2) (1 2 nil 2) (1 2 (3 4) 2))
+              (list (params 1) (params 1 2) (params 1 2 3 4)))
+; Inside a function a builtin calls, while it runs.
+(assert-equal "a(1 nil nil 2)b(1 nil nil 2)" (str-map "ab" (fn (c) (str c (params 1)))))
+
+; A generator: two sides that leave each other.
+(defn generator (lst)
+  (let (ret nil resume nil)
+    (fn ()
+      (call/cc (fn (r)
+        (set! ret r)
+        (if resume
+          (resume nil)
+          (let (l lst)
+            (while l
+              (do (call/cc (fn (k) (set! resume k) (ret (car l))))
+                  (set! l (cdr l))))
+            (ret :end))))))))
+(defn use-generator ()
+  (let (g (generator '(1 2 3))) (let (a (g) b (g) c (g) d (g)) (list a b c d))))
+(assert-equal '(1 2 3 :end) (use-generator))
+
+; A loop: nothing stays behind.
+(defn many (m)
+  (set! n 0)
+  (let (k nil)
+    (call/cc (fn (kk) (set! k kk)))
+    (tick)
+    (if (< n m) (k nil))
+    n))
+(assert-equal 2000 (many 2000))
+
+; A defer that leaves with a continuation: the others run, also those added before it.
+(assert-equal :from-defer
+  (call/cc (fn (k) (defer (note :a)) (defer (k :from-defer)) (defer (note :b)) :normal)))
+(assert-equal [:b :a] (logged))
+
+; An error in a defer, while a continuation leaves a get-error: that one is left already.  It
+; caught the error, went on and the defers ran again.
+(defn left-get-error ()
+  (call/cc (fn (k) (defer (note :once)) (defer (car 1)) (get-error (k 1)) (note :not-this))))
+(assert-equal :rt (key (get-error (left-get-error))))
+(assert-equal [:once] (logged))
+
+; get-error does not hide a variable (its own continuation was called k).
+(assert-equal 5 (let (k 5) (get-error k)))
+
+; Defers of a function that calls itself.
+(defn self (x) (defer (note x)) (if (> x 0) (self (- x 1)) :done))
+(assert-equal :done (self 3))
+(assert-equal [0 1 2 3] (logged))
+(defn with-recur (x) (defer (note x)) (if (> x 0) (recur (- x 1)) :done))
+(assert-equal :done (with-recur 3))
+(assert-equal [0 1 2 3] (logged))
+
+; A stack that is full: the defers of all the functions run.  The functions use a lot of
+; registers, so there are not too many of them.
+(defmacro wide (exp)
+  (let (l (list exp) i 0)
+    (while (< i 200) (do (set! l (cons i l)) (set! i (+ i 1))))
+    (cons 'list l)))
+(def ran 0)
+(def calls 0)
+(defn count-call () (set! calls (+ calls 1)))
+(defn check-full (f)
+  (set! ran 0)
+  (set! calls 0)
+  (assert-equal :rt (key (get-error (f))))
+  (assert-true (> calls 10))
+  (assert-equal calls ran))
+(defn deep () (defer (set! ran (+ ran 1))) (count-call) (wide (deep)))
+(check-full deep)
+(check-full deep)
+; The defer needs more of it.
+(defn work (x) (if (> x 0) (+ 1 (work (- x 1))) 1))
+(defn deep-work () (defer (set! ran (+ ran (- (work 10) 10)))) (count-call) (wide (deep-work)))
+(check-full deep-work)
+; Through a builtin.
+(defn deep-map ()
+  (defer (set! ran (+ ran 1)))
+  (count-call)
+  (str-map "a" (fn (c) (wide (deep-map)))))
+(check-full deep-map)
+; An error in each of the defers, it is caught in the end.
+(defn deep-bad () (defer (car 1)) (defer (set! ran (+ ran 1))) (count-call) (wide (deep-bad)))
+(check-full deep-bad)
+(defn deep-small () (defer (car 1)) (+ 1 (deep-small)))
+; Thousands of them, more than there is a place for (this takes too long in stress mode).
+(if (not (= (env "SLOSH_GC_STRESS") "1"))
+  (assert-equal :rt (key (get-error (deep-small)))))
+
+; A handler that returns a value: the function that had the error returns it, its defers run after.
+(defn returns-value ()
+  (defer (note :defer))
+  (on-raised-error (fn (e) (note (car e)) 42))
+  (car 1)
+  (note :not-this))
+(assert-equal '(42 5) (list (returns-value) 5))
+(assert-equal [:rt :defer] (logged))
+; The handler was that function's: the one around it is back.
+(defn then-fails () (returns-value) (car 1))
+(assert-equal :rt (key (get-error (then-fails))))
+(logged)
+
+; A form that starts with a function value is a call (one with captures was nothing).
+(defn call-form (x) (eval (list (fn (y) (list x y)) 2)))
+(assert-equal '(1 2) (call-form 1))
+
+; Errors that are not from err.
+(assert-equal '(3 :rt) (list (get-error (get-error (car 1)) 3) (key (get-error (get-error 1) (car 1)))))
+(assert-equal :compile (key (get-error (eval '(no-such-thing 1)))))
+(assert-equal :compile (key (get-error (eval '(1 2)))))
+(defn looped ()
+  (let (i 0)
+    (while (< i 3) (do (get-error (do (defer (note i)) (err :x i))) (set! i (+ i 1))))
+    i))
+(assert-equal 3 (looped))
+(assert-equal [0 1 2] (logged))

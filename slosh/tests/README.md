@@ -28,6 +28,16 @@ cargo test --package slosh --test lisp-scripts string/str-append.slosh
 ```
 
 
+## Random Programs
+
+`random-programs.rs` runs generated programs: they must do the same when every allocation collects,
+and defers, errors and continuations must do what the model in that file does.  Run it for longer,
+with other programs, after a change to the VM:
+
+```
+SLOSH_FUZZ_SECONDS=600 SLOSH_FUZZ_SEED=1000000 cargo test --release -p slosh --test random-programs
+```
+
 ## Test File Naming Convention
 
 Test files should be named descriptively using kebab-case and end with `.slosh`:
