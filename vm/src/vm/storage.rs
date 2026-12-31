@@ -278,27 +278,9 @@ impl<ENV> GVm<ENV> {
         res
     }
 
-    /// Allocate the frame of a call that is being set up.  Its nargs arguments may be past
-    /// stack_max (the CCC opcode puts one there), and held may be in no register at all: mark them
-    /// if this collects.
-    pub(crate) fn new_call_frame(
-        &mut self,
-        frame: CallFrame,
-        first_arg: usize,
-        nargs: usize,
-        held: Option<Value>,
-    ) -> Value {
+    pub(crate) fn new_call_frame(&mut self, frame: CallFrame) -> Value {
         let mut heap = self.heap.take().expect("VM must have a Heap!");
-        let res = heap.alloc_callframe(frame, |heap| {
-            self.mark_roots(heap)?;
-            for i in first_arg..first_arg + nargs {
-                heap.mark(self.stack(i));
-            }
-            if let Some(held) = held {
-                heap.mark(held);
-            }
-            Ok(())
-        });
+        let res = heap.alloc_callframe(frame, |heap| self.mark_roots(heap));
         self.heap = Some(heap);
         res
     }
@@ -497,15 +479,29 @@ impl<ENV> GVm<ENV> {
             heap.mark(*val);
         }
         self.rooted.for_each(|val| heap.mark(val));
-        for chunk in &self.running {
-            heap.mark_chunk(chunk);
+        for state in &self.nested {
+            heap.mark_chunk(&state.chunk);
+            for val in state
+                .this_fn
+                .iter()
+                .chain(&state.on_error)
+                .chain(&state.defers)
+            {
+                heap.mark(*val);
+            }
         }
-        // TODO- add a bound to ENV so we can call a mark_roots?  I think we need this for the
-        // temporarily held doc_string for instance but also generally useful?
+        // ENV is not marked: what it holds must be Rooted.
         // stack_max is the top register in use (at rest it holds the last result), so include it.
         for i in 0..=self.stack_max {
             heap.mark(self.stack(i));
         }
+        // The registers above can still hold what a call left there, and be in use again when
+        // that call is resumed (or its caller): no stale handle may stay behind.
+        let unused = self.stack_max + 1..self.stack_high + 1;
+        if !unused.is_empty() {
+            self.stack_slice_mut()[unused].fill(Value::Undefined);
+        }
+        self.stack_high = self.stack_max;
         if let Some(this_fn) = self.this_fn {
             heap.mark(this_fn);
         }

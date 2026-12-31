@@ -4,6 +4,21 @@
 (load "test.slosh")
 (import test)
 
+; Calls that are too deep.
+(defn deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1)))))
+(assert-equal 1000 (deep 1000))
+(assert-equal :rt (car (get-error (deep 1000000))))
+(assert-equal 1000 (deep 1000))
+
+; The same through builtins, which use the native stack.
+(defn deep-map (n) (if (= n 0) "x" (str-map "a" (fn (c) (deep-map (- n 1))))))
+(assert-equal "x" (deep-map 50))
+(assert-equal :rt (car (get-error (deep-map 100000))))
+(defn deep-eval (n) (if (= n 0) 7 (eval (list 'deep-eval (- n 1)))))
+(assert-equal 7 (deep-eval 50))
+(assert-equal :rt (car (get-error (deep-eval 100000))))
+(assert-equal "x" (deep-map 50))
+
 ; Vector lengths.
 (assert-equal :rt (car (get-error (make-vec -1 0))))
 (assert-equal :rt (car (get-error (make-vec 100000000000000 0))))

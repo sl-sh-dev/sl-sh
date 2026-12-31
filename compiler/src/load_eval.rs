@@ -373,19 +373,7 @@ pub fn apply_callable(vm: &mut SloshVm, lambda: Value, args: &[Value]) -> VMResu
             let exp = vm.alloc_list_ro(args);
             eval_exp(vm, exp)
         }
-        Value::Builtin(i) => {
-            let b = vm.get_builtin(i);
-            (b)(vm, args)
-        }
-        Value::Lambda(h) => {
-            let l = vm.get_lambda(h);
-            vm.do_call(l, args, None)
-        }
-        Value::Closure(h) => {
-            let (l, caps) = vm.get_closure(h);
-            let caps = caps.to_vec();
-            vm.do_call(l, args, Some(&caps[..]))
-        }
+        Value::Builtin(_) | Value::Lambda(_) | Value::Closure(_) => vm.call_value(lambda, args),
         Value::Continuation(_handle) => {
             // It probably does not make sense to use apply with a continuation, it can only take
             // one argument so just call it with it's arg...  But if someone does it is still

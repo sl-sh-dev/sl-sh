@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
-use crate::{CallFrame, Chunk, Continuation, GVm, VMError, VMErrorObj, VMResult, Value};
+use crate::{CallFrame, Chunk, Continuation, GVm, VMError, VMResult, Value};
 
 impl<ENV> GVm<ENV> {
-    /// Setup the rest (&) arguments for a callable.
+    /// Setup the rest (&) arguments for a callable.  This allocates: the caller makes sure the
+    /// callable (and its captures) are kept.
     pub(crate) fn setup_rest(
         &mut self,
         chunk: &Arc<Chunk>,
@@ -102,41 +103,78 @@ impl<ENV> GVm<ENV> {
         frame
     }
 
+    /// Go back to the code that made the current call and return its chunk, or None if Rust made it.
+    /// The caller must do make_registers.
+    pub(super) fn pop_call_frame(&mut self) -> Option<Arc<Chunk>> {
+        self.lower_stack_max(self.stack_top);
+        let frame = self.call_frame()?;
+        let stack_top = frame.stack_top;
+        let ip_ptr = frame.ip;
+        let current_ip = frame.current_ip;
+        let this_fn = frame.this_fn;
+        let on_error = frame.on_error;
+        let chunk = frame.chunk.clone();
+        self.copy_frame_defers(); // Do this BEFORE we change stack_top...
+        self.stack_top = stack_top;
+        self.stack_max = stack_top + chunk.input_regs + chunk.extra_regs;
+        self.ip_ptr = ip_ptr;
+        self.current_ip_ptr = current_ip;
+        self.this_fn = this_fn;
+        self.on_error = on_error;
+        self.root_chunk(&chunk);
+        Some(chunk)
+    }
+
+    /// The constants of the chunk that runs must be roots.  Its lambda (this_fn) holds them, but a
+    /// chunk that is not a function has none: a continuation can go back to one that was executed
+    /// long ago.
+    pub(super) fn root_chunk(&mut self, chunk: &Arc<Chunk>) {
+        if self.this_fn.is_none()
+            && let Some(state) = self.nested.last_mut()
+        {
+            state.chunk = chunk.clone();
+        }
+    }
+
+    /// stack_max is what it was before the call was set up.
     fn finish_special_call(
         &mut self,
         chunk: Arc<Chunk>,
         tail_call: bool,
         first_reg: u16,
+        stack_max: usize,
         res: Value,
     ) -> Arc<Chunk> {
         let res_reg = self.stack_top + first_reg as usize;
-        if tail_call {
-            // Go to last call frame so SRET does not mess up the return of a builtin or other special call.
-            if let Some(frame) = self.call_frame() {
-                let stack_top = frame.stack_top;
-                let ip_ptr = frame.ip;
-                let current_ip = frame.current_ip;
-                let this_fn = frame.this_fn;
-                let on_error = frame.on_error;
-                let new_chunk = frame.chunk.clone();
-                self.copy_frame_defers(); // Do this BEFORE we change stack_top...
-                self.stack_top = stack_top;
-                self.stack_max = self.stack_top + new_chunk.input_regs + new_chunk.extra_regs;
-                self.ip_ptr = ip_ptr;
-                self.current_ip_ptr = current_ip;
-                self.this_fn = this_fn;
-                self.on_error = on_error;
-                *self.stack_mut(res_reg) = res;
-                new_chunk
-            } else {
-                *self.stack_mut(res_reg) = res;
-                chunk
-            }
+        // A tail call goes back to the last call frame so SRET does not mess up the return of a
+        // builtin or other special call.
+        let caller = if tail_call {
+            self.pop_call_frame()
         } else {
-            *self.stack_mut(res_reg) = res;
-            chunk
+            None
+        };
+        if caller.is_none() {
+            self.lower_stack_max(stack_max);
         }
+        *self.stack_mut(res_reg) = res;
+        caller.unwrap_or(chunk)
     }
+
+    /// Reserve the registers for a call to l, return what stack_max will be.
+    #[inline]
+    fn reserve_call(&mut self, l: &Chunk, first_reg: u16, tail_call: bool) -> VMResult<usize> {
+        let top = if tail_call {
+            self.stack_top
+        } else {
+            self.stack_top + first_reg as usize
+        };
+        let max = top + l.input_regs + l.extra_regs;
+        self.reserve_stack(max)?;
+        // Setting up the call allocates: count its registers in from the start.
+        self.stack_max = self.stack_max.max(max);
+        Ok(max)
+    }
+
     /// Main function to match and execute anything that is callable.
     pub fn make_call(
         &mut self,
@@ -147,6 +185,20 @@ impl<ENV> GVm<ENV> {
         tail_call: bool,
     ) -> Result<Arc<Chunk>, (VMError, Arc<Chunk>)> {
         let mut do_cont = false;
+        // Need to deref.
+        let mut lambda = lambda;
+        while let Value::Value(handle) = lambda {
+            lambda = self.get_value(handle);
+        }
+        // The arguments can be past the registers of the caller (call/cc and the error handler do
+        // that): count them in, so they stay alive and nothing a builtin calls overwrites them.
+        let stack_max = self.stack_max;
+        let args_max = self.stack_top + first_reg as usize + num_args as usize;
+        if args_max > stack_max {
+            self.reserve_stack(args_max)
+                .map_err(|e| (e, chunk.clone()))?;
+            self.stack_max = args_max;
+        }
         let result = match lambda {
             Value::Builtin(f_idx) => {
                 let last_reg = (first_reg + num_args + 1) as usize;
@@ -159,14 +211,9 @@ impl<ENV> GVm<ENV> {
                         // We should be OK making the frame here only when needed.  If a builtin
                         // calls bytecode it should be using do_call() which will restore state.
                         let frame = self.make_call_frame(chunk.clone(), lambda, false);
-                        let first_arg = self.stack_top + first_reg as usize + 1;
                         // Only the Rust error holds a Lisp error's object.
-                        let err_obj = match &e.obj {
-                            VMErrorObj::Object(obj) => Some(*obj),
-                            VMErrorObj::Message(_) => None,
-                        };
-                        let call_frame =
-                            self.new_call_frame(frame, first_arg, num_args as usize, err_obj);
+                        self.keep_held(&e);
+                        let call_frame = self.new_call_frame(frame);
                         mov_register!(self, first_reg as usize, call_frame);
                         self.stack_top += first_reg as usize;
                     }
@@ -174,26 +221,32 @@ impl<ENV> GVm<ENV> {
                 });
                 self.end_scope(scope);
                 let res = res?;
-                Ok(self.finish_special_call(chunk, tail_call, first_reg, res))
+                Ok(self.finish_special_call(chunk, tail_call, first_reg, stack_max, res))
             }
             Value::Lambda(handle) => {
                 let l = self.heap().get_lambda(handle);
                 check_num_args(&l, num_args).map_err(|e| (e, chunk.clone()))?;
+                let max = self
+                    .reserve_call(&l, first_reg, tail_call)
+                    .map_err(|e| (e, chunk.clone()))?;
                 if l.rest {
+                    // An error handler or a defer may only be held here.
+                    let scope = self.begin_scope();
+                    self.keep(lambda);
                     let (rest_reg, h) = self.setup_rest(&l, first_reg, num_args);
+                    self.end_scope(scope);
                     *self.stack_mut(self.stack_top + rest_reg) = h;
                 }
                 if !tail_call {
                     let frame = self.make_call_frame(chunk, lambda, true);
-                    let first_arg = self.stack_top + first_reg as usize + 1;
-                    let aframe = self.new_call_frame(frame, first_arg, num_args as usize, None);
+                    let aframe = self.new_call_frame(frame);
                     mov_register!(self, first_reg as usize, aframe);
                     self.stack_top += first_reg as usize;
                 }
-                self.stack_max = self.stack_top + l.input_regs + l.extra_regs;
+                // For a tail call: there are registers of the function this replaces above max.
+                self.lower_stack_max(max);
                 self.this_fn = Some(lambda);
                 self.ip_ptr = get_code!(l);
-                // XXX TODO- maybe test for stack overflow vs waiting for a panic.
                 self.clear_opts(&l, first_reg, num_args);
                 Ok(l)
             }
@@ -201,8 +254,14 @@ impl<ENV> GVm<ENV> {
                 let stack_top = self.stack_top;
                 let (l, _) = self.heap().get_closure(handle);
                 check_num_args(&l, num_args).map_err(|e| (e, chunk.clone()))?;
+                let max = self
+                    .reserve_call(&l, first_reg, tail_call)
+                    .map_err(|e| (e, chunk.clone()))?;
                 let cap_first = if l.rest {
+                    let scope = self.begin_scope();
+                    self.keep(lambda);
                     let (rest_reg, h) = self.setup_rest(&l, first_reg, num_args);
+                    self.end_scope(scope);
                     *self.stack_mut(self.stack_top + rest_reg) = h;
                     rest_reg + 1
                 } else {
@@ -220,14 +279,14 @@ impl<ENV> GVm<ENV> {
 
                 if !tail_call {
                     let frame = self.make_call_frame(chunk, lambda, true);
-                    let first_arg = self.stack_top + first_reg as usize + 1;
-                    let aframe = self.new_call_frame(frame, first_arg, num_args as usize, None);
+                    let aframe = self.new_call_frame(frame);
                     *self.stack_mut(stack_top + first_reg as usize) = aframe;
                     self.stack_top += first_reg as usize;
                 } else {
                     assert_eq!(first_reg, 0);
                 }
-                self.stack_max = self.stack_top + l.input_regs + l.extra_regs;
+                // For a tail call: there are registers of the function this replaces above max.
+                self.lower_stack_max(max);
                 self.this_fn = Some(lambda);
                 self.ip_ptr = get_code!(l);
                 self.clear_opts(&l, first_reg, num_args);
@@ -264,29 +323,19 @@ impl<ENV> GVm<ENV> {
                 let res = self
                     .call_map(handle, first_reg, num_args)
                     .map_err(|e| (e, chunk.clone()))?;
-                Ok(self.finish_special_call(chunk, tail_call, first_reg, res))
+                Ok(self.finish_special_call(chunk, tail_call, first_reg, stack_max, res))
             }
             Value::Vector(handle) => {
                 let res = self
                     .call_vector(handle, first_reg, num_args)
                     .map_err(|e| (e, chunk.clone()))?;
-                Ok(self.finish_special_call(chunk, tail_call, first_reg, res))
+                Ok(self.finish_special_call(chunk, tail_call, first_reg, stack_max, res))
             }
             Value::Pair(_) | Value::List(_, _) => {
                 let res = self
                     .call_list(lambda, first_reg, num_args)
                     .map_err(|e| (e, chunk.clone()))?;
-                Ok(self.finish_special_call(chunk, tail_call, first_reg, res))
-            }
-            Value::Value(handle) => {
-                // Need to deref.
-                self.make_call(
-                    self.get_value(handle),
-                    chunk,
-                    first_reg,
-                    num_args,
-                    tail_call,
-                )
+                Ok(self.finish_special_call(chunk, tail_call, first_reg, stack_max, res))
             }
             _ => Err((
                 VMError::new_vm(format!("CALL: Not a callable {lambda:?}.")),
@@ -305,11 +354,14 @@ impl<ENV> GVm<ENV> {
                     self.defers.resize(k.frame.defers.len(), Value::Undefined);
                     self.defers.copy_from_slice(&k.frame.defers[..]);
 
+                    self.stack_high = self.stack_high.max(k.stack.len());
                     self.stack_slice_mut()[..k.stack.len()].copy_from_slice(&k.stack[..]);
                     *self.stack_mut(k.arg_reg) = arg;
                     self.stack_top = k.frame.stack_top;
-                    self.stack_max =
+                    let stack_max =
                         self.stack_top + k.frame.chunk.input_regs + k.frame.chunk.extra_regs;
+                    self.stack_max = self.stack_max.max(stack_max);
+                    self.lower_stack_max(stack_max);
                     self.ip_ptr = k.frame.ip;
                     self.current_ip_ptr = k.frame.current_ip;
                     self.this_fn = k.frame.this_fn;
@@ -317,6 +369,7 @@ impl<ENV> GVm<ENV> {
                     let chunk = k.frame.chunk.clone();
                     // Put the heap back, if this doesn't happen will panic on next access attempt.
                     self.heap = Some(heap);
+                    self.root_chunk(&chunk);
                     Ok(chunk)
                 }
                 _ => panic!("Must be a continuation!"),
@@ -346,10 +399,8 @@ impl<ENV> GVm<ENV> {
             }
         }
         // Clear extra regs so things like closures or globals don't get changed by mistake.
-        if l.extra_regs > 0 {
-            for r in l.input_regs..=l.input_regs + l.extra_regs {
-                mov_register!(self, first_reg as usize + r, Value::Undefined);
-            }
+        for r in l.input_regs.max(1)..=l.input_regs + l.extra_regs {
+            mov_register!(self, first_reg as usize + r, Value::Undefined);
         }
     }
 }

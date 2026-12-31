@@ -1,8 +1,7 @@
 use crate::opcodes::*;
 use crate::vm_hashmap::{VMHashMap, ValHash};
 use crate::{
-    CallFrame, Chunk, Continuation, Error, GVm, STACK_CAP, VMError, VMErrorObj, VMResult, Value,
-    from_i56,
+    CallFrame, Chunk, Continuation, Error, GVm, VMError, VMErrorObj, VMResult, Value, from_i56,
 };
 use std::marker::PhantomData;
 use std::num::TryFromIntError;
@@ -454,19 +453,9 @@ impl<ENV> GVm<ENV> {
         if !skip_init {
             self.ip_ptr = get_code!(chunk);
             // Clean up the working regs we are about to use.
-            if chunk.extra_regs > 0 {
-                let regs = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        self.stack.add(self.stack_top),
-                        STACK_CAP - self.stack_top,
-                    )
-                };
-                for reg in regs
-                    .iter_mut()
-                    .skip(chunk.input_regs)
-                    .take(chunk.extra_regs + 1)
-                {
-                    *reg = Value::Undefined;
+            if chunk.extra_regs > 0 || chunk.input_regs > 0 {
+                for r in chunk.input_regs..=chunk.input_regs + chunk.extra_regs {
+                    mov_register!(self, r, Value::Undefined);
                 }
             }
         }
@@ -489,25 +478,9 @@ impl<ENV> GVm<ENV> {
                         chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
                         self.make_registers();
                     } else {
-                        // Clear used regs to make sure no closures or globals get overwritten later.
-                        for r in self.stack_top + 1..=self.stack_max {
-                            *self.stack_mut(r) = Value::Undefined;
-                        }
-                        if let Some(frame) = self.call_frame() {
-                            let stack_top = frame.stack_top;
-                            let ip_ptr = frame.ip;
-                            let current_ip = frame.current_ip;
-                            let this_fn = frame.this_fn;
-                            let on_error = frame.on_error;
-                            chunk = frame.chunk.clone();
-                            self.copy_frame_defers(); // Do this BEFORE we change stack_top...
-                            self.stack_top = stack_top;
+                        if let Some(caller) = self.pop_call_frame() {
+                            chunk = caller;
                             self.make_registers();
-                            self.stack_max = self.stack_top + chunk.input_regs + chunk.extra_regs;
-                            self.ip_ptr = ip_ptr;
-                            self.current_ip_ptr = current_ip;
-                            self.this_fn = this_fn;
-                            self.on_error = on_error;
                         } else {
                             return Ok(());
                         }
@@ -523,25 +496,9 @@ impl<ENV> GVm<ENV> {
                         let src = decode1!(self.ip_ptr, wide);
                         let val = self.register(src as usize);
                         let old_top = self.stack_top;
-                        // Clear used regs to make sure no closures or globals get overwritten later.
-                        for r in self.stack_top + 1..=self.stack_max {
-                            *self.stack_mut(r) = Value::Undefined;
-                        }
-                        if let Some(frame) = self.call_frame() {
-                            let stack_top = frame.stack_top;
-                            let ip_ptr = frame.ip;
-                            let current_ip = frame.current_ip;
-                            let this_fn = frame.this_fn;
-                            let on_error = frame.on_error;
-                            chunk = frame.chunk.clone();
-                            self.copy_frame_defers(); // Do this BEFORE we change stack_top...
-                            self.stack_top = stack_top;
+                        if let Some(caller) = self.pop_call_frame() {
+                            chunk = caller;
                             self.make_registers();
-                            self.stack_max = self.stack_top + chunk.input_regs + chunk.extra_regs;
-                            self.ip_ptr = ip_ptr;
-                            self.current_ip_ptr = current_ip;
-                            self.this_fn = this_fn;
-                            self.on_error = on_error;
                         } else {
                             *self.stack_mut(old_top) = val;
                             return Ok(());

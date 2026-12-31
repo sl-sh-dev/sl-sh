@@ -3,7 +3,7 @@ use bridge_adapters::add_builtin;
 use bridge_macros::sl_sh_fn;
 use bridge_types::{LooseFloat, LooseInt, LooseString, SloshChar};
 use slvm::float::F56;
-use slvm::{Handle, VMError, VMResult, Value};
+use slvm::{VMError, VMResult, Value};
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -164,17 +164,10 @@ fn str_map_inner(vm: &mut SloshVm, func: Value, string: Value) -> VMResult<Strin
         vm.end_scope(scope);
         let param = vm.alloc_char(ch);
         let val = match func {
-            Value::Lambda(handle) => {
-                let func = vm.get_lambda(handle);
-                // THIS IS HOW LAMBDAS ARE CALLED FROM THE RUST SIDE.
-                vm.do_call(func, &[param], None)
+            // THIS IS HOW LAMBDAS ARE CALLED FROM THE RUST SIDE.
+            Value::Lambda(_) | Value::Closure(_) | Value::Builtin(_) => {
+                vm.call_value(func, &[param])
             }
-            Value::Closure(handle) => {
-                let (func, caps) = vm.get_closure(handle);
-                let caps: Vec<Handle> = caps.to_vec();
-                vm.do_call(func, &[param], Some(&caps[..]))
-            }
-            Value::Builtin(idx) => vm.get_builtin(idx)(vm, &[param]),
             _ => Err(VMError::new_vm(
                 "str-map: second arg must be callable".to_string(),
             )),
