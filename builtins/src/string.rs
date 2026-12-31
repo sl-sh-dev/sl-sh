@@ -96,27 +96,16 @@ fn str_push(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     let mut i = registers.iter();
     if let Some(buffer) = i.next() {
         if let Value::String(handle) = *buffer {
-            // Need to break the lifetime away from vm else we can not do anything else the with vm...
-            // We need to make sure GC does not happen (avoid any chance of removing the underlying
-            // object) even though this handle should be safe since we are here.
-            // Also, can NOT call get_string or get_string_mut on this handle while holding this
-            // reference without UB (need to make sure this is the only reference to this string in existence)..
-            let buffer = unsafe { &mut *(vm.get_string_mut(handle)? as *mut String) };
+            let mut text = String::new();
             for next in i {
-                match next {
-                    Value::String(h) => {
-                        if *h == handle {
-                            // Not only does this not make sense it will be UB to have two references to this string.
-                            return Err(VMError::new_value(
-                                "str-push!: can not push a string onto itself!".to_string(),
-                            ));
-                        } else {
-                            buffer.push_str(vm.get_string(*h));
-                        }
-                    }
-                    _ => buffer.push_str(&next.pretty_value(vm)),
+                if *next == *buffer {
+                    return Err(VMError::new_value(
+                        "str-push!: can not push a string onto itself!".to_string(),
+                    ));
                 }
+                text.push_str(&next.pretty_value(vm));
             }
+            vm.get_string_mut(handle)?.push_str(&text);
             Ok(Value::String(handle))
         } else {
             Err(VMError::new_vm(format!(

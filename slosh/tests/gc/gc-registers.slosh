@@ -66,3 +66,11 @@
 (assert-equal '(1 2 "abc") (car (get results 0)))
 (assert-equal 1 (car (cdr (get results 1))))
 (assert-equal '(9 "x") (car (cdr (cdr (get results 1)))))
+
+; str-push! of a value that holds the string itself: it read the string while it held a
+; reference to change it.
+(let (s (str "a" "b"))
+  (str-push! s [s 1])
+  (assert-equal "ab[\"ab\" 1]" s)
+  (assert-equal :rt (car (get-error (str-push! s "x" s))))
+  (assert-equal "ab[\"ab\" 1]" s))

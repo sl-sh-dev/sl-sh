@@ -552,6 +552,14 @@ pub(crate) fn compile_get(
     Ok(())
 }
 
+/// The items of a form.  Only the form holds them and a macro in it can change the form, so they are
+/// kept.
+fn kept_items(env: &mut SloshVm, form: Value) -> Vec<Value> {
+    let items: Vec<Value> = form.iter(env).collect();
+    env.keep_all(&items);
+    items
+}
+
 fn compile_list(
     env: &mut SloshVm,
     state: &mut CompileState,
@@ -591,24 +599,10 @@ fn compile_list(
         Value::Pair(_) | Value::List(_, _) => {
             let (ncar, ncdr) = car.get_pair(env).expect("Pair/List not a Pair or List?");
             env.keep(ncar);
-            env.keep(ncdr);
             // What this returns is called: it is not the tail.
             let tail = std::mem::replace(&mut state.tail, false);
-            if let Value::List(h, idx) = ncdr {
-                // This unsafe should be fine (it breaks the lifetime away from env) since the
-                // vector that backs a list is read only.
-                // Do this to avoid a useless allocation in the common case (see the code below).
-                let ncdr = unsafe {
-                    (&env.get_vector(h)[idx as usize..] as *const [Value])
-                        .as_ref()
-                        .unwrap()
-                };
-                compile_list(env, state, ncar, ncdr, result)?;
-            } else {
-                let ncdr: Vec<Value> = ncdr.iter(env).collect();
-                env.keep_all(&ncdr);
-                compile_list(env, state, ncar, &ncdr[..], result)?;
-            }
+            let ncdr = kept_items(env, ncdr);
+            compile_list(env, state, ncar, &ncdr, result)?;
             state.tail = tail;
             compile_call_reg(env, state, result as u16, cdr, result)?
         }
@@ -667,24 +661,9 @@ pub fn compile(
         Value::Pair(_) | Value::List(_, _) => {
             let (car, cdr) = exp.get_pair(env).expect("Pair/List not a Pair or List?");
             env.set_line_val(state, exp);
-            // Only the form holds its parts, and a macro in it can change the form.
             env.keep(car);
-            env.keep(cdr);
-            if let Value::List(h, idx) = cdr {
-                // This unsafe should be fine (it breaks the lifetime away from env) since the
-                // vector that backs a list is read only.
-                // Do this to avoid a useless allocation in the common case (see the code below).
-                let cdr = unsafe {
-                    (&env.get_vector(h)[idx as usize..] as *const [Value])
-                        .as_ref()
-                        .unwrap()
-                };
-                compile_list(env, state, car, cdr, result)?;
-            } else {
-                let cdr: Vec<Value> = cdr.iter(env).collect();
-                env.keep_all(&cdr);
-                compile_list(env, state, car, &cdr[..], result)?;
-            }
+            let cdr = kept_items(env, cdr);
+            compile_list(env, state, car, &cdr, result)?;
         }
         Value::Symbol(i) => {
             if let Some(idx) = state.get_symbol(i) {
