@@ -1110,10 +1110,8 @@ impl<ENV> GVm<ENV> {
                     }
                 }
                 LIST => {
-                    self.pause_gc();
-                    let r = self.list(wide).map_err(|e| (e, chunk.clone()));
-                    self.unpause_gc();
-                    r?
+                    // Each pair is in the next one, and an allocation marks what it will hold.
+                    self.list(wide).map_err(|e| (e, chunk.clone()))?
                 }
                 APND => {
                     self.pause_gc();

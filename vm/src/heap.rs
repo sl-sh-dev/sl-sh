@@ -209,12 +209,17 @@ impl Heap {
         self.objects.set_grow_factor(grow_factor);
     }
 
-    fn alloc<MarkFunc>(&mut self, obj: Object, flags: u8, mark_roots: MarkFunc) -> Handle
+    // Every alloc below also marks what the new object holds: its contents may live only in Rust.
+    fn alloc<MarkFunc>(&mut self, obj: Object, flags: u8, mut mark_roots: MarkFunc) -> Handle
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
         if self.should_collect(self.objects.live_objects(), self.objects.capacity()) {
-            self.collect(mark_roots);
+            self.collect(|heap| {
+                mark_roots(heap)?;
+                heap.trace_object(&obj);
+                Ok(())
+            });
         }
         Handle::new32(self.objects.alloc(obj, flags))
     }
@@ -224,13 +229,18 @@ impl Heap {
         car: Value,
         cdr: Value,
         mutable: MutState,
-        mark_roots: MarkFunc,
+        mut mark_roots: MarkFunc,
     ) -> Value
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
         if self.should_collect(self.pairs.live_objects(), self.pairs.capacity()) {
-            self.collect(mark_roots);
+            self.collect(|heap| {
+                mark_roots(heap)?;
+                heap.mark(car);
+                heap.mark(cdr);
+                Ok(())
+            });
         }
         Value::Pair(self.pairs.alloc((car, cdr), mutable.flag()).into())
     }
@@ -303,7 +313,11 @@ impl Heap {
         Value::Closure(self.alloc(Object::Closure(Arc::new((l, v))), 0, mark_roots))
     }
 
-    pub fn alloc_continuation<MarkFunc>(&mut self, k: Continuation, mark_roots: MarkFunc) -> Value
+    pub fn alloc_continuation<MarkFunc>(
+        &mut self,
+        k: Continuation,
+        mut mark_roots: MarkFunc,
+    ) -> Value
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
@@ -311,17 +325,28 @@ impl Heap {
             self.continuations.live_objects(),
             self.continuations.capacity(),
         ) {
-            self.collect(mark_roots);
+            self.collect(|heap| {
+                mark_roots(heap)?;
+                heap.mark_call_frame(&k.frame);
+                for val in &k.stack {
+                    heap.mark(*val);
+                }
+                Ok(())
+            });
         }
         Value::Continuation(Handle::new32(self.continuations.alloc(k, 0)))
     }
 
-    pub fn alloc_callframe<MarkFunc>(&mut self, frame: CallFrame, mark_roots: MarkFunc) -> Value
+    pub fn alloc_callframe<MarkFunc>(&mut self, frame: CallFrame, mut mark_roots: MarkFunc) -> Value
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
         if self.should_collect(self.callframes.live_objects(), self.callframes.capacity()) {
-            self.collect(mark_roots);
+            self.collect(|heap| {
+                mark_roots(heap)?;
+                heap.mark_call_frame(&frame);
+                Ok(())
+            });
         }
         Value::CallFrame(Handle::new32(self.callframes.alloc(frame, 0)))
     }
@@ -330,13 +355,17 @@ impl Heap {
         &mut self,
         val: Value,
         mutable: MutState,
-        mark_roots: MarkFunc,
+        mut mark_roots: MarkFunc,
     ) -> Value
     where
         MarkFunc: FnMut(&mut Heap) -> VMResult<()>,
     {
         if self.should_collect(self.values.live_objects(), self.values.capacity()) {
-            self.collect(mark_roots);
+            self.collect(|heap| {
+                mark_roots(heap)?;
+                heap.mark(val);
+                Ok(())
+            });
         }
         Value::Value(self.values.alloc(val, mutable.flag()).into())
     }
@@ -972,14 +1001,95 @@ mod tests {
     }
 
     #[test]
-    fn test_new_error_keeps_its_data() {
-        let mut heap = Heap::default();
-        let no_roots = |_heap: &mut Heap| -> VMResult<()> { Ok(()) };
-        let data = heap.alloc_string("data".into(), MutState::Mutable, no_roots);
-        heap.set_stress(true);
-        let keyword = crate::Interner::with_capacity(8).intern("key");
-        heap.alloc_error(Error { keyword, data }, MutState::Mutable, no_roots);
-        assert!(heap.is_live(data));
+    fn test_new_objects_keep_their_contents() {
+        // Allocate each kind of object, collecting every time, with its contents held by nothing
+        // but the call.
+        type Alloc = fn(&mut Heap, Value) -> Value;
+        fn no_roots(_heap: &mut Heap) -> VMResult<()> {
+            Ok(())
+        }
+        fn chunk(constant: Value) -> Arc<Chunk> {
+            let mut chunk = Chunk::new("no_file", 1);
+            chunk.add_constant(constant);
+            Arc::new(chunk)
+        }
+        fn frame(data: Value, set: fn(&mut CallFrame, Value)) -> CallFrame {
+            let mut frame = CallFrame {
+                id: 0,
+                chunk: chunk(Value::Nil),
+                ip: std::ptr::null(),
+                current_ip: std::ptr::null(),
+                stack_top: 0,
+                this_fn: None,
+                defers: vec![],
+                on_error: None,
+                called: Value::Undefined,
+            };
+            set(&mut frame, data);
+            frame
+        }
+        fn continuation(heap: &mut Heap, frame: CallFrame, stack: Vec<Value>) -> Value {
+            let k = Continuation {
+                frame,
+                arg_reg: 0,
+                stack,
+            };
+            heap.alloc_continuation(k, no_roots)
+        }
+        const MUT: MutState = MutState::Mutable;
+        let kinds: &[(&str, Alloc)] = &[
+            ("car", |h, v| h.alloc_pair(v, Value::Nil, MUT, no_roots)),
+            ("cdr", |h, v| h.alloc_pair(Value::Nil, v, MUT, no_roots)),
+            ("vector", |h, v| h.alloc_vector(vec![v], MUT, no_roots)),
+            ("map value", |h, v| {
+                let mut map = VMHashMap::new();
+                map.insert(&crate::Vm::new(), 1.into(), v);
+                h.alloc_map(map, MUT, no_roots)
+            }),
+            ("lambda", |h, v| h.alloc_lambda(chunk(v), no_roots)),
+            ("closure constant", |h, v| {
+                h.alloc_closure(chunk(v), vec![], no_roots)
+            }),
+            ("closure capture", |h, v| {
+                let Value::Value(capture) = h.alloc_value(v, MUT, no_roots) else {
+                    panic!()
+                };
+                h.alloc_closure(chunk(Value::Nil), vec![capture], no_roots)
+            }),
+            ("value", |h, v| h.alloc_value(v, MUT, no_roots)),
+            ("error", |h, data| {
+                let keyword = crate::Interner::with_capacity(8).intern("key");
+                h.alloc_error(Error { keyword, data }, MUT, no_roots)
+            }),
+            ("frame chunk", |h, v| {
+                h.alloc_callframe(frame(v, |f, v| f.chunk = chunk(v)), no_roots)
+            }),
+            ("frame function", |h, v| {
+                h.alloc_callframe(frame(v, |f, v| f.this_fn = Some(v)), no_roots)
+            }),
+            ("frame defer", |h, v| {
+                h.alloc_callframe(frame(v, |f, v| f.defers.push(v)), no_roots)
+            }),
+            ("frame on_error", |h, v| {
+                h.alloc_callframe(frame(v, |f, v| f.on_error = Some(v)), no_roots)
+            }),
+            ("frame called", |h, v| {
+                h.alloc_callframe(frame(v, |f, v| f.called = v), no_roots)
+            }),
+            ("continuation frame", |h, v| {
+                continuation(h, frame(v, |f, v| f.called = v), vec![])
+            }),
+            ("continuation stack", |h, v| {
+                continuation(h, frame(v, |_, _| {}), vec![v])
+            }),
+        ];
+        for (kind, alloc) in kinds {
+            let mut heap = Heap::default();
+            heap.set_stress(true);
+            let data = heap.alloc_string("data".into(), MUT, no_roots);
+            alloc(&mut heap, data);
+            assert!(heap.is_live(data), "{kind}: its contents were swept");
+        }
     }
 
     #[test]

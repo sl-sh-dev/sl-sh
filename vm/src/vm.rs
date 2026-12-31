@@ -992,6 +992,18 @@ mod tests {
     }
 
     #[test]
+    fn test_new_map_keeps_its_keys() {
+        // The other contents are in heap.rs (hashing a key takes a VM).
+        let mut vm = Vm::new();
+        vm.set_gc_stress(true);
+        let key = vm.alloc_string("key".into());
+        let mut map = crate::vm_hashmap::VMHashMap::new();
+        map.insert(&vm, key, Value::Nil);
+        vm.alloc_map(map);
+        assert!(vm.heap().is_live(key));
+    }
+
+    #[test]
     fn test_do_call_clears_stale_registers() -> VMResult<()> {
         let mut vm = Vm::new();
         // What an earlier, deeper call left above the live registers.

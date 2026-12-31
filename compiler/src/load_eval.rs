@@ -363,16 +363,10 @@ fn eval(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
 
 fn quote_list(vm: &mut SloshVm, exp: Value) -> Value {
     if matches!(exp, Value::List(_, _) | Value::Pair(_)) {
-        // The intermediate pair lives only in this Rust local between the
-        // two allocs; a collect during the second alloc would sweep it,
-        // leaving the outer pair with a dead cdr.  Pause is a counter, so
-        // this nests safely inside apply_callable's window.
-        vm.pause_gc();
+        // An allocation keeps what it is given: exp, then the inner pair.
         let cdr = vm.alloc_pair_ro(exp, Value::Nil);
         let q_i = vm.specials().quote;
-        let res = vm.alloc_pair_ro(Value::Symbol(q_i), cdr);
-        vm.unpause_gc();
-        res
+        vm.alloc_pair_ro(Value::Symbol(q_i), cdr)
     } else {
         exp
     }
