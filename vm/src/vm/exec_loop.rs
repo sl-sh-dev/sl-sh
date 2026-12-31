@@ -9,6 +9,20 @@ use std::num::TryFromIntError;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Make room for a vector of len elements, a len from Lisp must not abort the process.
+fn reserve(v: &mut Vec<Value>, len: i64) -> VMResult<()> {
+    let bad_len = || VMError::new_vm(format!("Invalid vector length, {len}."));
+    let len = usize::try_from(len).map_err(|_| bad_len())?;
+    v.try_reserve(len.saturating_sub(v.len()))
+        .map_err(|_| bad_len())
+}
+
+fn resize(v: &mut Vec<Value>, len: i64, val: Value) -> VMResult<()> {
+    reserve(v, len)?;
+    v.resize(len as usize, val);
+    Ok(())
+}
+
 impl<ENV> GVm<ENV> {
     #[inline]
     fn map_destructure(
@@ -257,7 +271,7 @@ impl<ENV> GVm<ENV> {
                 if let Some(slot) = v.get_mut(idx as usize) {
                     *slot = src;
                 } else {
-                    v.resize(idx as usize + 1, Value::Nil);
+                    resize(v, idx.saturating_add(1), Value::Nil)?;
                     if let Some(slot) = v.get_mut(idx as usize) {
                         *slot = src;
                     } else {
@@ -1167,7 +1181,9 @@ impl<ENV> GVm<ENV> {
                         .register(op as usize)
                         .get_int(self)
                         .map_err(|e| (e, chunk.clone()))?;
-                    let val = self.new_vector(Vec::with_capacity(len as usize));
+                    let mut v = Vec::new();
+                    reserve(&mut v, len).map_err(|e| (e, chunk.clone()))?;
+                    let val = self.new_vector(v);
                     set_register!(self, dest as usize, val);
                 }
                 VECELS => {
@@ -1181,7 +1197,7 @@ impl<ENV> GVm<ENV> {
                             .heap_mut()
                             .get_vector_mut(h)
                             .map_err(|e| (e, chunk.clone()))?;
-                        v.resize(len as usize, Value::Undefined);
+                        resize(v, len, Value::Undefined).map_err(|e| (e, chunk.clone()))?;
                     }
                 }
                 VECPSH => {
@@ -1219,10 +1235,8 @@ impl<ENV> GVm<ENV> {
                         .get_int(self)
                         .map_err(|e| (e, chunk.clone()))?;
                     let dfn = self.register(dfn as usize);
-                    let mut v = Vec::with_capacity(len as usize);
-                    for _ in 0..len {
-                        v.push(dfn);
-                    }
+                    let mut v = Vec::new();
+                    resize(&mut v, len, dfn).map_err(|e| (e, chunk.clone()))?;
                     let val = self.new_vector(v);
                     set_register!(self, dest as usize, val);
                 }

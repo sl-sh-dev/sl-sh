@@ -4,6 +4,14 @@
 (load "test.slosh")
 (import test)
 
+; Vector lengths.
+(assert-equal :rt (car (get-error (make-vec -1 0))))
+(assert-equal :rt (car (get-error (make-vec 100000000000000 0))))
+(def v (vec 1))
+(assert-equal :rt (car (get-error (set! (get v 100000000000000) 1))))
+(set! (get v 3) 1)
+(assert-equal [1 nil nil 1] v)
+
 ; A rest argument after optional ones, with none of them given.
 (defn oa (% a & r) (list a r))
 (assert-equal '(nil nil) (oa))
