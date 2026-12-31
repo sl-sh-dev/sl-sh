@@ -489,23 +489,31 @@ fn compile_load(env: &mut SloshVm, state: &CompileState, exp: Value) -> VMResult
     // input_regs): the wrapper's return then found no frame, and the exec
     // loop returned Ok(()) - ending the enclosing chunk and silently dropping
     // the rest of the form ((do (load q) (prn "after")) printed nothing).
-    crate::load_eval::load(env, &mut load_state, name, 1)?;
+    //
     // The wrapper returns like a fn body does: SRET writes the result into
     // the callframe slot, which is what lets the caller's own terminator see
     // no frame and end the chunk.  A plain RET left the frame in place and
     // the enclosing chunk's terminator read it back, looping forever.
-    if load_state.chunk.code.is_empty() {
-        // A script with no forms: keep the result defined.
-        load_state.chunk.encode1(REGN, 1, env.own_line())?;
-    }
-    load_state.chunk.encode1(SRET, 1, env.own_line())?;
+    //
+    // The fallible part runs in a closure so the line number below is restored
+    // on every path: a `?` would otherwise leave it at 1 and mislabel
+    // diagnostics for the rest of the session.
+    let compiled = (|env: &mut SloshVm, load_state: &mut CompileState| -> VMResult<()> {
+        crate::load_eval::load(env, load_state, name, 1)?;
+        if load_state.chunk.code.is_empty() {
+            // A script with no forms: keep the result defined.
+            load_state.chunk.encode1(REGN, 1, env.own_line())?;
+        }
+        load_state.chunk.encode1(SRET, 1, env.own_line())
+    })(env, &mut load_state);
+    env.set_line_num(old_line_num);
+    compiled?;
     load_state.chunk.input_regs = 1;
     load_state.chunk.extra_regs = load_state.max_regs.saturating_sub(1);
     // The allocation must not sweep the lambdas the new one is about to hold.
     env.pause_gc();
     let load = env.alloc_lambda(Arc::new(load_state.chunk));
     env.unpause_gc();
-    env.set_line_num(old_line_num);
     Ok(load)
 }
 
