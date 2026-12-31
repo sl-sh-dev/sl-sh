@@ -776,18 +776,26 @@ impl Heap {
         // reached through trace() in the loop.  Without this, a value only
         // reachable through a property (set-prop on a live object) is swept
         // while the object itself lives.
-        let live_props = self.props.take().expect("missing heap props");
-        for (key, vals) in &live_props {
-            if self.is_live(*key) {
-                for v in vals.values() {
-                    self.mark_trace(*v);
+        // Repeat until nothing new is marked: a list tail is a key of its own (List(h, n)), so
+        // trace(List(h, 0)) does not see its properties.
+        loop {
+            let before = self.live_objects() + self.ios.live_objects();
+            let live_props = self.props.take().expect("missing heap props");
+            for (key, vals) in &live_props {
+                if self.is_live(*key) {
+                    for v in vals.values() {
+                        self.mark_trace(*v);
+                    }
                 }
             }
-        }
-        self.props = Some(live_props);
-        while let Some(val) = self.greys.pop() {
-            if !self.is_traced_and_set(val) {
-                self.trace(val);
+            self.props = Some(live_props);
+            while let Some(val) = self.greys.pop() {
+                if !self.is_traced_and_set(val) {
+                    self.trace(val);
+                }
+            }
+            if self.live_objects() + self.ios.live_objects() == before {
+                break;
             }
         }
         // Sweep out collected properties.
