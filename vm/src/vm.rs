@@ -458,6 +458,10 @@ impl<ENV> GVm<ENV> {
             let r = self.stack_top + 1..self.stack_top + 1 + params.len();
             self.stack_slice_mut()[r].copy_from_slice(params);
         }
+        // setup_rest can collect: the registers above params must not hold stale values.
+        for i in self.stack_top + 1 + params.len()..=self.stack_max {
+            *self.stack_mut(i) = Value::Undefined;
+        }
         self.make_registers();
         if chunk.rest {
             let (rest_reg, h) = self.setup_rest(&chunk, 0, params.len() as u16);
@@ -984,6 +988,27 @@ mod tests {
         let result = vm.stack(7).get_int(&vm)?;
         assert!(result == 10);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_do_call_clears_stale_registers() -> VMResult<()> {
+        let mut vm = Vm::new();
+        // What an earlier, deeper call left above the live registers.
+        for i in 2..10 {
+            *vm.stack_mut(i) = vm.alloc_string("stale".into());
+        }
+        vm.collect_and_live_objects()?;
+        vm.set_gc_stress(true);
+        let mut chunk = Chunk::new("no_file", 1);
+        chunk.encode1(SRET, 1, Some(1))?;
+        chunk.args = 1;
+        chunk.rest = true;
+        chunk.input_regs = 2;
+        chunk.extra_regs = 6;
+        // The rest list is allocated while the call is set up.
+        let res = vm.do_call(Arc::new(chunk), &[1.into(), 2.into()], None)?;
+        assert_eq!(res.iter(&vm).count(), 2);
         Ok(())
     }
 
