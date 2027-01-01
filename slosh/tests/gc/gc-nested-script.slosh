@@ -1,0 +1,28 @@
+#!/usr/bin/env slosh
+; Regression: a nested script (run-script) whose chunk shares a constant with
+; the driver's chunk - a macro embedding a global's value, so both chunks
+; carry the same list object.  The nested run's chunk window unstuck the
+; shared constant at its end, dropping the driver's protection; the churn
+; then swept it and (m) read a reused slot ((59975) instead of (41 42)).
+; Each running chunk is now a root of its own, however many share a constant.
+
+(load "test.slosh")
+(import test)
+
+; A unique scratch dir per run: concurrent test runs must not collide.
+(def dir (get-temp "/tmp" "sl-gc-r6"))
+; The reader drops one backslash level: '%s\\n' reaches printf as '%s\n'.
+(sh (str "printf '%s\\n' '(prn (car (m)))' > " dir "/h5b.slosh"))
+
+(defn churn (n) (if (> n 0) (do (cons 1 2) (churn (- n 1))) nil))
+(def L (cons 41 (cons 42 nil)))
+(defmacro m () (cons 'quote (cons L nil)))
+(do (run-script (str dir "/h5b.slosh"))
+    (set! L nil)
+    (def i 0)
+    (def z nil)
+    (while (< i 60000) (do (set! z (cons i nil)) (set! i (+ i 1))))
+    (assert-equal 41 (car (m)))
+    (assert-equal 42 (car (cdr (m)))))
+
+(sh (str "rm -rf " dir))

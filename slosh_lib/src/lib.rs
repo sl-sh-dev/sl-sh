@@ -8,7 +8,6 @@ use std::fmt::Debug;
 use std::fs;
 use std::fs::{File, create_dir_all};
 use std::io::{BufRead, ErrorKind, Write};
-use std::ops::DerefMut;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,7 +52,7 @@ use shell::config::{ScriptMode, get_config};
 use shell::platform::{Platform, STDIN_FILENO, Sys};
 use sl_compiler::load_eval::{
     BUILTINS, COLORS_LISP_NAME, CORE_LISP_NAME, SLSHRC, SLSHRC_NAME, add_load_builtins,
-    load_internal,
+    apply_callable, load_internal,
 };
 use sl_compiler::pass1::pass1;
 use slvm::float::F56;
@@ -83,44 +82,31 @@ thread_local! {
 
 const PROMPT_FN: &str = "prompt";
 
+/// The text a prompt or line handler returned.
+fn result_text(env: &SloshVm, val: Value) -> String {
+    match val {
+        Value::StringConst(i) => env.get_interned(i).to_string(),
+        Value::String(h) => env.get_string(h).to_string(),
+        _ => val.display_value(env),
+    }
+}
+
 fn get_prompt(env: &mut SloshVm) -> String {
     let i_val = env.intern("__prompt");
-    if let Some(idx) = env.global_intern_slot(i_val) {
-        match env.get_global(idx) {
-            Value::Lambda(h) => {
-                let l = env.get_lambda(h);
-                match env.do_call(l, &[], None) {
-                    Ok(v) => match v {
-                        Value::StringConst(i) => env.get_interned(i).to_string(),
-                        Value::String(h) => env.get_string(h).to_string(),
-                        _ => v.display_value(env),
-                    },
-                    Err(e) => {
-                        eprintln!("Error getting prompt: {e}");
-                        "slosh> ".to_string()
-                    }
-                }
-            }
-            Value::Closure(h) => {
-                let (l, tcaps) = env.get_closure(h);
-                let caps = Vec::from(tcaps);
-                match env.do_call(l, &[], Some(&caps[..])) {
-                    Ok(v) => match v {
-                        Value::StringConst(i) => env.get_interned(i).to_string(),
-                        Value::String(h) => env.get_string(h).to_string(),
-                        _ => v.display_value(env),
-                    },
-                    Err(e) => {
-                        eprintln!("Error getting prompt: {e}");
-                        "slosh> ".to_string()
-                    }
-                }
-            }
-            _ => env.get_global(idx).display_value(env),
-        }
-    } else {
-        "slosh> ".to_string()
+    let Some(idx) = env.global_intern_slot(i_val) else {
+        return "slosh> ".to_string();
+    };
+    let prompt = env.get_global(idx);
+    if !matches!(prompt, Value::Lambda(_) | Value::Closure(_)) {
+        return prompt.display_value(env);
     }
+    env.with_scope(|env| match apply_callable(env, prompt, &[]) {
+        Ok(val) => result_text(env, val),
+        Err(e) => {
+            eprintln!("Error getting prompt: {e}");
+            "slosh> ".to_string()
+        }
+    })
 }
 
 /// Given a [`SloshVm`] and a String, usually the rc file for slosh, set
@@ -189,16 +175,34 @@ fn get_home_dir() -> Option<PathBuf> {
     }
 }
 
-pub fn load_test(env: &mut SloshVm) {
-    match load_internal(env, "test.slosh") {
-        Ok(_) => {}
-        Err(err) => eprintln!("ERROR: {err}"),
+/// Load one of the built in Lisp files, from Rust code that has no scope.  An error has its text
+/// only: nothing keeps an object for the caller.
+fn load_lisp(env: &mut SloshVm, name: &'static str) -> VMResult<()> {
+    env.with_scope(|env| match load_internal(env, name) {
+        Ok(_) => Ok(()),
+        Err(err) => Err(VMError::new(
+            err.key,
+            match err.obj {
+                slvm::VMErrorObj::Message(msg) => msg,
+                slvm::VMErrorObj::Object(val) => val.pretty_value(env),
+            },
+        )),
+    })
+}
+
+fn load_lisp_or_print(env: &mut SloshVm, name: &'static str) {
+    if let Err(err) = load_lisp(env, name) {
+        eprintln!("ERROR: {err}");
     }
+}
+
+pub fn load_test(env: &mut SloshVm) {
+    load_lisp_or_print(env, "test.slosh");
 }
 
 pub fn load_builtins_lisp(env: &mut SloshVm) -> VMResult<()> {
     for (name, _) in BUILTINS.iter() {
-        load_internal(env, name)?;
+        load_lisp(env, name)?;
     }
     Ok(())
 }
@@ -206,30 +210,23 @@ pub fn load_builtins_lisp(env: &mut SloshVm) -> VMResult<()> {
 pub fn load_builtins_lisp_less_sloshrc(env: &mut SloshVm) -> VMResult<()> {
     for (name, _) in BUILTINS.iter() {
         if SLSHRC_NAME != *name {
-            load_internal(env, name)?;
+            load_lisp(env, name)?;
         }
     }
     Ok(())
 }
 
 pub fn load_core(env: &mut SloshVm) {
-    match load_internal(env, CORE_LISP_NAME) {
-        Ok(_) => {}
-        Err(err) => eprintln!("ERROR: {err}"),
-    }
+    load_lisp_or_print(env, CORE_LISP_NAME);
 }
 
 pub fn load_color(env: &mut SloshVm) {
-    match load_internal(env, COLORS_LISP_NAME) {
-        Ok(_) => {}
-        Err(err) => eprintln!("ERROR: {err}"),
-    }
+    load_lisp_or_print(env, COLORS_LISP_NAME);
 }
 
 fn load_core_slosh() {
     ENV.with(|renv| {
-        let mut env = renv.borrow_mut();
-        load_core(&mut env)
+        load_core(&mut renv.borrow_mut());
     });
 }
 
@@ -241,8 +238,7 @@ fn load_sloshrc_inner() {
         return;
     }
     ENV.with(|renv| {
-        let mut env = renv.borrow_mut();
-        load_sloshrc(env.deref_mut(), None)
+        renv.borrow_mut().with_scope(|env| load_sloshrc(env, None));
     });
 }
 
@@ -326,57 +322,27 @@ pub(crate) fn share_file(name: &str) -> String {
 }
 
 fn get_color_closure() -> Option<ColorClosure> {
-    ENV.with(move |renv| -> Option<ColorClosure> {
+    ENV.with(|renv| {
         let mut env = renv.borrow_mut();
         let handler_interned = env.intern("__line_handler");
-        if let Some(idx) = env.global_intern_slot(handler_interned) {
-            match env.get_global(idx) {
-                Value::Lambda(h) => Some(Box::new(move |input: &str| -> String {
-                    ENV.with(|renv| {
-                        let mut env = renv.borrow_mut();
-                        let line_handler = env.get_lambda(h);
-                        let param = env.alloc_string(input.to_string());
-                        env.heap_sticky(param);
-                        let res = match env.do_call(line_handler, &[param], None) {
-                            Ok(v) => match v {
-                                Value::StringConst(i) => env.get_interned(i).to_string(),
-                                Value::String(h) => env.get_string(h).to_string(),
-                                _ => v.display_value(&env),
-                            },
-                            Err(e) => {
-                                format!("ERROR {e}")
-                            }
-                        };
-                        env.heap_unsticky(param);
-                        res
-                    })
-                })),
-                Value::Closure(h) => Some(Box::new(move |input: &str| -> String {
-                    ENV.with(|renv| {
-                        let mut env = renv.borrow_mut();
-                        let (line_handler, tcaps) = env.get_closure(h);
-                        let caps = Vec::from(tcaps);
-                        let param = env.alloc_string(input.to_string());
-                        env.heap_sticky(param);
-                        let res = match env.do_call(line_handler, &[param], Some(&caps[..])) {
-                            Ok(v) => match v {
-                                Value::StringConst(i) => env.get_interned(i).to_string(),
-                                Value::String(h) => env.get_string(h).to_string(),
-                                _ => v.display_value(&env),
-                            },
-                            Err(e) => {
-                                format!("ERROR {e}")
-                            }
-                        };
-                        env.heap_unsticky(param);
-                        res
-                    })
-                })),
-                _ => None,
-            }
-        } else {
-            None
+        let idx = env.global_intern_slot(handler_interned)?;
+        let handler = env.get_global(idx);
+        if !matches!(handler, Value::Lambda(_) | Value::Closure(_)) {
+            return None;
         }
+        // The line editor holds this closure while Lisp may redefine __line_handler.
+        let handler = env.root(handler);
+        Some(Box::new(move |input: &str| {
+            ENV.with(|renv| {
+                renv.borrow_mut().with_scope(|env| {
+                    let param = env.alloc_string(input.to_string());
+                    match apply_callable(env, handler.value(), &[param]) {
+                        Ok(val) => result_text(env, val),
+                        Err(e) => format!("ERROR {e}"),
+                    }
+                })
+            })
+        }) as ColorClosure)
     })
 }
 
@@ -488,8 +454,10 @@ pub fn set_environment(env: &mut SloshVm) {
 
 pub fn new_slosh_vm_with_builtins() -> SloshVm {
     let mut env = new_slosh_vm();
-    set_builtins(&mut env);
-    set_environment(&mut env);
+    env.with_scope(|env| {
+        set_builtins(env);
+        set_environment(env);
+    });
     env
 }
 
@@ -660,12 +628,11 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
         config.repl_on_stdin = !config.posix_first();
         SHELL_ENV.with(|jobs| shell::startup::init(&config, &mut jobs.borrow_mut()));
         ENV.with(|renv| {
-            let mut env = renv.borrow_mut();
-            env.pause_gc();
-            set_builtins(&mut env);
-            modify_vm(&mut env);
-            set_shell_builtins(&mut env);
-            env.unpause_gc();
+            renv.borrow_mut().with_scope(|env| {
+                set_builtins(env);
+                modify_vm(env);
+                set_shell_builtins(env);
+            });
         });
         let posix_first = config.posix_first();
         POSIX_FIRST.set(posix_first);
@@ -792,6 +759,7 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
             // No job control for scripts (as in sh): commands stay in slosh's process group.
             status = ENV.with(|renv| {
                 let mut env = renv.borrow_mut();
+                let scope = env.begin_scope();
                 let script = env.intern(&script);
                 add_global_value(&mut env, "*run-script*", Value::StringConst(script),
                                  r#"Usage: (prn *run-script*)
@@ -805,13 +773,15 @@ pub fn run_slosh(modify_vm: impl FnOnce(&mut SloshVm)) -> i32 {
                                  "#
                 );
                 let script = env.get_interned(script);
-                match load_internal(&mut env, script) {
+                let status = match load_internal(&mut env, script) {
                     Ok(_) => 0,
                     Err(err) => {
                         eprintln!("ERROR: {err}");
                         1
                     }
-                }
+                };
+                env.end_scope(scope);
+                status
             });
         }
         // The shell is exiting: its EXIT trap.
@@ -894,6 +864,8 @@ fn run_shell_tty() -> i32 {
             jobs.set_option(shell::options::Opt::Xtrace, false);
             on
         });
+        // Anything still kept here stays for the session: some Rust code needs a scope.
+        debug_assert_eq!(ENV.with(|env| env.borrow().kept_values()), 0);
         // POSIX first the prompt is $PS1 (sh's), else init.slosh's.
         let prompt = if posix_first {
             // ! in $PS1: the number of this command (history may drop a repeated line).
@@ -1052,10 +1024,11 @@ fn run_command(res: &str, last: bool) -> (i32, bool) {
         }
     });
     ENV.with(|env| {
-        let mut env = env.borrow_mut();
-        env.set_named_global("*last-status*", status.into());
-        let res = env.alloc_string(res.to_string());
-        env.set_named_global("*last-command*", res);
+        env.borrow_mut().with_scope(|env| {
+            env.set_named_global("*last-status*", status.into());
+            let res = env.alloc_string(res.to_string());
+            env.set_named_global("*last-command*", res);
+        });
     });
     (status, syntax_error)
 }
@@ -1565,6 +1538,9 @@ fn debug_if_interactive(env: &mut SloshVm) {
     let interactive = SHELL_ENV.with(|jobs| jobs.borrow().interactive());
     if interactive && Sys::is_tty(STDIN_FILENO) {
         debug(env);
+    } else {
+        // The error left the VM as it was, for the debugger.
+        env.reset();
     }
 }
 
@@ -1572,21 +1548,33 @@ fn debug_if_interactive(env: &mut SloshVm) {
 /// stderr; returns false if there was one.  A form that fails to compile stops the rest, one
 /// that fails while running does not.
 fn exec_expression(res: String, env: &mut SloshVm) -> bool {
+    env.with_scope(|env| exec_expression_inner(res, env))
+}
+
+fn exec_expression_inner(res: String, env: &mut SloshVm) -> bool {
     let exps = read_expression_to_list(res, env);
     match exps {
         Ok(exps) => {
             let mut ok = true;
-            for exp in exps {
+            // A scope for each form.  The forms themselves are held by the one around it.
+            let scope = env.begin_scope();
+            for exp in &exps {
+                env.end_scope(scope);
+                let exp = *exp;
                 let line_num = env.line_num();
                 let mut state = CompileState::new_state(PROMPT_FN, line_num, None);
-                if let Err(e) = pass1(env, &mut state, exp) {
+                let p1 = pass1(env, &mut state, exp);
+                if let Err(e) = p1 {
                     eprintln!("Compile error (pass1), line {}: {}", env.line_num(), e);
-                    return false;
+                    ok = false;
+                    break;
                 }
-                if let Err(e) = compile(env, &mut state, exp, 0) {
+                let comp = compile(env, &mut state, exp, 0);
+                if let Err(e) = comp {
                     if e.key == "compile" || e.key == "read" {
                         eprintln!("Compile error, line {}: {}", env.line_num(), e);
-                        return false;
+                        ok = false;
+                        break;
                     } else {
                         eprintln!("Comp Time ERROR: {}", e.display(env));
                         if let Some(err_frame) = env.err_frame() {
@@ -1599,7 +1587,8 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                             );
                         }
                         debug_if_interactive(env);
-                        return false;
+                        ok = false;
+                        break;
                     }
                 }
                 if let Err(e) = state.chunk.encode0(RET, env.own_line()) {
@@ -1608,10 +1597,11 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                         env.line_num(),
                         e
                     );
-                    return false;
+                    ok = false;
+                    break;
                 }
                 let chunk = Arc::new(state.chunk.clone());
-                match env.execute(chunk.clone()) {
+                match env.execute_chunk(chunk.clone()) {
                     Ok(res) => {
                         // (Not println!: it panics on a closed pipe.)
                         if !res.is_nil()
@@ -1619,7 +1609,8 @@ fn exec_expression(res: String, env: &mut SloshVm) -> bool {
                                 writeln!(std::io::stdout(), "{}", display_value(env, res))
                         {
                             eprintln!("ERROR: writing the result: {}", shell::error_reason(&err));
-                            return false;
+                            ok = false;
+                            break;
                         }
                     }
                     Err(err) => {
@@ -1708,5 +1699,393 @@ mod tests {
             })
         });
         assert_eq!(v, 2i64);
+    }
+
+    #[test]
+    fn test_exec_expression_forms_survive_gc() {
+        // For -c/stdin text, the not-yet-run forms
+        // lived only in a Rust-local Vec; a collect during an early form's run
+        // swept them and the next form's handle died ("Handle N is not a
+        // vector!" when pass1 read it).  The churn form forces collects mid-run;
+        // the third form must still compile and evaluate.
+        let tmp_dir = TempDir::with_prefix("test_exec_gc").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        let ok = temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            exec_expression(
+                "(def churn (fn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil))) (churn 5000) (+ 1 2)".to_string(),
+                &mut vm,
+            )
+        });
+        assert!(ok);
+    }
+
+    #[test]
+    fn test_exec_expression_chunk_constants_survive_gc() {
+        // For -c text, the run used execute_chunk, which did not root the
+        // chunk's constants: a top-level loop that allocates is enough to
+        // collect mid-run and sweep the lambda constant compiled earlier in
+        // the same form ("Handle N is not a lambda!" when (f 1) runs).
+        // execute_chunk now roots the chunk it runs.
+        let tmp_dir = TempDir::with_prefix("test_exec_gc2").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        let ok = temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            exec_expression(
+                "(def w (fn (n) nil)) (do (def i 0) (while (< i 3000) (str i \"-\" i) (set! i (+ i 1))) (def f (fn (x) (+ x 1))) (if (= (f 1) 2) 1 (/ 1 0)))".to_string(),
+                &mut vm,
+            )
+        });
+        assert!(ok);
+    }
+
+    #[test]
+    fn test_calls_do_not_grow_the_heap() {
+        // The GC was paused while a call frame was allocated, so code that only makes calls never
+        // collected: every frame stayed (90 bytes a call).
+        let tmp_dir = TempDir::with_prefix("test_call_frames").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let mut vm = new_slosh_vm_with_builtins();
+            let calls = "(def f (fn (n) n)) (def i 0) (while (< i 100000) (f i) (set! i (+ i 1)))";
+            assert!(exec_expression(calls.to_string(), &mut vm));
+            let live = vm.live_objects();
+            assert!(live < 20_000, "{live} objects after 100,000 calls");
+        });
+    }
+
+    #[test]
+    fn test_call_frame_allocation_keeps_arguments() {
+        // Allocating the frame of a call can collect: its arguments (the continuation call/cc makes
+        // among them) and the rest list must survive.
+        let tmp_dir = TempDir::with_prefix("test_frame_args").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let mut vm = new_slosh_vm_with_builtins();
+            vm.set_gc_stress(true);
+            for code in [
+                "(if (= (call/cc (fn (k) (k (str \"a\" \"b\")))) \"ab\") 1 (/ 1 0))",
+                r#"(def f (fn (a & c) (list a c)))
+                   (if (= (str (f (str 1 2) (str 3) (str 4))) "(\"12\" (\"3\" \"4\"))") 1 (/ 1 0))"#,
+                r#"(def g (fn (x) (fn (a & c) (list x a c))))
+                   (if (= (str ((g (str 0)) (str 1 2) (str 3))) "(\"0\" \"12\" (\"3\"))") 1 (/ 1 0))"#,
+            ] {
+                assert!(exec_expression(code.to_string(), &mut vm), "{code}");
+            }
+        });
+    }
+
+    #[test]
+    fn test_running_lisp_keeps_nothing() {
+        // What the exec loop allocates belongs to the registers: keeping it too would hold every
+        // object a loop makes.  Nor may a top-level entry point leave anything kept.
+        fn kept(vm: &mut SloshVm, _registers: &[Value]) -> VMResult<Value> {
+            Ok((vm.kept_values() as i64).into())
+        }
+        let tmp_dir = TempDir::with_prefix("test_kept").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let mut vm = new_slosh_vm_with_builtins();
+            load_core(&mut vm);
+            assert_eq!(vm.kept_values(), 0);
+            vm.with_scope(|vm| add_builtin(vm, "kept", kept, ""));
+            assert_eq!(vm.kept_values(), 0);
+            for code in [
+                "(list 1 2)",
+                "`(1 ,@(list 2 3) 4)",
+                "(vec 1 2)",
+                "{:a 1}",
+                "(make-hash)",
+                "(cons 1 2)",
+                "(str 1 2)",
+                "((fn (& rest) rest) 1 2 3)",
+                "(let ([a & b] '(1 2 3)) b)",
+                "(let (x 1) (let (f (fn () (set! x (+ x 1)))) (f) x))",
+                "(call/cc (fn (k) (k (list 1 2))))",
+                "(get-error (/ 1 0))",
+                "(get-error (err (mk-err :mine (list 1 2))))",
+                "(eval '(list 1 2))",
+                "(apply list '(1 2))",
+                "(get (vec 1 2) 9)",
+                "(get (list 1 2) 9)",
+                "(get {:a 1} :b)",
+                "(get \"abc\" 9)",
+                "(str-split \",\" \"a,b\")",
+            ] {
+                // One form: each form of the text has a scope of its own.
+                let test = format!(
+                    "(do (def start (kept)) (def i 0) (while (< i 5) {code} (set! i (+ i 1)))
+                         (if (= start (kept)) nil (/ 1 0)))"
+                );
+                assert!(exec_expression(test, &mut vm), "kept something: {code}");
+                assert_eq!(vm.kept_values(), 0, "left something kept: {code}");
+            }
+            // A builtin that loops over calls lets go after each one.
+            let test = r#"(do (def n (kept))
+                (str-map "abcdef" (fn (c) (do (if (< (+ n 3) (kept)) (/ 1 0)) (str c c))))
+                nil)"#;
+            assert!(exec_expression(test.to_string(), &mut vm));
+            assert!(!exec_expression(
+                "(err (mk-err :mine (list 1 2)))".into(),
+                &mut vm
+            ));
+            assert!(!exec_expression("(list 1 (ns))".into(), &mut vm));
+            get_prompt(&mut vm);
+            assert_eq!(vm.kept_values(), 0);
+        });
+    }
+
+    #[test]
+    fn test_line_handler_outlives_its_global() {
+        // The line editor holds the handler while a line is edited, and Lisp can redefine
+        // __line_handler meanwhile (the completion hook does run then).
+        let tmp_dir = TempDir::with_prefix("test_line_handler").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let run = |code: &str| {
+                ENV.with(|env| assert!(exec_expression(code.into(), &mut env.borrow_mut())))
+            };
+            ENV.with(|env| set_builtins_and_shell_builtins(&mut env.borrow_mut()));
+            run("(def __line_handler (let (x (str \"<\" \">\")) (fn (line) (str x line))))");
+            let mut color = get_color_closure().expect("handler");
+            assert_eq!(color("a"), "<>a");
+            run("(set! __line_handler nil)");
+            ENV.with(|env| env.borrow_mut().set_gc_stress(true));
+            assert_eq!(color("b"), "<>b");
+            assert_eq!(color("c"), "<>c");
+        });
+    }
+
+    #[test]
+    fn test_last_result_is_a_root() {
+        // At the prompt the last result stays in the bottom register.  It was not marked, so it
+        // was swept, and then marked as live once a call (the prompt or the line handler) put its
+        // registers above it: "An empty object can not be live!".
+        let tmp_dir = TempDir::with_prefix("test_last_result").unwrap();
+        temp_env::with_var("HOME", tmp_dir.path().to_str(), || {
+            let mut vm = new_slosh_vm_with_builtins();
+            exec(
+                &mut vm,
+                "(def handler (fn () (do (list 1 2) (str \"a\" \"b\"))))",
+            );
+            assert!(exec_expression("(vec 1 2)".to_string(), &mut vm));
+            vm.collect_and_live_objects().unwrap();
+            vm.set_gc_stress(true);
+            let slot = vm.intern("handler");
+            let slot = vm.global_intern_slot(slot).unwrap();
+            let handler = vm.get_global(slot);
+            assert!(vm.call_value(handler, &[]).is_ok());
+        });
+    }
+
+    #[test]
+    fn test_load_does_not_leak_the_loaded_script() {
+        // Every load used to leave its wrapper sticky for the session: the
+        // wrapper keeps every function and quoted list in the file alive, and
+        // the leak grows with every load (reloading a file while editing it is
+        // normal).  The scope around the form now keeps the wrapper until the
+        // form is done; the live count after a forced collection must not
+        // grow per load.
+        let tmp_dir = TempDir::with_prefix("test_load_leak").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            load_core(&mut vm);
+            let script = tmp_dir.path().join("leak.slosh");
+            std::fs::write(
+                &script,
+                "(defn l1-a (x) (+ x 1))\n(defn l1-b (x) (* x 2))\n(defn l1-c (x) (- x 3))\n",
+            )
+            .unwrap();
+            let path = script.to_str().unwrap();
+            let loads = (0..100)
+                .map(|_| format!("(load \"{path}\")"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let baseline = vm.collect_and_live_objects().unwrap();
+            assert!(exec_expression(loads.clone(), &mut vm));
+            let after100 = vm.collect_and_live_objects().unwrap();
+            assert!(exec_expression(loads, &mut vm));
+            let after200 = vm.collect_and_live_objects().unwrap();
+            // Measured: 4 objects per load leaked with the wrapper stuck (400
+            // per 100 loads); without the leak the count grows once (a few
+            // interned strings for the path) and then stays flat.
+            assert!(
+                after100 <= baseline + 16,
+                "the first 100 loads leaked: baseline {baseline}, after100 {after100}"
+            );
+            assert!(
+                after200 <= after100 + 4,
+                "the loads leaked per-load: after100 {after100}, after200 {after200}"
+            );
+        });
+    }
+
+    #[test]
+    fn test_destructured_fns_do_not_leak() {
+        // The reader desugars a vector arg pattern [a b] into (vec a b); mk_state
+        // resolves that into a fresh literal vector (resolve_destruct_containers).
+        // pass1's fn arm calls mk_state and throws the state away without
+        // destructuring, so those literals used to stay sticky for the rest of the
+        // session - one per fn with a destructured arg list, more for nested fns.
+        // Now the scope lets go of them.
+        let tmp_dir = TempDir::with_prefix("test_destructured_leak").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            load_core(&mut vm);
+            // Plain fns: each def keeps one live lambda, the legitimate baseline.
+            for i in 0..100 {
+                assert!(exec_expression(format!("(defn n{i} (a b) a)"), &mut vm));
+            }
+            let after_plain = vm.collect_and_live_objects().unwrap();
+            // Destructured fns must not leak past that baseline: the resolved
+            // literals are released, so this grows by the same ~1 per def.  Before
+            // the fix it grew by 2 (the lambda plus a stuck literal).
+            for i in 0..100 {
+                assert!(exec_expression(format!("(defn d{i} ([a b]) a)"), &mut vm));
+            }
+            let after_destructured = vm.collect_and_live_objects().unwrap();
+            assert!(
+                after_destructured <= after_plain + 100 + 16,
+                "destructured fns leaked past the plain baseline: after_plain {after_plain}, after_destructured {after_destructured}"
+            );
+            // Nested fns: the outer and inner lambdas are both live (the inner is
+            // held by the outer chunk's constants), so ~2 per def is legitimate;
+            // neither pattern may leak.
+            for i in 0..100 {
+                assert!(exec_expression(
+                    format!("(defn e{i} ([a b]) (fn ([x y]) (+ x y)))"),
+                    &mut vm
+                ));
+            }
+            let after_nested = vm.collect_and_live_objects().unwrap();
+            assert!(
+                after_nested <= after_destructured + 200 + 16,
+                "nested destructured fns leaked: after_destructured {after_destructured}, after_nested {after_nested}"
+            );
+            // Eval'd fns are discarded, so nothing legitimate stays live: the count
+            // must not grow at all.  This is the sharpest check - before the fix it
+            // grew by 2 per eval.
+            for _ in 0..100 {
+                assert!(exec_expression(
+                    "(eval '(fn ([a b]) a))".to_string(),
+                    &mut vm
+                ));
+            }
+            let after_eval = vm.collect_and_live_objects().unwrap();
+            assert!(
+                after_eval <= after_nested + 16,
+                "eval'd destructured fns leaked: after_nested {after_nested}, after_eval {after_eval}"
+            );
+        });
+    }
+
+    #[test]
+    fn test_with_ns_error_restores_namespace() {
+        // with-ns is scoped: it sets the namespace for its body and restores
+        // it afterwards.  The namespace is VM state that outlives an aborted
+        // chunk, so a compile error in the body must restore it too - the REPL
+        // compiles each line separately and carries on after an error, so a
+        // leaked namespace would misresolve every symbol that follows.
+        let tmp_dir = TempDir::with_prefix("test_with_ns").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            load_core(&mut vm);
+            let before = vm.env().get_namespace().name().to_string();
+            // (ns) with no argument fails to compile inside the with-ns body.
+            let _ = exec_expression("(with-ns leaked-ns (ns))".to_string(), &mut vm);
+            let after = vm.env().get_namespace().name().to_string();
+            assert_eq!(
+                before, after,
+                "with-ns left the namespace set after a compile error in its body"
+            );
+        });
+    }
+
+    #[test]
+    fn test_macro_error_does_not_leak() {
+        // The `?` on the macro expansion in compile_list used to skip the end
+        // of a GC pause, so the heap then grew without bound for the rest of
+        // the session.  Nothing may stay kept, and garbage is still collected.
+        let tmp_dir = TempDir::with_prefix("test_macro_gc").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            load_core(&mut vm);
+            // defmacro lives in core.slosh; the body errors at runtime (/ 1 0).
+            assert!(exec_expression(
+                "(defmacro bad (x) (/ 1 0))".to_string(),
+                &mut vm
+            ));
+            assert!(!exec_expression("(bad 1)".to_string(), &mut vm));
+            assert_eq!(vm.kept_values(), 0);
+            let churn = "(def i 0) (while (< i 20000) (list i i) (set! i (+ i 1)))";
+            assert!(exec_expression(churn.to_string(), &mut vm));
+            assert!(vm.live_objects() < 15_000);
+        });
+    }
+
+    #[test]
+    fn test_comp_time_inside_do_keeps_earlier_lambdas() {
+        // A comp-time form inside a `do` ran its inner chunk while the
+        // enclosing chunk's constants - the lambdas compiled earlier in the
+        // same form - were unrooted, because the enclosing chunk cannot run
+        // until the form is fully compiled.  A collect inside the churn swept
+        // them and (f1 1) then died with "not a lambda!".
+        let tmp_dir = TempDir::with_prefix("test_comptime_gc").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            assert!(exec_expression(
+                "(def churn (fn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil)))"
+                    .to_string(),
+                &mut vm
+            ));
+            assert!(exec_expression("(def f1 nil)".to_string(), &mut vm));
+            assert!(exec_expression(
+                "(do (set! f1 (fn (x) (+ x 1))) (comp-time (churn 5000) nil))".to_string(),
+                &mut vm
+            ));
+            assert!(exec_expression("(churn 5000)".to_string(), &mut vm));
+            // Without the fix (f1 1) panics ("not a lambda"); if the lambda
+            // survives with a wrong value, (/ 1 0) turns that into a failure.
+            assert!(exec_expression(
+                "(if (= (f1 1) 2) 1 (/ 1 0))".to_string(),
+                &mut vm
+            ));
+        });
+    }
+
+    #[test]
+    fn test_apply_special_quoted_args_survive_gc() {
+        // apply_callable's Special branch built the quoted form out of
+        // unrooted pairs - a collect during the construction (inside
+        // quote_list's allocs or alloc_list_ro) could sweep them, leaving
+        // eval_exp compiling dead handles.  This could not be reproduced
+        // deterministically, so stress the path under churn and check the
+        // result each round; a wrong result (/ 1 0) fails the round.
+        let tmp_dir = TempDir::with_prefix("test_apply_gc").unwrap();
+        let home_dir = tmp_dir.path().to_str();
+        temp_env::with_var("HOME", home_dir, || {
+            let mut vm = new_slosh_vm_with_builtins();
+            assert!(exec_expression(
+                "(def churn (fn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil)))"
+                    .to_string(),
+                &mut vm
+            ));
+            for _ in 0..20 {
+                // churn fills the heap so the apply's allocs land right at a
+                // collect boundary.
+                assert!(exec_expression(
+                    "(do (churn 500) (if (not (= (len (apply do (list (list 1 2)))) 2)) (/ 1 0)) nil)"
+                        .to_string(),
+                    &mut vm
+                ));
+                assert!(exec_expression(
+                    "(do (churn 500) (if (not (= (car (apply do (list (list 1) (list 2)))) 2)) (/ 1 0)) nil)"
+                        .to_string(),
+                    &mut vm
+                ));
+            }
+            assert_eq!(vm.kept_values(), 0);
+        });
     }
 }

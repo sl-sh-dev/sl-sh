@@ -44,7 +44,7 @@ pub fn pass1(env: &mut SloshVm, state: &mut CompileState, exp: Value) -> VMResul
             let i = from_i56(&i);
             if i < 0 || i > u16::MAX as i64 {
                 env.heap_immutable(exp);
-                state.add_constant(exp);
+                state.add_constant(env.keep(exp));
             }
         }
         Value::String(_) => {}
@@ -57,7 +57,7 @@ pub fn pass1(env: &mut SloshVm, state: &mut CompileState, exp: Value) -> VMResul
 
         _ => {
             env.heap_immutable(exp);
-            state.add_constant(exp);
+            state.add_constant(env.keep(exp));
         }
     }
     Ok(())

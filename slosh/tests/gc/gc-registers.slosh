@@ -1,0 +1,76 @@
+#!/usr/bin/env slosh
+; Regression: what is left in the registers.  A call's registers above the ones
+; in use held whatever was there before, and a callee that collected in between
+; left them dangling.  Values the VM kept in Rust variables during a nested run
+; (defers, the running function, a resumed continuation's chunk) were not roots.
+
+(load "test.slosh")
+(import test)
+
+; Temporaries of a finished call above the registers of the next one.
+(defn alloc () (do (list 1) nil))
+(defn temps ()
+  (do (list (vec 1 2) (vec 3 4) (vec (vec 7) (vec 8) (str "a" "b"))) (alloc) (alloc) (list 1) (list 2)))
+(assert-equal '(2) (temps))
+
+; An error leaves a frame's registers behind: later calls of any depth.
+(defn bad ()
+  (let (a (vec 0) b (vec 1) c (vec 2) d (vec 3) e (vec 4) f (vec 5) g (vec 6) h (vec 7)) (car 1) (list a b c d e f g h)))
+(defn z () (vec))
+(defn w0 () (list (z)))
+(defn w3 () (list 0 1 2 (z)))
+(defn w7 () (list 0 1 2 3 4 5 6 (z)))
+(defn after-bad (w) (get-error (bad)) (w))
+(assert-equal 1 (len (after-bad w0)))
+(assert-equal 4 (len (after-bad w3)))
+(assert-equal 8 (len (after-bad w7)))
+
+; A tail call left the closed over variables of the function it replaced in the
+; registers, the next calls wrote through them.
+(def saved nil)
+(defn tail-builtin (x y z w) (set! saved (fn () (list x y z w))) (str "tail"))
+(defn caller (n)
+  (tail-builtin 1 2 3 4) (list 90 91 92 93 94 95 96 97) (list (list 1 (list 2 3)) 4 5) (saved))
+(assert-equal '(1 2 3 4) (caller 1))
+(assert-equal '(1 2 3 4) (saved))
+(defn tail-lambda (x y z w) (set! saved (fn () (list x y z w))) (identity 5))
+(defn caller2 (n)
+  (tail-lambda 1 2 3 4) (list 90 91 92 93 94 95 96 97) (list (list 1 (list 2 3)) 4 5) (saved))
+(assert-equal '(1 2 3 4) (caller2 1))
+(assert-equal '(1 2 3 4) (saved))
+
+; Defers while a builtin calls Lisp.
+(def ran (vec))
+(defn deferred ()
+  (let (s (str "de" "fer"))
+    (defer (vec-push! ran s))
+    (str-map "abc" (fn (c) (do (vec 1 2) (vec 2 3) (str c c))))
+    (vec 1)
+    (vec 2)
+    1))
+(assert-equal 1 (deferred))
+(assert-equal ["defer"] ran)
+
+; The constants of a function that is only running because it was tail called.
+(defn mk () (fn (z) (do (str-map "abc" (fn (c) (str c z))) (list '(1 2 "k") '("p" "q") z))))
+(defn tail (s) ((mk) s))
+(assert-equal '((1 2 "k") ("p" "q") "ab") (tail (str "a" "b")))
+
+; The constants of a top level form that a continuation goes back to.
+(def kk nil)
+(def n 0)
+(def results (vec))
+(vec-push! results (list '(1 2 "abc") (call/cc (fn (k) (do (set! kk k) 0))) '(9 "x")))
+(set! n (+ n 1))
+(if (< n 4) (let (k kk) (do (set! kk nil) (k n))) nil)
+(assert-equal '(1 2 "abc") (car (get results 0)))
+(assert-equal 1 (car (cdr (get results 1))))
+(assert-equal '(9 "x") (car (cdr (cdr (get results 1)))))
+
+; str-push! of a value that holds the string itself: it read the string while it held a
+; reference to change it.
+(let (s (str "a" "b"))
+  (str-push! s [s 1])
+  (assert-equal "ab[\"ab\" 1]" s)
+  (assert-equal :rt (car (get-error (str-push! s "x" s))))
+  (assert-equal "ab[\"ab\" 1]" s))

@@ -298,14 +298,11 @@ pub fn backquote(
     exp: Value,
     result: usize,
 ) -> VMResult<()> {
-    env.pause_gc();
     let line = env.line_num();
-    let result = qq_expand(env, exp, line, 0).and_then(|expand| {
-        // XXX disable line numbering?
-        pass1(env, state, expand).and_then(|_| compile(env, state, expand, result))
-    });
-    env.unpause_gc();
-    result
+    let expand = qq_expand(env, exp, line, 0)?;
+    // XXX disable line numbering?
+    pass1(env, state, expand)?;
+    compile(env, state, expand, result)
 }
 
 #[cfg(test)]
@@ -319,15 +316,11 @@ mod tests {
     fn read_test(vm: &mut SloshVm, text: &'static str) -> Result<Value, ReadError> {
         let reader = Reader::from_string(text.to_string(), vm, "", 1, 0);
         let exps: Vec<Value> = reader.collect::<Result<Vec<Value>, ReadError>>()?;
-        // Don't exit early without unpausing....
-        vm.pause_gc();
-        let res = if exps.len() == 1 {
+        if exps.len() == 1 {
             Ok(exps[0])
         } else {
             Ok(vm.alloc_vector_ro(exps))
-        };
-        vm.unpause_gc();
-        res
+        }
     }
 
     fn exec(vm: &mut SloshVm, input: &'static str) -> VMResult<Value> {
@@ -336,7 +329,7 @@ mod tests {
             let mut state = CompileState::new();
             compile(vm, &mut state, exp, 0)?;
             state.chunk.encode0(RET, Some(1))?;
-            vm.execute(Arc::new(state.chunk))?;
+            vm.execute_chunk(Arc::new(state.chunk))?;
             Ok(vm.stack(0))
         } else {
             panic!("Got unexpected token error: {exp:?}");

@@ -43,9 +43,8 @@ pub fn resolve_destruct_containers(env: &mut SloshVm, arg: Value) -> Value {
         let i_hash = env.specials().make_hash;
         match &v[s] {
             Value::Symbol(i) if *i == i_vec => {
-                let v = env.alloc_vector(v[s + 1..].to_vec());
-                env.heap_sticky(v);
-                v
+                let vals = v[s + 1..].to_vec();
+                env.alloc_vector(vals)
             }
             Value::Symbol(i) if *i == i_hash => {
                 let mut iter = v[s + 1..].iter();
@@ -55,9 +54,7 @@ pub fn resolve_destruct_containers(env: &mut SloshVm, arg: Value) -> Value {
                         map.insert(env, *key, *val);
                     }
                 }
-                let v = env.alloc_map(map);
-                env.heap_sticky(v);
-                v
+                env.alloc_map(map)
             }
             _ => arg,
         }
@@ -372,11 +369,9 @@ impl DestructState {
             match destruct_type {
                 DestructType::Vector(vector, reg) => {
                     self.do_vector_destructure(env, vector, reg, &mut stack, &mut next_reg)?;
-                    env.heap_unsticky(Value::Vector(vector));
                 }
                 DestructType::Map(map, reg) => {
                     self.do_map_destructure(env, map, reg, &mut stack, &mut next_reg)?;
-                    env.heap_unsticky(Value::Map(map));
                 }
             }
         }
@@ -404,6 +399,7 @@ impl DestructState {
                 env.own_line(),
             )?;
             mkconst(env, state, kw, *free_reg)?;
+            state.use_reg(*free_reg + 1);
             mkconst(env, state, err_str, *free_reg + 1)?;
             state.chunk.encode2(
                 ERR,
@@ -417,9 +413,7 @@ impl DestructState {
         }
         self.destructures.clear();
         self.all_optionals.clear();
-        if state.max_regs < *free_reg {
-            state.max_regs = *free_reg;
-        }
+        state.use_reg(*free_reg);
         Ok(())
     }
 }

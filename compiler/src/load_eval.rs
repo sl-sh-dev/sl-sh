@@ -1,7 +1,7 @@
 use crate::pass1::pass1;
 use crate::{ReadError, Reader, compile};
 use compile_state::state::{CompileEnvironment, CompileState, Namespace, SloshVm, SloshVmTrait};
-use slvm::{CallFuncSig, Chunk, RET, VMError, VMResult, Value};
+use slvm::{CallFuncSig, RET, VMError, VMResult, Value};
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::{Seek, SeekFrom};
@@ -42,36 +42,21 @@ pub const BUILTINS: [(&str, &str); 5] = [
     (SLSHRC_NAME, SLSHRC),
 ];
 
-/// Execute a chunk that may not be rooted, will make sure any allocated consts don't get GCed
-/// out from under it...
-pub fn exec_unrooted_chunk(vm: &mut SloshVm, chunk: Arc<Chunk>) -> VMResult<Value> {
-    for constant in &chunk.constants {
-        vm.heap_sticky(*constant);
-    }
-    let res = vm.execute(chunk.clone());
-    for constant in &chunk.constants {
-        vm.heap_unsticky(*constant);
-    }
-    res
-}
-
 /// With the given reader, for each sexp compile then load and execute.
 pub fn run_reader(reader: &mut Reader) -> VMResult<Value> {
     let mut last = Value::False;
+    let scope = reader.vm().begin_scope();
     while let Some(exp) = reader.next() {
         let reader_vm = reader.vm();
         let exp = exp
             .map_err(|e| VMError::new("read", e.to_string()))
             .unwrap();
-        reader_vm.heap_sticky(exp);
         let line_num = reader_vm.line_num();
         let mut state = CompileState::new_state("", line_num, None);
         state.chunk.dbg_args = Some(Vec::new());
-        let result = load_one_expression(reader_vm, &mut state, 0, exp, "", None, true);
-        reader_vm.heap_unsticky(exp);
-
-        result?;
-        last = exec_unrooted_chunk(reader_vm, Arc::new(state.chunk))?;
+        load_one_expression(reader_vm, &mut state, 0, exp, "", None, true)?;
+        last = reader_vm.execute_chunk(Arc::new(state.chunk))?;
+        reader_vm.end_scope_with(scope, &last);
     }
     reader.vm().env_mut().set_namespace(Namespace::default());
     Ok(last)
@@ -117,20 +102,17 @@ pub fn load_internal(vm: &mut SloshVm, name: &'static str) -> VMResult<Value> {
     let mut reader = reader_for_file(vm, name)?;
     let mut doc_string = None;
     let mut last = Value::Nil;
+    let scope = reader.vm().begin_scope();
     while let Some(exp) = reader.next() {
         let reader_vm = reader.vm();
         let exp = exp.map_err(|e| VMError::new("read", e.to_string()))?;
-        reader_vm.heap_sticky(exp);
-
         let line_num = reader_vm.line_num();
         let mut state = CompileState::new_state(name, line_num, None);
         state.chunk.dbg_args = Some(Vec::new());
-        let result = load_one_expression(reader_vm, &mut state, 0, exp, name, doc_string, true);
-
-        reader_vm.heap_unsticky(exp);
-        let new_doc_string = result?;
-        doc_string = new_doc_string;
-        last = exec_unrooted_chunk(reader_vm, Arc::new(state.chunk))?;
+        doc_string = load_one_expression(reader_vm, &mut state, 0, exp, name, doc_string, true)?;
+        last = reader_vm.execute_chunk(Arc::new(state.chunk))?;
+        // Hold only what the next form or the caller needs.
+        reader_vm.end_scope_with(scope, &(doc_string, last));
     }
     Ok(last)
 }
@@ -291,13 +273,7 @@ pub fn load(
     while let Some(exp) = reader.next() {
         let reader_vm = reader.vm();
         let exp = exp.map_err(|e| VMError::new("read", e.to_string()))?;
-        reader_vm.heap_sticky(exp);
-
-        let result = load_one_expression(reader_vm, state, result, exp, name, doc_string, false);
-
-        reader_vm.heap_unsticky(exp);
-        let new_doc_string = result?;
-        doc_string = new_doc_string;
+        doc_string = load_one_expression(reader_vm, state, result, exp, name, doc_string, false)?;
     }
     Ok(())
 }
@@ -323,12 +299,7 @@ fn eval_exp(vm: &mut SloshVm, exp: Value) -> VMResult<Value> {
     pass1(vm, &mut state, exp)?;
     compile(vm, &mut state, exp, 0)?;
     state.chunk.encode0(RET, vm.own_line())?;
-    let chunk = Arc::new(state.chunk.clone());
-    let l = vm.alloc_lambda(chunk.clone());
-    vm.heap_sticky(l);
-    let ret = vm.do_call(chunk, &[], None);
-    vm.heap_unsticky(l);
-    ret
+    vm.execute_chunk(Arc::new(state.chunk))
 }
 
 /// Builtin eval implementation.  Tries to avoid compilation when possible (uses apply machinery).
@@ -400,38 +371,10 @@ pub fn apply_callable(vm: &mut SloshVm, lambda: Value, args: &[Value]) -> VMResu
             args.insert(0, lambda);
             // We have to compile compiled forms...
             let exp = vm.alloc_list_ro(args);
-            vm.heap_sticky(exp);
-            let res = eval_exp(vm, exp);
-            vm.heap_unsticky(exp);
-            res
+            eval_exp(vm, exp)
         }
-        Value::Builtin(i) => {
-            let b = vm.get_builtin(i);
-            (b)(vm, args)
-        }
-        Value::Lambda(h) => {
-            let l = vm.get_lambda(h);
-            vm.do_call(l, args, None)
-        }
-        Value::Closure(h) => {
-            let (l, caps) = vm.get_closure(h);
-            let caps = caps.to_vec();
-            vm.do_call(l, args, Some(&caps[..]))
-        }
-        Value::Continuation(_handle) => {
-            // It probably does not make sense to use apply with a continuation, it can only take
-            // one argument so just call it with it's arg...  But if someone does it is still
-            // a callable so basically eval it.
-            if args.len() != 1 {
-                return Err(VMError::new_vm("Continuation takes one argument."));
-            }
-            let mut args = args.to_vec();
-            args.insert(0, lambda);
-            let exp = vm.alloc_list_ro(args);
-            vm.heap_sticky(exp);
-            let res = eval_exp(vm, exp);
-            vm.heap_unsticky(exp);
-            res
+        Value::Builtin(_) | Value::Lambda(_) | Value::Closure(_) | Value::Continuation(_) => {
+            vm.call_value(lambda, args)
         }
         Value::Value(handle) => {
             // Need to deref and try again.
@@ -455,6 +398,8 @@ fn apply_inner(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     } else {
         registers.to_vec()
     };
+    // Only the list held them, and the call may change it.
+    vm.keep_all(&v);
     apply_callable(vm, v[0], &v[1..])
 }
 
@@ -530,8 +475,7 @@ fn read_all(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         Ok(reader.vm().alloc_vector(vals))
     }
     if let (Some(exp), None) = (registers.first(), registers.get(1)) {
-        vm.pause_gc();
-        let r = match exp {
+        match exp {
             Value::StringConst(i) => {
                 let string_as_code = vm.get_interned(*i);
                 let reader = Reader::from_static_string(string_as_code, vm, "", 1, 0);
@@ -551,9 +495,7 @@ fn read_all(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
                 "read",
                 "read-all: only accepts strings or IO objects as arguments.",
             )),
-        };
-        vm.unpause_gc();
-        r
+        }
     } else {
         Err(VMError::new_compile(
             "read-all: wrong number of args, expected one",

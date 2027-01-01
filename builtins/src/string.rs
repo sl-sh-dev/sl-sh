@@ -3,7 +3,7 @@ use bridge_adapters::add_builtin;
 use bridge_macros::sl_sh_fn;
 use bridge_types::{LooseFloat, LooseInt, LooseString, SloshChar};
 use slvm::float::F56;
-use slvm::{Handle, VMError, VMResult, Value};
+use slvm::{VMError, VMResult, Value};
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -96,27 +96,16 @@ fn str_push(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     let mut i = registers.iter();
     if let Some(buffer) = i.next() {
         if let Value::String(handle) = *buffer {
-            // Need to break the lifetime away from vm else we can not do anything else the with vm...
-            // We need to make sure GC does not happen (avoid any chance of removing the underlying
-            // object) even though this handle should be safe since we are here.
-            // Also, can NOT call get_string or get_string_mut on this handle while holding this
-            // reference without UB (need to make sure this is the only reference to this string in existence)..
-            let buffer = unsafe { &mut *(vm.get_string_mut(handle)? as *mut String) };
+            let mut text = String::new();
             for next in i {
-                match next {
-                    Value::String(h) => {
-                        if *h == handle {
-                            // Not only does this not make sense it will be UB to have two references to this string.
-                            return Err(VMError::new_value(
-                                "str-push!: can not push a string onto itself!".to_string(),
-                            ));
-                        } else {
-                            buffer.push_str(vm.get_string(*h));
-                        }
-                    }
-                    _ => buffer.push_str(&next.pretty_value(vm)),
+                if *next == *buffer {
+                    return Err(VMError::new_value(
+                        "str-push!: can not push a string onto itself!".to_string(),
+                    ));
                 }
+                text.push_str(&next.pretty_value(vm));
             }
+            vm.get_string_mut(handle)?.push_str(&text);
             Ok(Value::String(handle))
         } else {
             Err(VMError::new_vm(format!(
@@ -158,27 +147,20 @@ fn str_map_inner(vm: &mut SloshVm, func: Value, string: Value) -> VMResult<Strin
         }
     };
     let mut res = String::new();
+    // A scope for each character, not one for the whole string.
+    let scope = vm.begin_scope();
     for ch in UnicodeSegmentation::graphemes(string, true) {
+        vm.end_scope(scope);
         let param = vm.alloc_char(ch);
-        // Don't use '?' or return early until the heap_unsticky() call below.
-        vm.heap_sticky(param);
         let val = match func {
-            Value::Lambda(handle) => {
-                let func = vm.get_lambda(handle);
-                // THIS IS HOW LAMBDAS ARE CALLED FROM THE RUST SIDE.
-                vm.do_call(func, &[param], None)
+            // THIS IS HOW LAMBDAS ARE CALLED FROM THE RUST SIDE.
+            Value::Lambda(_) | Value::Closure(_) | Value::Builtin(_) => {
+                vm.call_value(func, &[param])
             }
-            Value::Closure(handle) => {
-                let (func, caps) = vm.get_closure(handle);
-                let caps: Vec<Handle> = caps.to_vec();
-                vm.do_call(func, &[param], Some(&caps[..]))
-            }
-            Value::Builtin(idx) => vm.get_builtin(idx)(vm, &[param]),
             _ => Err(VMError::new_vm(
                 "str-map: second arg must be callable".to_string(),
             )),
         };
-        vm.heap_unsticky(param);
         match val? {
             Value::StringConst(i) => res.push_str(vm.get_interned(i)),
             Value::String(h) => res.push_str(vm.get_string(h)),
@@ -271,7 +253,6 @@ fn str_split(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         let string = string.pretty_value(vm);
         let pat = pat.pretty_value(vm);
         let mut splits = Vec::new();
-        vm.pause_gc();
         if pat == ":whitespace" {
             for s in string.split_whitespace() {
                 splits.push(vm.alloc_string(s.to_string()));
@@ -281,9 +262,7 @@ fn str_split(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
                 splits.push(vm.alloc_string(s.to_string()));
             }
         }
-        let ret = vm.alloc_vector(splits);
-        vm.unpause_gc();
-        Ok(ret)
+        Ok(vm.alloc_vector(splits))
     } else {
         Err(VMError::new_vm(
             "str-split: takes a string and a pattern".to_string(),

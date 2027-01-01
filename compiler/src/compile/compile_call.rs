@@ -31,10 +31,8 @@ pub(crate) fn compile_call(
     result: usize,
 ) -> VMResult<()> {
     let b_reg = result + cdr.len() + 1;
-    if b_reg > state.max_regs {
-        state.max_regs = b_reg;
-    }
-    let const_i = state.add_constant(callable);
+    state.use_reg(b_reg);
+    let const_i = state.add_constant(env.keep(callable));
     let tail = state.tail && state.defers == 0;
     state.tail = false;
     compile_params(env, state, cdr, result + 1, tail)?;
@@ -93,9 +91,7 @@ pub(crate) fn compile_call_reg(
         // Lie about this being a tail call because we can not emit the BMOV yet.
         compile_params(env, state, cdr, result + 2, false)?;
         let b_reg = result + cdr.len() + 3;
-        if b_reg > state.max_regs {
-            state.max_regs = b_reg;
-        }
+        state.use_reg(b_reg);
         if result + 1 != b_reg {
             state
                 .chunk

@@ -447,8 +447,11 @@ fn fs_crawl(
                 let mut cb = |entry: &DirEntry| -> VMResult<()> {
                     let path = entry.path();
                     if let Some(path) = path.to_str() {
-                        let path = environment.alloc_string(path.to_string());
-                        apply_callable(environment, lambda_exp, &[path])?;
+                        // A scope for each entry, not one for the whole walk.
+                        environment.with_scope(|env| {
+                            let path = env.alloc_string(path.to_string());
+                            apply_callable(env, lambda_exp, &[path]).map(|_| ())
+                        })?;
                     }
                     Ok(())
                 };

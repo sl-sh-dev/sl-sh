@@ -1,0 +1,16 @@
+#!/usr/bin/env slosh
+; Regression: (set-prop (cdr lst) ...) keys the property on the tail's own
+; List(h, n) key, which tracing lst does not reach, so collect never
+; followed the tail's properties: the value was swept during the churn and
+; get-prop returned a string from the churn instead of "tail-value".
+; collect now repeats its property pass until nothing new is marked.
+
+(load "test.slosh")
+(import test)
+
+(defn churn (n) (if (> n 0) (do (list 1 (str "x" n)) (churn (- n 1))) nil))
+(def holder (vec (vec (vec '(1 2 3)))))
+(defn inner () (get (get (get holder 0) 0) 0))
+(set-prop (cdr (inner)) 'pp (str "tail" "-" "value"))
+(churn 60000)
+(assert-equal "tail-value" (get-prop (cdr (inner)) 'pp))

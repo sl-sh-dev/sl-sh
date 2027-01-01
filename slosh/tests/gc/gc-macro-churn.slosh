@@ -1,0 +1,15 @@
+#!/usr/bin/env slosh
+; Regression: a macro whose expansion contains a comp-time form - the
+; expansion is compiled while the churn inside it runs at compile time, and
+; the not-yet-compiled rest of the expansion lives only in Rust locals; the
+; collects sweep it and the set! form is silently skipped (exit 0, wrong
+; value).  The scope now keeps the expansion.
+
+(load "test.slosh")
+(import test)
+
+(defn churn (n) (if (> n 0) (do (cons 1 2) (churn (- n 1))) nil))
+(def r4 0)
+(defmacro m (a) (list 'do (list 'comp-time (list 'churn 60000) nil) (list 'set! 'r4 (list '+ 1 (list '+ a 2)))))
+(m 3)
+(assert-equal 6 r4)

@@ -36,7 +36,10 @@ fn compile_inc_dec(
     opcode: OpCode,
 ) -> VMResult<()> {
     let mut global_slot = None;
-    let dest = if let Value::Symbol(si) = cdr[0] {
+    let Some(var) = cdr.first() else {
+        return Err(VMError::new_compile("inc!/dec!: needs a symbol."));
+    };
+    let dest = if let Value::Symbol(si) = *var {
         if let Some(idx) = state.get_symbol(si) {
             idx
         } else if let Some(slot) = env.global_intern_slot(si) {
@@ -92,6 +95,27 @@ fn compile_inc_dec(
 }
 
 pub(crate) fn compile_math(
+    env: &mut SloshVm,
+    state: &mut CompileState,
+    car: Value,
+    cdr: &[Value],
+    result: usize,
+) -> VMResult<bool> {
+    // Operands of a math op are evaluated into registers, never in tail
+    // position: a call among them must run as a regular call so the op
+    // still sees its result.  Without this, a function whose last form is
+    // a math op compiled its operand calls as tail calls and returned the
+    // call's value instead: (defn fib (n) (if (< n 2) n (+ (fib (- n 1))
+    // (fib (- n 2))))) returned 1 for (fib 10).  compile_cons and the
+    // other list forms clear state.tail for the same reason.
+    let tail = state.tail;
+    state.tail = false;
+    let res = compile_math_op(env, state, car, cdr, result);
+    state.tail = tail;
+    res
+}
+
+fn compile_math_op(
     env: &mut SloshVm,
     state: &mut CompileState,
     car: Value,

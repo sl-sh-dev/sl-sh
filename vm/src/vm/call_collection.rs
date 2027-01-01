@@ -9,7 +9,7 @@ impl<ENV> GVm<ENV> {
     ) -> VMResult<Value> {
         match num_args {
             1 => {
-                let map = self.heap().get_map(handle);
+                let map = self.heap.get_map(handle);
                 let res = if let Some(val) = map.get(self, self.register(first_reg as usize + 1)) {
                     val
                 } else {
@@ -18,7 +18,7 @@ impl<ENV> GVm<ENV> {
                 Ok(res)
             }
             2 => {
-                let map = self.heap().get_map(handle);
+                let map = self.heap.get_map(handle);
                 let res = if let Some(val) = map.get(self, self.register(first_reg as usize + 1)) {
                     val
                 } else {
@@ -38,7 +38,7 @@ impl<ENV> GVm<ENV> {
     ) -> VMResult<Value> {
         match num_args {
             1 => {
-                let v = self.heap().get_vector(handle);
+                let v = self.heap.get_vector(handle);
                 let idx = self.register(first_reg as usize + 1).get_int(self)?;
                 let idx = if idx >= 0 { idx } else { v.len() as i64 + idx };
                 let res = if idx >= 0 {
@@ -53,7 +53,7 @@ impl<ENV> GVm<ENV> {
                 Ok(res)
             }
             2 => {
-                let v = self.heap().get_vector(handle);
+                let v = self.heap.get_vector(handle);
                 let idx = self.register(first_reg as usize + 1).get_int(self)?;
                 let idx = if idx >= 0 { idx } else { v.len() as i64 + idx };
                 let res = if idx >= 0 {

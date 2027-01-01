@@ -1,4 +1,4 @@
-use slvm::{CallFuncSig, Chunk, GVm, Interned, Value, from_i56};
+use slvm::{CallFuncSig, Chunk, GVm, Interned, Rooted, Value, from_i56};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -513,13 +513,12 @@ Section: pair
 Example:
 (test::assert-equal '(1 2 3) (cons 1 (list 2 3)))
 (test::assert-equal (cons 1 (cons 2 (cons 3 '()))) '(1 2 3))
-(test::assert-equal (cons 1 2) (1 . 2))
-(test::assert-equal (cons 1 nil) (1))
-(test::assert-equal (cons nil 2) (nil . 3))
-(test::assert-equal (cons nil nil) (nil))
+(test::assert-equal (cons 1 2) '(1 . 2))
+(test::assert-equal (cons 1 nil) '(1))
+(test::assert-equal (cons nil 2) '(nil . 2))
+(test::assert-equal (cons nil nil) '(nil))
 (test::assert-equal (cons 1 (cons 2 (cons 3 (cons 4 nil)))) '(1 2 3 4))
-(test::assert-equal (cons 1 2) (1 . 2))
-(test::assert-equal (cons 1 '(2 3 4)) (1 2 3 4))
+(test::assert-equal (cons 1 '(2 3 4)) '(1 2 3 4))
 "#),
             car: add_special(vm, "car", "Usage: (car pair)
 
@@ -1284,6 +1283,12 @@ impl CompileState {
         self.symbols.borrow().regs_count()
     }
 
+    /// Count register reg in: call this for every register the chunk uses, except those compile is
+    /// given.  The VM (and its garbage collector) does not know of others.
+    pub fn use_reg(&mut self, reg: usize) {
+        self.max_regs = self.max_regs.max(reg);
+    }
+
     pub fn get_symbol(&self, sym: Interned) -> Option<usize> {
         self.symbols.borrow().data.borrow().syms.get(&sym).copied()
     }
@@ -1339,7 +1344,7 @@ pub struct CompileEnvironment {
     /// e.g. make sure nothing can write to stdout; this field tracks the [`Value`]
     /// the function *should* point to so the user can swap that back in when they
     /// no longer want it to be a noop.
-    noop_map: HashMap<String, Value>,
+    noop_map: HashMap<String, Rooted>,
 }
 
 impl Default for CompileEnvironment {
@@ -1394,13 +1399,13 @@ impl CompileEnvironment {
 
     /// Set a given function's original [`Value`] function so that it can be replaced
     /// with noop fn but mapped back later.
-    pub fn save_noop(&mut self, s: String, v: Value) -> Option<Value> {
+    pub fn save_noop(&mut self, s: String, v: Rooted) -> Option<Rooted> {
         self.noop_map.insert(s, v)
     }
 
     /// Removes a key from the map, returning the value at the key if the key was previously
     /// in the map. This is that original function's [`Value`].
-    pub fn remove_noop(&mut self, t: impl AsRef<str>) -> Option<Value> {
+    pub fn remove_noop(&mut self, t: impl AsRef<str>) -> Option<Rooted> {
         self.noop_map.remove(t.as_ref())
     }
 }
@@ -1424,7 +1429,9 @@ pub trait SloshVmTrait {
 pub fn new_slosh_vm() -> SloshVm {
     let temp_env = CompileEnvironment::new();
     let mut vm = GVm::new_with_env(temp_env);
+    let scope = vm.begin_scope();
     let specials = Specials::new(&mut vm);
+    vm.end_scope(scope);
     vm.env_mut().specials = Some(specials);
     vm
 }

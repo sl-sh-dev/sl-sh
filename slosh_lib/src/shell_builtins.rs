@@ -18,21 +18,14 @@ fn sh(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
     for fd in fds_close {
         let _ = Sys::close_fd(fd);
     }
-    // The files are sticky (kept by the GC, which can't see them in result) until they are in
-    // the vector returned.
-    let files = result.clone();
-    let value = status.map(|status| {
+    status.map(|status| {
         if result.is_empty() {
             status.into()
         } else {
             result.insert(0, status.into());
             vm.alloc_vector(result)
         }
-    });
-    for file in files {
-        vm.heap_unsticky(file);
-    }
-    value
+    })
 }
 
 /// Build the command for sh and run it.  A keyword :< :> :N< or :N> is a pipe to fd N (0 for
@@ -66,9 +59,7 @@ fn sh_run(
                                 VMError::new_compile(format!("sh: to buf reader failed {e:?}"))
                             })?;
                         }
-                        let file = vm.alloc_io(file);
-                        vm.heap_sticky(file);
-                        result.push(file);
+                        result.push(vm.alloc_io(file));
                         continue;
                     }
                     None => format!(":{key}"),

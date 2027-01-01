@@ -171,4 +171,7 @@ const TYPE_BASE: OpCode = STRING_BASE + 1;
 /// TYPE A B - R(A) = type(R(B)) as a StringConst
 pub const TYPE: OpCode = TYPE_BASE;
 
-pub const MAX_OP_CODE: OpCode = TYPE_BASE;
+/// ERRDONE - An error handler has returned (only in a chunk the VM makes for it).
+pub const ERRDONE: OpCode = TYPE_BASE + 1;
+
+pub const MAX_OP_CODE: OpCode = ERRDONE;

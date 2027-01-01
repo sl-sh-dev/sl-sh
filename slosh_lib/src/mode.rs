@@ -112,6 +112,10 @@ fn uses_special_or_macro(env: &SloshVm, form: Value) -> bool {
 /// run code while compiling).  Only the first form is checked because later forms can depend on
 /// it (a function it defines, for instance).
 pub fn check_lisp(text: &str, env: &mut SloshVm) -> Result<(), String> {
+    env.with_scope(|env| check_lisp_inner(text, env))
+}
+
+fn check_lisp_inner(text: &str, env: &mut SloshVm) -> Result<(), String> {
     let reader = Reader::from_string(text.to_string(), env, "", 1, 0);
     let forms: Result<Vec<_>, _> = reader.collect();
     let forms = forms.map_err(|err| format!("Reader error: {err}"))?;

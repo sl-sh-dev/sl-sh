@@ -15,6 +15,7 @@ pub fn mk_state(
     let mut new_state =
         CompileState::new_state(state.chunk.file_name, line, Some(state.symbols.clone()));
     let args_iter: Vec<Value> = get_args_iter(env, args, "fn")?.collect();
+    env.keep_all(&args_iter);
     let mut opt = false;
     let mut rest = false;
     let mut opt_comps = Vec::new();
@@ -157,9 +158,7 @@ pub(crate) fn compile_fn(
     }
     new_state.chunk.input_regs = reserved;
     new_state.chunk.extra_regs = new_state.max_regs - reserved;
-    env.pause_gc();
     let lambda = env.alloc_lambda(Arc::new(new_state.chunk));
-    env.unpause_gc();
     if is_macro {
         // Unwrap safe since we just allocated lambda on the heap.
         env.set_heap_property(lambda, ":macro", Value::True);

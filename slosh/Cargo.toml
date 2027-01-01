@@ -27,6 +27,7 @@ lazy_static = { workspace = true, optional = true }
 env_logger = { workspace = true, optional = true }
 
 [dev-dependencies]
+nix = { workspace = true, features = ["fs", "poll", "signal", "term"] }
 tempfile = { workspace = true }
 temp-env = { workspace = true }
 criterion = { workspace = true }

@@ -1,0 +1,16 @@
+#!/usr/bin/env slosh
+; Regression: a comp-time form inside a nested fn body runs its inner chunk
+; while the enclosing do form is still compiling - f1's and g's lambdas are
+; only constants of a chunk that has not run - so the churn's collects sweep
+; them and (f1 1) dies with "not a lambda!".  The compiler now keeps
+; its constants while the inner chunk runs.
+
+(load "test.slosh")
+(import test)
+
+(defn churn (n) (if (> n 0) (do (list 1 (str n) (fn () n)) (churn (- n 1))) nil))
+(def f1 nil) (def g nil)
+(do (set! f1 (fn (x) (+ x 1))) (set! g (fn () (comp-time (churn 5000) nil) 7)))
+(churn 5000)
+(assert-true (= (f1 1) 2))
+(assert-equal 7 (g))

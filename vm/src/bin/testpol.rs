@@ -23,7 +23,6 @@ fn main() -> Result<(), VMError> {
         (println pu)))
              */
     let mut vm = Vm::new();
-    //vm.pause_gc();
     let mut chunk = Chunk::new("no_file", 1);
     chunk.extra_regs = 150;
     let n = chunk.add_constant(500_000.into()) as u16;
@@ -95,9 +94,10 @@ fn main() -> Result<(), VMError> {
     //chunk.encode_jump_offset(-57)?;
 
     chunk.encode1(SRET, 5, None)?;
+    chunk.extra_regs = 103;
 
     let chunk = Arc::new(chunk);
-    match vm.execute(chunk.clone()) {
+    match vm.execute_chunk(chunk.clone()) {
         Err(e) => {
             println!("ERROR: {e}");
             chunk

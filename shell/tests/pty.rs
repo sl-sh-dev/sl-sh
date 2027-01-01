@@ -6,47 +6,10 @@
 #![cfg(unix)]
 
 use nix::libc;
-use nix::pty::{OpenptyResult, openpty};
-use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// How long to wait for text before failing.
-const WAIT: Duration = Duration::from_secs(10);
-
-/// A program running on a pseudo-terminal, and everything it has written so far.
-struct Term {
-    master: std::fs::File,
-    child: Child,
-    out: String,
-    /// How much of out expect has already matched (each expect looks after it).
-    seen: usize,
-    /// The number of the last sync.
-    syncs: u32,
-    _home: tempdir::Dir,
-}
-
-mod tempdir {
-    /// A directory removed when dropped: the HOME of a test, so no real config is read.
-    pub struct Dir(pub std::path::PathBuf);
-
-    impl Dir {
-        pub fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("shell-pty-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("temp dir");
-            Self(dir)
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
+mod term;
+use term::Term;
 
 /// The shell to test: PTY_TEST_SHELL (another build, to see a test fail without its fix), or
 /// this crate's.
@@ -54,203 +17,21 @@ fn shell_path() -> String {
     std::env::var("PTY_TEST_SHELL").unwrap_or_else(|_| env!("CARGO_BIN_EXE_shell").to_owned())
 }
 
-impl Term {
-    /// Start program with args on a new pty, in a new session (the pty is its controlling
-    /// terminal), with HOME a fresh empty directory and a plain prompt, and the signals in
-    /// ignore ignored (as a program that started it could leave them).
-    fn start(name: &str, program: &str, args: &[&str], ignore: &'static [i32]) -> Self {
-        let home = tempdir::Dir::new(name);
-        let OpenptyResult { master, slave } = openpty(None, None).expect("openpty");
-        // Not left open in the program (nor in another test's: tests run in parallel).
-        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
-            // SAFETY: fcntl only takes integers.
-            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        }
-        let slave_fd = |fd: &OwnedFd| Stdio::from(fd.try_clone().expect("dup"));
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .env("HOME", &home.0)
-            .env("PS1", "$ ")
-            .env("TERM", "xterm")
-            .env_remove("ENV")
-            .current_dir(&home.0)
-            .stdin(slave_fd(&slave))
-            .stdout(slave_fd(&slave))
-            .stderr(slave_fd(&slave));
-        // SAFETY: setsid, ioctl and signal are async-signal-safe and only take integers.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                for &sig in ignore {
-                    libc::signal(sig, libc::SIG_IGN);
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn().expect("start the program");
-        drop(slave);
-        let master = std::fs::File::from(master);
-        // SAFETY: fcntl only takes integers.
-        unsafe {
-            let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
-            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-        Self {
-            master,
-            child,
-            out: String::new(),
-            seen: 0,
-            syncs: 0,
-            _home: home,
-        }
-    }
-
-    /// `shell -i` on a new pty, at its first prompt.
-    fn shell(name: &str) -> Self {
-        Self::shell_ignoring(name, &[])
-    }
-
-    /// `shell -i` started with the signals in ignore ignored, at its first prompt.
-    fn shell_ignoring(name: &str, ignore: &'static [i32]) -> Self {
-        let mut term = Self::start(name, &shell_path(), &["-i"], ignore);
-        term.sync();
-        term
-    }
-
-    /// Read what the program wrote, waiting up to wait for something.  Answers the line
-    /// editor's cursor position queries (the cursor is said to be at the start of a line).
-    fn read_some(&mut self, wait: Duration) {
-        let mut fds = [libc::pollfd {
-            fd: self.master.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        let ms = wait.as_millis().min(i32::MAX as u128) as i32;
-        // SAFETY: fds is one valid pollfd.
-        if unsafe { libc::poll(fds.as_mut_ptr(), 1, ms) } <= 0 {
-            return;
-        }
-        let mut buf = [0u8; 4096];
-        // (A bounded number of reads: a program that floods the terminal doesn't hold the test
-        // here for good.)
-        for _ in 0..256 {
-            let Ok(n) = self.master.read(&mut buf) else {
-                break;
-            };
-            if n == 0 {
-                break;
-            }
-            let text = String::from_utf8_lossy(&buf[..n]);
-            for _ in 0..text.matches("\x1b[6n").count() {
-                let _ = self.master.write_all(b"\x1b[1;1R");
-            }
-            self.out.push_str(&text);
-        }
-    }
-
-    /// Wait until the output (after what earlier expects matched) has text; fail the test
-    /// with everything written so far if it doesn't come.
-    fn expect(&mut self, text: &str) {
-        let start = Instant::now();
-        loop {
-            if let Some(at) = self.out[self.seen..].find(text) {
-                self.seen += at + text.len();
-                return;
-            }
-            let left = WAIT.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                panic!(
-                    "waited for {text:?}; the terminal had (after {} bytes matched):\n{:?}",
-                    self.seen,
-                    &self.out[self.seen..]
-                );
-            }
-            self.read_some(left.min(Duration::from_millis(100)));
-        }
-    }
-
-    /// Wait a while, reading (and answering the line editor) meanwhile: a test must not
-    /// just sleep, or the line editor waits for its answer and is still reading the line.
-    fn pause(&mut self, wait: Duration) {
-        let start = Instant::now();
-        while start.elapsed() < wait {
-            self.read_some(wait.saturating_sub(start.elapsed()));
-        }
-    }
-
-    /// Type text (a line ends with \r, as the Enter key sends).
-    fn send(&mut self, text: &str) {
-        self.master
-            .write_all(text.as_bytes())
-            .expect("write to the pty");
-    }
-
-    /// Type a command line and wait for its output to have text.
-    fn run(&mut self, line: &str, expect: &str) {
-        self.send(&format!("{line}\r"));
-        self.expect(expect);
-    }
-
-    /// Wait until the shell has run everything typed so far and is reading again: run an echo
-    /// and wait for what it prints.  (The prompt can't be waited for: the line editor writes
-    /// it again for each key.  The echo's own text, as typed, is not what it prints.)
-    fn sync(&mut self) {
-        self.syncs += 1;
-        let n = self.syncs;
-        self.run(&format!("echo sync-$(({n}*1))"), &format!("sync-{n}\r\n"));
-    }
-
-    /// Type a command line, sync, and return everything written in between.
-    fn output_of(&mut self, line: &str) -> String {
-        let from = self.seen;
-        self.send(&format!("{line}\r"));
-        self.sync();
-        self.out[from..self.seen].to_owned()
-    }
-
-    /// Wait for the program to exit; its status.
-    fn wait_exit(&mut self) -> std::process::ExitStatus {
-        let start = Instant::now();
-        loop {
-            self.read_some(Duration::from_millis(50));
-            if let Some(status) = self.child.try_wait().expect("wait") {
-                return status;
-            }
-            assert!(
-                start.elapsed() < WAIT,
-                "the program didn't exit:\n{:?}",
-                self.out
-            );
-        }
-    }
+/// `shell -i` on a new pty, at its first prompt.
+fn shell(name: &str) -> Term {
+    shell_ignoring(name, &[])
 }
 
-impl Drop for Term {
-    fn drop(&mut self) {
-        // Everything in the program's session: the shell's jobs, and a shell started by the
-        // program (the program is the session's leader: its pid is the session's id).
-        let _ = Command::new("pkill")
-            .args(["-9", "-s", &self.child.id().to_string()])
-            .status();
-        let _ = self.child.kill();
-        // Read while waiting: on macOS a process exiting waits for the output it left on its
-        // terminal to be read.
-        let start = Instant::now();
-        while start.elapsed() < WAIT {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            self.read_some(Duration::from_millis(20));
-        }
-    }
+/// `shell -i` started with the signals in ignore ignored, at its first prompt.
+fn shell_ignoring(name: &str, ignore: &'static [i32]) -> Term {
+    let mut term = Term::start(name, &shell_path(), &["-i"], ignore);
+    term.sync();
+    term
 }
 
 #[test]
 fn prompt_and_command() {
-    let mut term = Term::shell("prompt");
+    let mut term = shell("prompt");
     term.run("echo hi-$((1+2))", "hi-3\r\n");
     term.send("exit\r");
     assert!(term.wait_exit().success());
@@ -261,7 +42,7 @@ fn prompt_and_command() {
 /// stops, instead of reading an error (EIO).
 #[test]
 fn background_read_stops_even_if_the_shell_started_ignoring_ttin() {
-    let mut term = Term::shell_ignoring("m7", &[libc::SIGTTIN, libc::SIGTTOU]);
+    let mut term = shell_ignoring("m7", &[libc::SIGTTIN, libc::SIGTTOU]);
     term.send("cat &\r");
     term.sync();
     term.run("sleep 1; jobs", "Stopped");
@@ -275,7 +56,7 @@ fn background_read_stops_even_if_the_shell_started_ignoring_ttin() {
 /// current one (`+`), and fg continues it, as in bash and dash.
 #[test]
 fn the_stopped_job_is_current() {
-    let mut term = Term::shell("m8");
+    let mut term = shell("m8");
     term.send("sleep 30\r");
     term.pause(Duration::from_millis(500));
     term.send("\x1a");
@@ -300,7 +81,7 @@ fn the_stopped_job_is_current() {
 /// for reading and writing so the open doesn't wait).
 #[test]
 fn ctrl_c_stops_a_builtin_blocked_writing() {
-    let mut term = Term::shell("l23");
+    let mut term = shell("l23");
     term.send("mkfifo f; exec 7<>f\r");
     term.sync();
     term.send("while :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done >&7\r");
@@ -315,7 +96,7 @@ fn ctrl_c_stops_a_builtin_blocked_writing() {
 /// (3 and up; bash's user, 10 and up).
 #[test]
 fn low_fds_are_the_users() {
-    let mut term = Term::shell("fd34");
+    let mut term = shell("fd34");
     term.run(
         "exec 3>x 4>y 10>z 11>w; echo 3 >&3; echo 4 >&4; echo 10 >&10; echo 11 >&11; cat x y z w",
         "3\r\n4\r\n10\r\n11\r\n",
@@ -383,7 +164,7 @@ fn a_signal_at_the_prompt_leaves_the_terminal_as_it_was() {
 /// in the shell.
 #[test]
 fn a_newline_after_ctrl_c() {
-    let mut term = Term::shell("l27");
+    let mut term = shell("l27");
     for line in [
         "sleep 30",
         "echo x$(sleep 30)y",
@@ -431,7 +212,7 @@ fn exec_after_set_plus_m_gives_the_terminal_back() {
 /// once, at start-up).
 #[test]
 fn histfile_set_at_the_prompt_is_used() {
-    let mut term = Term::shell("histfile");
+    let mut term = shell("histfile");
     term.send("HISTFILE=$PWD/other_history\r");
     term.sync();
     term.send("echo marker-$((2+3))\r");
@@ -448,7 +229,7 @@ fn histfile_set_at_the_prompt_is_used() {
 /// the line goes on (as dash; bash goes on without running it).
 #[test]
 fn an_int_trap_runs_and_the_line_goes_on() {
-    let mut term = Term::shell("int-trap");
+    let mut term = shell("int-trap");
     term.send("trap 'echo trapped-$((1+1))' INT\r");
     term.sync();
     term.send("sleep 30; echo after-$((2+1))\r");
@@ -465,7 +246,7 @@ fn an_int_trap_runs_and_the_line_goes_on() {
 /// default is set before a history file is loaded: the file keeps all its lines.
 #[test]
 fn history_follows_histfile_only_and_histsize() {
-    let mut term = Term::shell("histsize");
+    let mut term = shell("histsize");
     term.send("mkdir h2; HISTSIZE=5000\r");
     term.sync();
     term.send("HOME=$PWD/h2\r");

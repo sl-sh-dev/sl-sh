@@ -69,7 +69,11 @@ impl<ENV> Iterator for PairIter<'_, ENV> {
                     self.current = Some(cdr);
                     Some(car)
                 }
-                // TODO: Handle List?
+                Value::List(_, _) => {
+                    let (car, cdr) = current.get_pair(self.vm).expect("a list");
+                    self.current = Some(cdr);
+                    Some(car)
+                }
                 Value::Nil => None,
                 _ => {
                     let cur = Some(current);
@@ -471,6 +475,10 @@ impl Value {
                         res.push_str(&car.display_value(vm));
                         cdr = ncdr;
                     }
+                    Value::List(_, _) => {
+                        list_out_iter(vm, res, &mut cdr.iter(vm));
+                        break;
+                    }
                     _ => {
                         res.push_str(". ");
                         res.push_str(&cdr.display_value(vm));
@@ -603,16 +611,14 @@ impl Value {
 
     pub fn is_proper_list<ENV>(&self, vm: &GVm<ENV>) -> bool {
         // does not detect empty (nil) lists on purpose.
-        if let Value::Pair(handle) = self {
-            let (_car, cdr) = vm.get_pair(*handle);
-            if cdr.is_nil() {
-                true
-            } else {
-                cdr.is_proper_list(vm)
+        let mut rest = *self;
+        while let Value::Pair(handle) = rest {
+            rest = vm.get_pair(handle).1;
+            if rest.is_nil() {
+                return true;
             }
-        } else {
-            matches!(self, Value::List(_, _))
         }
+        matches!(rest, Value::List(_, _))
     }
 
     /**

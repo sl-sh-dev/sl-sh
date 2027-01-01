@@ -80,13 +80,14 @@ pub fn noop_swap_internal(
         // the value for fcn name is the same as noop slot, this means the function
         // is currently set to noop
         if let Some(original_value) = environment.env_mut().remove_noop(fcn) {
-            environment.set_global(sym_slot, original_value);
+            environment.set_global(sym_slot, original_value.value());
             return Ok(Value::True);
         }
-    } else if matches!(force_noop, NoopSwap::MakeNoop) {
+    } else if inplace_val != noop_val && matches!(force_noop, NoopSwap::MakeNoop) {
         // value is *not* noop, save off the original value and then replace the slot with the
         // noop value.
-        let _ = environment.env_mut().save_noop(fcn, inplace_val);
+        let original = environment.root(inplace_val);
+        let _ = environment.env_mut().save_noop(fcn, original);
         environment.set_global(sym_slot, noop_val);
         return Ok(Value::True);
     }
@@ -294,26 +295,11 @@ fn expand_macro(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
                 if let Some(idx) = vm.global_intern_slot(i) {
                     let car = vm.get_global(idx);
                     match car {
-                        Value::Lambda(h) => {
-                            let l = vm.get_lambda(h);
+                        Value::Lambda(_) | Value::Closure(_) => {
                             let args: Vec<Value> = cdr.iter(vm).collect();
-                            match vm.do_call(l, &args[..], None) {
-                                Ok(v) => Ok(v),
-                                Err(e) => {
-                                    Err(VMError::new_vm(format!("expand-macro: error on call {e}")))
-                                }
-                            }
-                        }
-                        Value::Closure(h) => {
-                            let (l, tcaps) = vm.get_closure(h);
-                            let caps = Vec::from(tcaps);
-                            let args: Vec<Value> = cdr.iter(vm).collect();
-                            match vm.do_call(l, &args[..], Some(&caps[..])) {
-                                Ok(v) => Ok(v),
-                                Err(e) => {
-                                    Err(VMError::new_vm(format!("expand-macro: error on call {e}")))
-                                }
-                            }
+                            vm.call_value(car, &args).map_err(|e| {
+                                VMError::new_vm(format!("expand-macro: error on call {e}"))
+                            })
                         }
                         _ => Err(VMError::new_vm("expand-macro: not a callable".to_string())),
                     }

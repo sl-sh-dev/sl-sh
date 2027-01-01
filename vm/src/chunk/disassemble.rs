@@ -838,6 +838,10 @@ impl Chunk {
                 println!();
                 Ok(false)
             }
+            ERRDONE => {
+                println!("ERRDONE");
+                Ok(false)
+            }
             _ => Err(VMError::new_chunk(format!("ERROR: unknown opcode {op}"))),
         }
     }

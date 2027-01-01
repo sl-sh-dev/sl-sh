@@ -1319,10 +1319,12 @@ impl<'vm> Reader<'vm> {
     }
 
     fn read_form(&mut self) -> Result<Option<Value>, ReadError> {
-        self.vm.pause_gc();
+        let scope = self.vm.begin_scope();
         let mut buffer = String::new();
         let res = self.read_inner(&mut buffer, false, ReadReturn::None);
-        self.vm.unpause_gc();
+        // Keep the form, not each part of it.
+        self.vm
+            .end_scope_with(scope, &res.as_ref().ok().copied().flatten());
         res
     }
 }
@@ -1381,15 +1383,11 @@ mod tests {
     fn read_test(vm: &mut SloshVm, text: &'static str) -> Result<Value, ReadError> {
         let reader = Reader::from_string(text.to_string(), vm, "", 1, 0);
         let exps: Vec<Value> = reader.collect::<Result<Vec<Value>, ReadError>>()?;
-        // Don't exit early without unpausing....
-        vm.pause_gc();
-        let res = if exps.len() == 1 {
+        if exps.len() == 1 {
             Ok(exps[0])
         } else {
             Ok(vm.alloc_vector_ro(exps))
-        };
-        vm.unpause_gc();
-        res
+        }
     }
 
     fn tokenize(vm: &mut SloshVm, input: &'static str) -> Vec<String> {

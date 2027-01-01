@@ -1,0 +1,32 @@
+#!/usr/bin/env slosh
+; Regression: Lisp data that the compiler and builtins read while Lisp code runs,
+; and that this code drops or changes.
+
+(load "test.slosh")
+(import test)
+
+; A form that only the compiler holds, with a part that runs while it compiles.
+(assert-equal "xypq"
+  (eval (list 'do (list 'comp-time (list 'str "a" "b")) (list 'str (str "x" "y") (str "p" "q")))))
+
+; A macro that changes the form it is in.
+(def form nil)
+(def evil (macro () (xdr! (cdr form) nil) (list (str "j" 1) (str "j" 2) (vec 1 2 3)) nil))
+(set! form (list 'do (list 'evil) (list 'str (str "a" "b") (str "c" "d")) (list 'str (str "e" "f"))))
+(assert-equal "ef" (eval form))
+
+; apply's list, taken apart by the function it calls.
+(def lst nil)
+(set! lst
+  (list (str "abcd")
+        (let (n (str "n" "m"))
+          (fn (c) (xdr! lst nil) (xar! lst nil) (list (str "j" 1) (str "j" 2)) (str c n)))))
+(assert-equal "anmbnmcnmdnm" (apply str-map lst))
+
+; The function noop-fn replaces, a second noop-fn must not lose it.
+(def original (let (z (str "cap" "tured")) (fn (x) (str x z))))
+(noop-fn "original")
+(noop-fn "original")
+(def junk (list (str "a" 1) (str "b" 2) [1 2 (str "c" 3)]))
+(un-noop-fn "original")
+(assert-equal "hello captured" (original "hello "))

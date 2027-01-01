@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use compile_state::state::{CompileState, Namespace, SloshVm, SloshVmTrait};
 use slvm::opcodes::*;
-use slvm::{Handle, VMError, VMResult, Value, from_i56};
+use slvm::{VMError, VMResult, Value, from_i56};
 
 use crate::backquote;
 use crate::compile::compile_call::{
@@ -14,7 +14,7 @@ use crate::compile::compile_let::{compile_let, compile_let_while};
 use crate::compile::compile_math::compile_math;
 use crate::compile::compile_seq::{compile_cons, compile_vec};
 use crate::compile::compile_store::{compile_def, compile_set};
-use crate::load_eval::{exec_unrooted_chunk, get_load_name, load_one_expression};
+use crate::load_eval::{get_load_name, load_one_expression};
 use crate::pass1::pass1;
 
 mod compile_call;
@@ -131,6 +131,14 @@ fn compile_special(
                 if cdr.len() <= 1 {
                     return Err(VMError::new_compile("Requires at least two arguments."));
                 } else {
+                    // Operands are evaluated into registers, never in tail
+                    // position: a call among them must run as a regular call
+                    // so the comparison still sees its result (str does the
+                    // same).  Leaving tail set compiled an operand call as a
+                    // tail call, and the form returned the call's value
+                    // instead of the comparison's.
+                    let tail = state.tail;
+                    state.tail = false;
                     let mut max = 0;
                     for (i, v) in cdr.iter().enumerate() {
                         compile(env, state, *v, result + i + 1)?;
@@ -143,12 +151,16 @@ fn compile_special(
                         max as u16,
                         env.own_line(),
                     )?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().equal => {
                 if cdr.len() <= 1 {
                     return Err(VMError::new_compile("Requires at least two arguments. 2"));
                 } else {
+                    // Operands are not tail calls (see eq).
+                    let tail = state.tail;
+                    state.tail = false;
                     let mut max = 0;
                     for (i, v) in cdr.iter().enumerate() {
                         compile(env, state, *v, result + i + 1)?;
@@ -161,12 +173,16 @@ fn compile_special(
                         max as u16,
                         env.own_line(),
                     )?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().type_ => {
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 } else {
+                    // Operands are not tail calls (see eq).
+                    let tail = state.tail;
+                    state.tail = false;
                     compile(env, state, cdr[0], result + 1)?;
                     state.chunk.encode2(
                         TYPE,
@@ -174,16 +190,21 @@ fn compile_special(
                         (result + 1) as u16,
                         env.own_line(),
                     )?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().not => {
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 } else {
+                    // Operands are not tail calls (see eq).
+                    let tail = state.tail;
+                    state.tail = false;
                     compile(env, state, cdr[0], result + 1)?;
                     state
                         .chunk
                         .encode2(NOT, result as u16, (result + 1) as u16, env.own_line())?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().err => {
@@ -191,6 +212,9 @@ fn compile_special(
                 if len != 1 && len != 2 {
                     return Err(VMError::new_compile("Requires one or two arguments."));
                 } else {
+                    // Operands are not tail calls (see eq).
+                    let tail = state.tail;
+                    state.tail = false;
                     if len == 2 {
                         compile(env, state, cdr[0], result)?;
                         compile(env, state, cdr[1], result + 1)?;
@@ -202,6 +226,7 @@ fn compile_special(
                     state
                         .chunk
                         .encode2(ERR, result as u16, (result + 1) as u16, env.own_line())?;
+                    state.tail = tail;
                 }
             }
             Value::Special(i) if i == env.specials().and => {
@@ -234,13 +259,18 @@ fn compile_special(
                 compile_let_while(env, state, cdr, result)?;
             }
             Value::Special(i) if i == env.specials().call_cc => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 }
                 compile(env, state, cdr[0], result)?;
+                // The call frame and the continuation.
+                state.use_reg(result + 1);
                 state
                     .chunk
                     .encode2(CCC, result as u16, result as u16, env.own_line())?;
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().defer => {
                 if !cdr.is_empty() {
@@ -254,16 +284,24 @@ fn compile_special(
                 }
             }
             Value::Special(i) if i == env.specials().on_error => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 }
                 compile(env, state, cdr[0], result)?;
                 state.chunk.encode1(ONERR, result as u16, env.own_line())?;
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().get => {
+                let tail = state.tail;
+                state.tail = false;
                 compile_get(env, state, cdr, result)?;
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().mk_err => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.is_empty() || cdr.len() > 2 {
                     return Err(VMError::new_compile(
                         "Wrong number of ars (requires one or two).",
@@ -273,6 +311,7 @@ fn compile_special(
                     if cdr.len() == 2 {
                         compile(env, state, cdr[1], result + 2)?;
                     } else {
+                        state.use_reg(result + 2);
                         state
                             .chunk
                             .encode1(REGN, result as u16 + 2, env.own_line())?
@@ -285,8 +324,11 @@ fn compile_special(
                         env.own_line(),
                     )?;
                 }
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().is_err => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 } else {
@@ -298,8 +340,11 @@ fn compile_special(
                         env.own_line(),
                     )?;
                 }
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().is_ok => {
+                let tail = state.tail;
+                state.tail = false;
                 if cdr.len() != 1 {
                     return Err(VMError::new_compile("Requires one argument."));
                 } else {
@@ -311,6 +356,7 @@ fn compile_special(
                         env.own_line(),
                     )?;
                 }
+                state.tail = tail;
             }
             Value::Special(i) if i == env.specials().ret => {
                 if cdr.len() != 1 {
@@ -358,13 +404,21 @@ fn compile_special(
                     let last_thing = cdr.len() - 1;
                     let old_tail = state.tail;
                     state.tail = false;
+                    // Restore the namespace on every path: a compile error in the
+                    // body would otherwise leave it set, and the namespace is VM
+                    // state that outlives the aborted chunk (unlike state.tail).
+                    let mut compiled = Ok(());
                     for (i, r) in cdr[1..].iter().enumerate() {
                         if i == last_thing {
                             state.tail = old_tail;
                         }
-                        compile(env, state, *r, result)?;
+                        if let Err(e) = compile(env, state, *r, result) {
+                            compiled = Err(e);
+                            break;
+                        }
                     }
                     env.env_mut().set_namespace(old_ns);
+                    compiled?;
                 }
             }
             Value::Special(i) if i == env.specials().import => {
@@ -394,31 +448,9 @@ fn compile_special(
                         "load: wrong number of args, expected one",
                     ));
                 }
-                let raw_name = {
-                    let old_name = state.chunk.file_name;
-                    let mut name_state = CompileState::new_state(old_name, env.line_num(), None);
-                    name_state.chunk.dbg_args = Some(Vec::new());
-                    load_one_expression(
-                        env,
-                        &mut name_state,
-                        0,
-                        cdr[0].unref(env),
-                        old_name,
-                        None,
-                        true,
-                    )?;
-                    exec_unrooted_chunk(env, Arc::new(name_state.chunk))?
-                };
-                let name = get_load_name(env, raw_name)?;
-                let old_line_num = env.line_num();
-                env.set_line_num(1);
-                let mut load_state = CompileState::new_state(name, 1, None);
-                load_state.chunk.dbg_args = Some(Vec::new());
-                crate::load_eval::load(env, &mut load_state, name, 0)?;
-                load_state.chunk.encode0(RET, env.own_line())?;
-                env.set_line_num(old_line_num);
-                let load = env.alloc_lambda(Arc::new(load_state.chunk));
+                let load = compile_load(env, state, cdr[0])?;
                 let load_const = state.add_constant(load);
+                state.use_reg(result + 1);
                 state
                     .chunk
                     .encode2(CONST, result as u16 + 1, load_const as u16, env.own_line())?;
@@ -430,17 +462,7 @@ fn compile_special(
                         "comp-time: wrong number of args, expected at least one",
                     ));
                 }
-                let mut last = Value::Nil;
-                let mut doc_string = state.doc_string;
-                for exp in cdr {
-                    let name = state.chunk.file_name;
-                    let mut state = CompileState::new_state(name, env.line_num(), None);
-                    state.chunk.dbg_args = Some(Vec::new());
-                    let new_doc_string =
-                        load_one_expression(env, &mut state, 0, *exp, name, doc_string, true)?;
-                    doc_string = new_doc_string;
-                    last = exec_unrooted_chunk(env, Arc::new(state.chunk))?;
-                }
+                let last = run_comp_time(env, state, cdr)?;
                 compile(env, state, last, result)?;
             }
             Value::Special(i) => panic!("Unknown special {} is not special!", env.get_interned(i)),
@@ -448,6 +470,63 @@ fn compile_special(
         }
     }
     Ok(())
+}
+
+/// Compile the script named by exp into a lambda.
+fn compile_load(env: &mut SloshVm, state: &CompileState, exp: Value) -> VMResult<Value> {
+    let old_name = state.chunk.file_name;
+    let mut name_state = CompileState::new_state(old_name, env.line_num(), None);
+    name_state.chunk.dbg_args = Some(Vec::new());
+    let exp = exp.unref(env);
+    load_one_expression(env, &mut name_state, 0, exp, old_name, None, true)?;
+    let raw_name = env.execute_chunk(Arc::new(name_state.chunk))?;
+    let name = get_load_name(env, raw_name)?;
+    let old_line_num = env.line_num();
+    env.set_line_num(1);
+    let mut load_state = CompileState::new_state(name, 1, None);
+    load_state.chunk.dbg_args = Some(Vec::new());
+    // Compile the script's forms at 1: the wrapper's R(0) is the callframe
+    // slot - make_call puts the frame there and the return reads it back -
+    // so the script's code must never write over it.  It did (result 0, no
+    // input_regs): the wrapper's return then found no frame, and the exec
+    // loop returned Ok(()) - ending the enclosing chunk and silently dropping
+    // the rest of the form ((do (load q) (prn "after")) printed nothing).
+    //
+    // The wrapper returns like a fn body does: SRET writes the result into
+    // the callframe slot, which is what lets the caller's own terminator see
+    // no frame and end the chunk.  A plain RET left the frame in place and
+    // the enclosing chunk's terminator read it back, looping forever.
+    //
+    // The fallible part runs in a closure so the line number below is restored
+    // on every path: a `?` would otherwise leave it at 1 and mislabel
+    // diagnostics for the rest of the session.
+    let compiled = (|env: &mut SloshVm, load_state: &mut CompileState| -> VMResult<()> {
+        crate::load_eval::load(env, load_state, name, 1)?;
+        if load_state.chunk.code.is_empty() {
+            // A script with no forms: keep the result defined.
+            load_state.chunk.encode1(REGN, 1, env.own_line())?;
+        }
+        load_state.chunk.encode1(SRET, 1, env.own_line())
+    })(env, &mut load_state);
+    env.set_line_num(old_line_num);
+    compiled?;
+    load_state.chunk.input_regs = 1;
+    load_state.chunk.extra_regs = load_state.max_regs.saturating_sub(1);
+    Ok(env.alloc_lambda(Arc::new(load_state.chunk)))
+}
+
+/// Compile and run the forms of a comp-time, returns the last result.
+fn run_comp_time(env: &mut SloshVm, state: &CompileState, cdr: &[Value]) -> VMResult<Value> {
+    let mut last = Value::Nil;
+    let mut doc_string = state.doc_string;
+    for exp in cdr {
+        let name = state.chunk.file_name;
+        let mut inner = CompileState::new_state(name, env.line_num(), None);
+        inner.chunk.dbg_args = Some(Vec::new());
+        doc_string = load_one_expression(env, &mut inner, 0, *exp, name, doc_string, true)?;
+        last = env.execute_chunk(Arc::new(inner.chunk))?;
+    }
+    Ok(last)
 }
 
 pub(crate) fn compile_get(
@@ -473,6 +552,14 @@ pub(crate) fn compile_get(
     Ok(())
 }
 
+/// The items of a form.  Only the form holds them and a macro in it can change the form, so they are
+/// kept.
+fn kept_items(env: &mut SloshVm, form: Value) -> Vec<Value> {
+    let items: Vec<Value> = form.iter(env).collect();
+    env.keep_all(&items);
+    items
+}
+
 fn compile_list(
     env: &mut SloshVm,
     state: &mut CompileState,
@@ -493,20 +580,7 @@ fn compile_list(
                 if let Value::Special(_) = global {
                     compile_special(env, state, global, cdr, result)?;
                 } else if is_macro(env, global) {
-                    let (mac, caps) = match global {
-                        Value::Lambda(h) => (env.get_lambda(h), None),
-                        Value::Closure(h) => {
-                            let (mac, caps) = env.get_closure(h);
-                            // Closures are read only so lets just break the lifetime away vs
-                            // allocate the same thing again...
-                            let caps = unsafe { (caps as *const [Handle]).as_ref().unwrap() };
-                            (mac, Some(caps))
-                        }
-                        _ => panic!("Invalid macro!"),
-                    };
-                    env.pause_gc();
-                    let exp = env.do_call(mac, cdr, caps)?;
-                    env.unpause_gc();
+                    let exp = env.call_value(global, cdr)?;
                     pass1(env, state, exp)?;
                     compile(env, state, exp, result)?
                 } else {
@@ -521,27 +595,23 @@ fn compile_list(
         }
         Value::Builtin(builtin) => compile_call(env, state, Value::Builtin(builtin), cdr, result)?,
         Value::Lambda(h) => compile_call(env, state, Value::Lambda(h), cdr, result)?,
+        Value::Closure(h) => compile_call(env, state, Value::Closure(h), cdr, result)?,
         Value::Continuation(h) => compile_call(env, state, Value::Continuation(h), cdr, result)?,
         Value::Pair(_) | Value::List(_, _) => {
             let (ncar, ncdr) = car.get_pair(env).expect("Pair/List not a Pair or List?");
-            if let Value::List(h, idx) = ncdr {
-                // This unsafe should be fine (it breaks the lifetime away from env) since the
-                // vector that backs a list is read only.
-                // Do this to avoid a useless allocation in the common case (see the code below).
-                let ncdr = unsafe {
-                    (&env.get_vector(h)[idx as usize..] as *const [Value])
-                        .as_ref()
-                        .unwrap()
-                };
-                compile_list(env, state, ncar, ncdr, result)?;
-            } else {
-                let ncdr: Vec<Value> = ncdr.iter(env).collect();
-                compile_list(env, state, ncar, &ncdr[..], result)?;
-            }
+            env.keep(ncar);
+            // What this returns is called: it is not the tail.
+            let tail = std::mem::replace(&mut state.tail, false);
+            let ncdr = kept_items(env, ncdr);
+            compile_list(env, state, ncar, &ncdr, result)?;
+            state.tail = tail;
             compile_call_reg(env, state, result as u16, cdr, result)?
         }
         _ => {
-            println!("Boo, {}", car.display_value(env));
+            return Err(VMError::new_compile(format!(
+                "Not a callable: {}",
+                car.display_value(env)
+            )));
         }
     }
     Ok(())
@@ -568,14 +638,14 @@ pub fn mkconst(
                     .chunk
                     .encode2(REGI, result as u16, i as u16, env.own_line())?;
             } else {
-                let const_i = state.add_constant(exp);
+                let const_i = state.add_constant(env.keep(exp));
                 state
                     .chunk
                     .encode2(CONST, result as u16, const_i as u16, env.own_line())?;
             }
         }
         _ => {
-            let const_i = state.add_constant(exp);
+            let const_i = state.add_constant(env.keep(exp));
             state
                 .chunk
                 .encode2(CONST, result as u16, const_i as u16, env.own_line())?;
@@ -590,27 +660,14 @@ pub fn compile(
     exp: Value,
     result: usize,
 ) -> VMResult<()> {
-    if state.max_regs < result {
-        state.max_regs = result;
-    }
+    state.use_reg(result);
     match exp {
         Value::Pair(_) | Value::List(_, _) => {
             let (car, cdr) = exp.get_pair(env).expect("Pair/List not a Pair or List?");
             env.set_line_val(state, exp);
-            if let Value::List(h, idx) = cdr {
-                // This unsafe should be fine (it breaks the lifetime away from env) since the
-                // vector that backs a list is read only.
-                // Do this to avoid a useless allocation in the common case (see the code below).
-                let cdr = unsafe {
-                    (&env.get_vector(h)[idx as usize..] as *const [Value])
-                        .as_ref()
-                        .unwrap()
-                };
-                compile_list(env, state, car, cdr, result)?;
-            } else {
-                let cdr: Vec<Value> = cdr.iter(env).collect();
-                compile_list(env, state, car, &cdr[..], result)?;
-            }
+            env.keep(car);
+            let cdr = kept_items(env, cdr);
+            compile_list(env, state, car, &cdr, result)?;
         }
         Value::Symbol(i) => {
             if let Some(idx) = state.get_symbol(i) {
@@ -644,14 +701,14 @@ pub fn compile(
                     .chunk
                     .encode2(REGI, result as u16, i as u16, env.own_line())?
             } else {
-                let const_i = state.add_constant(exp);
+                let const_i = state.add_constant(env.keep(exp));
                 state
                     .chunk
                     .encode2(CONST, result as u16, const_i as u16, env.own_line())?;
             }
         }
         _ => {
-            let const_i = state.add_constant(exp);
+            let const_i = state.add_constant(env.keep(exp));
             state
                 .chunk
                 .encode2(CONST, result as u16, const_i as u16, env.own_line())?;

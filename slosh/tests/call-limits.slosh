@@ -1,0 +1,59 @@
+#!/usr/bin/env slosh
+; Things that ended the process, or went past the registers, and are errors now.
+
+(load "test.slosh")
+(import test)
+
+; Calls that are too deep.
+(defn deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1)))))
+(assert-equal 1000 (deep 1000))
+(assert-equal :rt (car (get-error (deep 1000000))))
+(assert-equal 1000 (deep 1000))
+
+; The same through builtins, which use the native stack.
+(defn deep-map (n) (if (= n 0) "x" (str-map "a" (fn (c) (deep-map (- n 1))))))
+(assert-equal "x" (deep-map 50))
+(assert-equal :rt (car (get-error (deep-map 100000))))
+(defn deep-eval (n) (if (= n 0) 7 (eval (list 'deep-eval (- n 1)))))
+(assert-equal 7 (deep-eval 50))
+(assert-equal :rt (car (get-error (deep-eval 100000))))
+(assert-equal "x" (deep-map 50))
+
+; Vector lengths.
+(assert-equal :rt (car (get-error (make-vec -1 0))))
+(assert-equal :rt (car (get-error (make-vec 100000000000000 0))))
+(def v (vec 1))
+(assert-equal :rt (car (get-error (set! (get v 100000000000000) 1))))
+(set! (get v 3) 1)
+(assert-equal [1 nil nil 1] v)
+
+; A rest argument after optional ones, with none of them given.
+(defn oa (% a & r) (list a r))
+(assert-equal '(nil nil) (oa))
+(assert-equal '(1 nil) (oa 1))
+(assert-equal '(1 (2 3)) (oa 1 2 3))
+(defn xa (x % a & r) (list x a r))
+(assert-equal :rt (car (get-error (xa))))
+(assert-equal '(1 nil nil) (xa 1))
+(assert-equal '(1 2 (3 4)) (xa 1 2 3 4))
+
+; Pairs that end in a list which shares a vector (a rest argument).
+(defn onto (& r) (cons 0 r))
+(assert-equal 4 (len (onto 1 2 3)))
+(assert-equal '(0 1 2) (onto 1 2))
+(assert-equal "(0 1 2)" (str (onto 1 2)))
+
+; A macro is called like a function: its arguments are counted (they were Undefined, or
+; dropped).
+(defmacro two (a b) `(list ~a ~b))
+(assert-equal '(1 2) (eval '(two 1 2)))
+(assert-equal :rt (car (get-error (eval '(two 1)))))
+(assert-equal :rt (car (get-error (eval '(two 1 2 3)))))
+(assert-equal :rt (car (get-error (expand-macro '(two 1)))))
+(assert-equal '(list 1 2) (expand-macro '(two 1 2)))
+; One that has captures.
+(def more nil)
+(let (n 5) (set! more (fn (a & r) (cons n (cons a r)))))
+(assert-equal '(5 1) (expand-macro '(more 1)))
+(assert-equal '(5 1 2 3) (expand-macro '(more 1 2 3)))
+(assert-equal :rt (car (get-error (expand-macro '(more)))))

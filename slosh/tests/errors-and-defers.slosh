@@ -1,0 +1,102 @@
+#!/usr/bin/env slosh
+; An error that is caught runs the defers of the functions it leaves, and
+; get-error gives the error whatever was running.
+
+(load "test.slosh")
+(import test)
+
+(def log (vec))
+(defn note (x) (vec-push! log x))
+(defn logged () (let (l log) (set! log (vec)) l))
+
+(defn fail () (err :boom "boom"))
+(defn outer () (do (defer (note :outer)) (fail) 1))
+(defn outer2 () (do (defer (note :outer2)) (outer) 2))
+(defn direct () (do (defer (note :direct)) (err :boom "direct")))
+(assert-equal :boom (car (get-error (outer))))
+(assert-equal [:outer] (logged))
+(assert-equal :boom (car (get-error (outer2))))
+(assert-equal [:outer :outer2] (logged))
+(assert-equal :boom (car (get-error (direct))))
+(assert-equal [:direct] (logged))
+
+; An error in Lisp code that a builtin called.
+(defn callback () (do (defer (note :callback)) (str-map "ab" (fn (c) (fail))) 1))
+(assert-equal :boom (car (get-error (callback))))
+(assert-equal [:callback] (logged))
+(assert-equal :rt (car (get-error (str-map 1 2))))
+; The defers of the Lisp code between the builtins.
+(defn between ()
+  (str-map "a" (fn (c)
+    (do (defer (note :mid))
+        (str-map "b" (fn (d) (do (defer (note :in)) (fail))))
+        "x"))))
+(assert-equal :boom (car (get-error (between))))
+(assert-equal [:in :mid] (logged))
+; A defer with an error: the others run, and it is the error that arrives.
+(defn bad-defer ()
+  (str-map "a" (fn (c) (do (defer (note :last)) (defer (err :later "x")) (fail) "x"))))
+(assert-equal :later (car (get-error (bad-defer))))
+(assert-equal [:last] (logged))
+; The same without a builtin.
+(defn bad-defer2 () (do (defer (note :last)) (defer (err :later "x")) (fail)))
+(assert-equal :later (car (get-error (bad-defer2))))
+(assert-equal [:last] (logged))
+(assert-equal :later (car (get-error (do (defer (err :later 1)) (err :boom 1)))))
+
+; A get-error in another one, in the same function: the outer one still works.
+(assert-equal :outer (car (get-error (list (get-error 1) (err :outer 1)))))
+(assert-equal :outer (car (get-error (list (get-error (err :inner 1)) (err :outer 1)))))
+(defn two () (do (get-error (err :inner 1)) (err :outer 1)))
+(assert-equal :outer (car (get-error (two))))
+
+; A handler that gives a value instead of leaving: the function that had the
+; error returns it, the same after an earlier error was caught.
+(defn mid () (let (r (str-map 1 2)) (list "mid" r)))
+(defn handled ()
+  (let (old (on-raised-error (fn (e) 42)))
+    (let (m (mid)) (on-raised-error old) m)))
+(def first-time (handled))
+(get-error (car 1))
+(assert-equal first-time (handled))
+
+; The registers of the function that had the error are cleared: the closed over
+; variables left in them would be written through by the code after it.
+(def saved nil)
+(defn bad (x y z w v) (set! saved (fn () (list x y z w v))) (car 1))
+(defn after-value ()
+  (on-raised-error (fn (e) 42))
+  (bad 1 2 3 4 5)
+  (list 90 91 92 93 94 95 96 97)
+  (list (list 1 (list 2 3)) 4 5)
+  (on-raised-error nil)
+  (saved))
+(assert-equal '(1 2 3 4 5) (after-value))
+(assert-equal '(1 2 3 4 5) (saved))
+
+; A handler that is not a function (this looped forever).
+(defn odd-handler () (do (on-raised-error (make-hash)) (fail) (on-raised-error nil) :done))
+(odd-handler)
+(on-raised-error nil)
+
+; A handler with a rest argument that is only held by the error machinery.
+(def h (fn (r)
+  (call/cc (fn (k)
+    (on-raised-error (let (kk k q (str "a" "b")) (fn (& e) (kk (list q (len e))))))
+    (err :my (list 1 2))))))
+(assert-equal '("ab" 1) (h 1))
+(on-raised-error nil)
+
+; A defer that uses a continuation (get-error) while another one runs the defers.
+(defn defer-k () (do (defer (note :a)) (defer (note (car (get-error (err :in 1))))) (fail) 1))
+(defn defer-k2 () (do (defer (note :b)) (defer-k) 1))
+(assert-equal :boom (car (get-error (defer-k2))))
+(assert-equal [:in :a :b] (logged))
+
+; A defer in a let runs in the middle of its function.  Its call frame must not stay
+; behind: a builtin that called Lisp after that returned into it, forever.
+(defn let-defer ()
+  (let (x 1) (do (defer (note :let)) (note x)))
+  (note (str-map "ab" (fn (c) (str c "!")))))
+(let-defer)
+(assert-equal [1 :let "a!b!"] (logged))

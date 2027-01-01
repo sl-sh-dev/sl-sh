@@ -1,0 +1,30 @@
+#!/usr/bin/env slosh
+; Regression: glob builds its result vector in a Rust-local while converting
+; each path; the strings are not GC roots, so a collect mid-build sweeps them
+; and the result carries dead handles (without the fix: "Handle N is not a
+; string!" when the paths are read back).  3000 files force collects inside
+; the build window.  Created with a plain POSIX while loop so no external
+; tools are needed.
+
+(load "test.slosh")
+(import test)
+
+; A unique scratch dir per run: concurrent test runs must not collide.
+(def dir (get-temp "/tmp" "sl-gc-glob"))
+
+(sh (str "i=0; while [ $i -lt 3000 ]; do : > " dir "/f$i; i=$((i+1)); done"))
+
+(defn gc-chk (n)
+  (if (> n 0)
+      (let (r (glob (str dir "/*")))
+        (if (not (= (len r) 3000))
+            #f
+            ; Read every path handle - a dead one panics here.
+            (if (str-starts-with (str-cat-list "," (vec->list r)) (str dir "/"))
+                (gc-chk (- n 1))
+                #f)))
+      #t))
+
+(assert-true (gc-chk 4))
+
+(sh (str "rm -rf " dir))

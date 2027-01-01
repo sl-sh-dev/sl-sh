@@ -35,6 +35,16 @@ jobs:
       run: cargo test --verbose
     - name: Run lisp integration tests
       run: cargo test --workspace
+    - name: Run lisp scripts with a garbage collection on every allocation
+      run: SLOSH_GC_STRESS=1 cargo test --release -p slosh --test lisp-scripts
+      env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    - name: Run random programs, others each time
+      run: SLOSH_FUZZ_SECONDS=60 SLOSH_FUZZ_SEED=${{ github.run_number }}000000 cargo test --release -p slosh --test random-programs -- --nocapture
+      env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     - name: Shell spec tests with the shell binary, and with a script file and stdin
       run: |
           cargo build -p shell

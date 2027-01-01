@@ -1,125 +1,99 @@
 use crate::opcodes::*;
 use crate::vm_hashmap::{VMHashMap, ValHash};
 use crate::{
-    CallFrame, Chunk, Continuation, Error, GVm, STACK_CAP, VMError, VMErrorObj, VMResult, Value,
-    from_i56,
+    CallFrame, Chunk, Continuation, Defer, Error, GVm, PairIter, VMError, VMErrorObj, VMResult,
+    Value, from_i56,
 };
 use std::marker::PhantomData;
 use std::num::TryFromIntError;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Make room for a vector of len elements, a len from Lisp must not abort the process.
+fn reserve(v: &mut Vec<Value>, len: i64) -> VMResult<()> {
+    let bad_len = || VMError::new_vm(format!("Invalid vector length, {len}."));
+    let len = usize::try_from(len).map_err(|_| bad_len())?;
+    v.try_reserve(len.saturating_sub(v.len()))
+        .map_err(|_| bad_len())
+}
+
+fn resize(v: &mut Vec<Value>, len: i64, val: Value) -> VMResult<()> {
+    reserve(v, len)?;
+    v.resize(len as usize, val);
+    Ok(())
+}
+
 impl<ENV> GVm<ENV> {
-    #[inline]
-    fn map_destructure(
-        &mut self,
-        //code: T,
-        decodes: (u16, u16, u16),
-        //wide: bool,
-    ) -> VMResult<()> {
-        let (dest, len, src) = decodes; //decode3!(code, wide);
-        if len > 0 {
-            let len = len as usize;
-            let dest = dest as usize;
-            let val = self.register(src as usize);
-            match val {
-                Value::Map(handle) => {
-                    let map = self.get_map(handle);
-                    for i in 0..len {
-                        let key = self.register(dest + i);
-                        if let Some(item) = map.get(self, key) {
-                            *self.register_mut(dest + i) = item;
-                        } else {
-                            *self.register_mut(dest + i) = Value::Undefined;
-                        }
-                    }
-                }
-                Value::Vector(handle) => {
-                    let vector = self.get_vector(handle);
-                    for i in 0..len {
-                        let key = self.register(dest + i);
-                        if key.is_int() {
-                            let key = key.get_int(self)?;
-                            if key >= 0 && key < vector.len() as i64 {
-                                *self.register_mut(dest + i) = vector[key as usize];
-                            } else {
-                                return Err(VMError::new_vm("seq key out of bounds"));
-                            }
-                        } else {
-                            let mut iter = vector.iter();
-                            *self.register_mut(dest + i) = Value::Undefined;
-                            while let Some(v) = iter.next() {
-                                if *v == key {
-                                    if let Some(value) = iter.next() {
-                                        *self.register_mut(dest + i) = *value;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                Value::List(handle, idx) => {
-                    let vector = &self.get_vector(handle)[idx as usize..];
-                    for i in 0..len {
-                        let key = self.register(dest + i);
-                        if key.is_int() {
-                            let key = key.get_int(self)?;
-                            if key >= 0 && key < vector.len() as i64 {
-                                *self.register_mut(dest + i) = vector[key as usize];
-                            } else {
-                                return Err(VMError::new_vm("seq key out of bounds"));
-                            }
-                        } else {
-                            let mut iter = vector.iter();
-                            *self.register_mut(dest + i) = Value::Undefined;
-                            while let Some(v) = iter.next() {
-                                if *v == key {
-                                    if let Some(value) = iter.next() {
-                                        *self.register_mut(dest + i) = *value;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                Value::Pair(_) => {
-                    for i in 0..len {
-                        let key = self.register(dest + i);
-                        if key.is_int() {
-                            let key = key.get_int(self)?;
-                            if key >= 0 {
-                                let mut iter = val.iter(self);
-                                if let Some(item) = iter.nth(key as usize) {
-                                    *self.register_mut(dest + i) = item;
-                                } else {
-                                    return Err(VMError::new_vm("seq key out of bounds"));
-                                }
-                            } else {
-                                return Err(VMError::new_vm("seq key out of bounds"));
-                            }
-                        } else {
-                            let mut iter = val.iter(self);
-                            *self.register_mut(dest + i) = Value::Undefined;
-                            while let Some(v) = iter.next() {
-                                if v == key {
-                                    if let Some(value) = iter.next() {
-                                        *self.register_mut(dest + i) = value;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                Value::Nil => {
-                    for i in 0..len {
-                        *self.register_mut(dest + i) = Value::Undefined;
-                    }
-                }
-                _ => return Err(VMError::new_vm("not a map")),
+    /// Look key up in a map or sequence that is taken apart: the item at an index, or what follows
+    /// key.
+    fn destructure_key(&self, src: Value, key: Value) -> VMResult<Value> {
+        fn find<ENV>(
+            vm: &GVm<ENV>,
+            mut items: impl Iterator<Item = Value>,
+            key: Value,
+        ) -> VMResult<Value> {
+            if key.is_int() {
+                usize::try_from(key.get_int(vm)?)
+                    .ok()
+                    .and_then(|idx| items.nth(idx))
+                    .ok_or_else(|| VMError::new_vm("seq key out of bounds"))
+            } else {
+                let found = items.any(|item| item == key);
+                Ok(found
+                    .then(|| items.next())
+                    .flatten()
+                    .unwrap_or(Value::Undefined))
             }
+        }
+        match src {
+            Value::Map(handle) => Ok(self
+                .get_map(handle)
+                .get(self, key)
+                .unwrap_or(Value::Undefined)),
+            Value::Vector(handle) => find(self, self.get_vector(handle).iter().copied(), key),
+            Value::List(handle, start) => {
+                let items = &self.get_vector(handle)[start as usize..];
+                find(self, items.iter().copied(), key)
+            }
+            Value::Pair(_) => find(self, PairIter::new(self, src), key),
+            Value::Nil => Ok(Value::Undefined),
+            _ => Err(VMError::new_vm("not a map")),
+        }
+    }
+
+    /// Replace the len keys from register dest on with what they are in the map or sequence in src.
+    fn map_destructure(&mut self, dest: usize, len: usize, src: usize) -> VMResult<()> {
+        let src = self.register(src);
+        for reg in dest..dest + len {
+            let item = self.destructure_key(src, self.register(reg))?;
+            self.mov_register(reg, item);
+        }
+        Ok(())
+    }
+
+    /// Put the first len items of the sequence src in the registers from dest on, Undefined if there
+    /// are not that many.
+    fn seq_destructure(&mut self, dest: usize, len: usize, src: Value) -> VMResult<()> {
+        if !matches!(
+            src,
+            Value::Vector(_) | Value::Pair(_) | Value::List(_, _) | Value::Nil
+        ) {
+            return Err(VMError::new_vm("not a sequence"));
+        }
+        let mut rest = src;
+        for i in 0..len {
+            let item = match rest {
+                Value::Vector(handle) => self.get_vector(handle).get(i).copied(),
+                Value::Pair(_) | Value::List(_, _) => {
+                    let (car, cdr) = rest.get_pair(self).expect("a pair");
+                    rest = cdr;
+                    Some(car)
+                }
+                Value::Nil => None,
+                // The end of a dotted list.
+                _ => Some(std::mem::replace(&mut rest, Value::Nil)),
+            };
+            self.mov_register(dest + i, item.unwrap_or(Value::Undefined));
         }
         Ok(())
     }
@@ -153,7 +127,7 @@ impl<ENV> GVm<ENV> {
                 b[0..len].copy_from_slice(ch.as_bytes());
                 Value::CharCluster(len as u8, b)
             } else {
-                let h = self.alloc_string(ch.to_string());
+                let h = self.new_string(ch.to_string());
                 Value::CharClusterLong(h.get_handle().expect("just allocated, missing handle!"))
             }
         } else {
@@ -205,6 +179,7 @@ impl<ENV> GVm<ENV> {
                             } else {
                                 let iv = (idx as i64).into();
                                 car_out = self.make_err("vm-missing", iv);
+                                break;
                             }
                         }
                         car_out
@@ -234,7 +209,7 @@ impl<ENV> GVm<ENV> {
                 return Err(VMError::new_vm("GET: Not a compound data structure."));
             }
         };
-        set_register!(self, dest as usize, val);
+        self.set_register(dest as usize, val);
         Ok(())
     }
 
@@ -257,7 +232,7 @@ impl<ENV> GVm<ENV> {
                 if let Some(slot) = v.get_mut(idx as usize) {
                     *slot = src;
                 } else {
-                    v.resize(idx as usize + 1, Value::Nil);
+                    resize(v, idx.saturating_add(1), Value::Nil)?;
                     if let Some(slot) = v.get_mut(idx as usize) {
                         *slot = src;
                     } else {
@@ -329,11 +304,28 @@ impl<ENV> GVm<ENV> {
         Ok(())
     }
 
-    /// If we are tail calling a builtin with no call frame then exit loop early.
-    /// Need to check this for some lambda -> builtin tail calls so SRET does not execute and
-    /// munge the return.
-    fn tail_builtin_exit(&self, lambda: Value) -> bool {
-        matches!(lambda, Value::Builtin(_)) && self.call_frame().is_none()
+    /// For an instruction that can run again (after a defer): that starts at the WIDE before it.
+    #[inline]
+    fn keep_wide(&mut self, wide: bool) {
+        if wide {
+            // SAFETY: the WIDE is the byte before the opcode.
+            self.current_ip_ptr = unsafe { self.current_ip_ptr.sub(1) };
+        }
+    }
+
+    /// If a tail call has its result already (a builtin or a collection) and there is no call frame
+    /// then exit the loop: the SRET after it would replace the result.
+    fn tail_call_exit(&self, lambda: Value) -> bool {
+        let lambda = lambda.unref(self);
+        matches!(
+            lambda,
+            Value::Builtin(_)
+                | Value::Map(_)
+                | Value::Vector(_)
+                | Value::Pair(_)
+                | Value::List(_, _)
+        ) && self.call_frame().is_none()
+            && self.roots.defers.is_empty()
     }
 
     /** Implementation of the INC bytecode. */
@@ -344,12 +336,12 @@ impl<ENV> GVm<ENV> {
                 let i: u8 = i
                     .try_into()
                     .map_err(|e: TryFromIntError| VMError::new_vm(e.to_string()))?;
-                *self.register_mut(dest as usize) = Value::Byte(v + i);
+                self.mov_register(dest as usize, Value::Byte(v + i));
                 Ok(())
             }
             Value::Int(v) => {
                 let v = from_i56(&v);
-                *self.register_mut(dest as usize) = (v + i as i64).into();
+                self.mov_register(dest as usize, (v + i as i64).into());
                 Ok(())
             }
             // Handle closed over values...
@@ -389,12 +381,12 @@ impl<ENV> GVm<ENV> {
                 let i: u8 = i
                     .try_into()
                     .map_err(|e: TryFromIntError| VMError::new_vm(e.to_string()))?;
-                *self.register_mut(dest as usize) = Value::Byte(v - i);
+                self.mov_register(dest as usize, Value::Byte(v - i));
                 Ok(())
             }
             Value::Int(v) => {
                 let v = from_i56(&v);
-                *self.register_mut(dest as usize) = (v - i as i64).into();
+                self.mov_register(dest as usize, (v - i as i64).into());
                 Ok(())
             }
             // Handle closed over values...
@@ -434,25 +426,14 @@ impl<ENV> GVm<ENV> {
         skip_init: bool,
     ) -> Result<(), (VMError, Arc<Chunk>)> {
         let _env: PhantomData<ENV>;
-        self.make_registers();
         let mut chunk = chunk;
         let mut wide = false;
         if !skip_init {
             self.ip_ptr = get_code!(chunk);
             // Clean up the working regs we are about to use.
-            if chunk.extra_regs > 0 {
-                let regs = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        self.stack.add(self.stack_top),
-                        STACK_CAP - self.stack_top,
-                    )
-                };
-                for reg in regs
-                    .iter_mut()
-                    .skip(chunk.input_regs)
-                    .take(chunk.extra_regs + 1)
-                {
-                    *reg = Value::Undefined;
+            if chunk.extra_regs > 0 || chunk.input_regs > 0 {
+                for r in chunk.input_regs..=chunk.input_regs + chunk.extra_regs {
+                    self.mov_register(r, Value::Undefined);
                 }
             }
         }
@@ -469,70 +450,36 @@ impl<ENV> GVm<ENV> {
                     return Err((VMError::new_vm("HALT: VM halted and on fire!"), chunk));
                 }
                 RET => {
-                    if let Some(defer) = self.defers.pop() {
-                        let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
+                    if !self.roots.defers.is_empty() {
+                        // Then this instruction runs again.
+                        self.keep_wide(wide);
                         self.ip_ptr = self.current_ip_ptr;
-                        chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
-                        self.make_registers();
+                        chunk = self.call_defer(chunk)?;
                     } else {
-                        // Clear used regs to make sure no closures or globals get overwritten later.
-                        for r in self.stack_top + 1..=self.stack_max {
-                            *self.stack_mut(r) = Value::Undefined;
-                        }
-                        if let Some(frame) = self.call_frame() {
-                            let stack_top = frame.stack_top;
-                            let ip_ptr = frame.ip;
-                            let current_ip = frame.current_ip;
-                            let this_fn = frame.this_fn;
-                            let on_error = frame.on_error;
-                            chunk = frame.chunk.clone();
-                            self.copy_frame_defers(); // Do this BEFORE we change stack_top...
-                            self.stack_top = stack_top;
-                            self.make_registers();
-                            self.stack_max = self.stack_top + chunk.input_regs + chunk.extra_regs;
-                            self.ip_ptr = ip_ptr;
-                            self.current_ip_ptr = current_ip;
-                            self.this_fn = this_fn;
-                            self.on_error = on_error;
+                        if let Some(caller) = self.pop_call_frame() {
+                            chunk = caller;
                         } else {
                             return Ok(());
                         }
                     }
                 }
                 SRET => {
-                    if let Some(defer) = self.defers.pop() {
-                        let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
+                    if !self.roots.defers.is_empty() {
+                        // Then this instruction runs again.
+                        self.keep_wide(wide);
                         self.ip_ptr = self.current_ip_ptr;
-                        chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
-                        self.make_registers();
+                        chunk = self.call_defer(chunk)?;
                     } else {
                         let src = decode1!(self.ip_ptr, wide);
                         let val = self.register(src as usize);
-                        let old_top = self.stack_top;
-                        // Clear used regs to make sure no closures or globals get overwritten later.
-                        for r in self.stack_top + 1..=self.stack_max {
-                            *self.stack_mut(r) = Value::Undefined;
-                        }
-                        if let Some(frame) = self.call_frame() {
-                            let stack_top = frame.stack_top;
-                            let ip_ptr = frame.ip;
-                            let current_ip = frame.current_ip;
-                            let this_fn = frame.this_fn;
-                            let on_error = frame.on_error;
-                            chunk = frame.chunk.clone();
-                            self.copy_frame_defers(); // Do this BEFORE we change stack_top...
-                            self.stack_top = stack_top;
-                            self.make_registers();
-                            self.stack_max = self.stack_top + chunk.input_regs + chunk.extra_regs;
-                            self.ip_ptr = ip_ptr;
-                            self.current_ip_ptr = current_ip;
-                            self.this_fn = this_fn;
-                            self.on_error = on_error;
+                        let old_top = self.roots.stack.top();
+                        if let Some(caller) = self.pop_call_frame() {
+                            chunk = caller;
                         } else {
-                            *self.stack_mut(old_top) = val;
+                            self.roots.stack.set(old_top, val);
                             return Ok(());
                         }
-                        *self.stack_mut(old_top) = val;
+                        self.set_result(old_top, val);
                     }
                 }
                 WIDE => wide = true,
@@ -541,7 +488,7 @@ impl<ENV> GVm<ENV> {
                     // XXX TODO- figure out proper mov semantics...
                     let val = self.register_unref(src as usize);
                     //let val = self.register(src as usize);
-                    mov_register!(self, dest as usize, val);
+                    self.mov_register(dest as usize, val);
                 }
                 MOVI => {
                     let (dest, src) = decode2!(self.ip_ptr, wide);
@@ -549,7 +496,7 @@ impl<ENV> GVm<ENV> {
                     let dest = self
                         .register_int(dest as usize)
                         .map_err(|e| (e, chunk.clone()))?;
-                    mov_register!(self, dest as usize, val);
+                    self.mov_register(dest as usize, val);
                 }
                 MOVII => {
                     let (dest, src) = decode2!(self.ip_ptr, wide);
@@ -557,67 +504,43 @@ impl<ENV> GVm<ENV> {
                         .register_int(src as usize)
                         .map_err(|e| (e, chunk.clone()))?;
                     let val = self.register_unref(src as usize);
-                    mov_register!(self, dest as usize, val);
+                    self.mov_register(dest as usize, val);
                 }
                 GET => self.get(wide).map_err(|e| (e, chunk.clone()))?,
                 SETCOL => self.set_data(wide).map_err(|e| (e, chunk.clone()))?,
                 BMOV => {
                     let (dest, src, len) = decode3!(self.ip_ptr, wide);
                     for i in 0..len as usize {
-                        mov_register!(self, dest as usize + i, self.register(src as usize + i));
+                        self.mov_register(dest as usize + i, self.register(src as usize + i));
                     }
                 }
                 LDSC => {
                     let (dest, len, src) = decode3!(self.ip_ptr, wide);
+                    let src = self.register(src as usize);
                     if len > 0 {
-                        let len = len as usize;
-                        let dest = dest as usize;
-                        let val = self.register(src as usize);
-                        match val {
-                            Value::Vector(_) | Value::Pair(_) | Value::List(_, _) | Value::Nil => {
-                                let mut iter = val.iter(self);
-                                for i in 0..len {
-                                    if let Some(item) = iter.next() {
-                                        *self.register_mut(dest + i) = item;
-                                    } else {
-                                        *self.register_mut(dest + i) = Value::Undefined;
-                                    }
-                                }
-                            }
-                            _ => return Err((VMError::new_vm("not a sequence"), chunk)),
-                        }
+                        self.seq_destructure(dest as usize, len as usize, src)
+                            .map_err(|e| (e, chunk.clone()))?;
                     }
                 }
                 LDSCR => {
                     let (dest, len, src) = decode3!(self.ip_ptr, wide);
+                    let src = self.register(src as usize);
                     if len > 0 {
-                        let len = len as usize;
-                        let dest = dest as usize;
-                        let val = self.register(src as usize);
-                        match val {
-                            Value::Vector(_) | Value::Pair(_) | Value::List(_, _) | Value::Nil => {
-                                let mut iter = val.iter(self);
-                                for i in 0..len - 1 {
-                                    if let Some(item) = iter.next() {
-                                        *self.register_mut(dest + i) = item;
-                                    } else {
-                                        *self.register_mut(dest + i) = Value::Undefined;
-                                    }
-                                }
-                                let rest: Vec<Value> = iter.collect();
-                                if rest.is_empty() {
-                                    *self.register_mut(dest + (len - 1)) = Value::Nil;
-                                } else {
-                                    *self.register_mut(dest + (len - 1)) = self.alloc_list_ro(rest);
-                                }
-                            }
-                            _ => return Err((VMError::new_vm("not a sequence"), chunk)),
-                        }
+                        let (dest, len) = (dest as usize, len as usize - 1);
+                        self.seq_destructure(dest, len, src)
+                            .map_err(|e| (e, chunk.clone()))?;
+                        let rest: Vec<Value> = src.iter(self).skip(len).collect();
+                        let rest = if rest.is_empty() {
+                            Value::Nil
+                        } else {
+                            self.new_list_ro(rest)
+                        };
+                        self.mov_register(dest + len, rest);
                     }
                 }
                 MDSC => {
-                    let decodes = decode3!(self.ip_ptr, wide);
-                    self.map_destructure(decodes)
+                    let (dest, len, src) = decode3!(self.ip_ptr, wide);
+                    self.map_destructure(dest as usize, len as usize, src as usize)
                         .map_err(|e| (e, chunk.clone()))?;
                 }
                 COPY => {
@@ -627,17 +550,17 @@ impl<ENV> GVm<ENV> {
                 FRZ => {
                     let target = decode1!(self.ip_ptr, wide);
                     let target = self.register(target as usize);
-                    self.heap_mut().immutable(target);
+                    self.heap.immutable(target);
                 }
                 SET => {
                     let (dest, src) = decode2!(self.ip_ptr, wide);
                     let val = self.register_unref(src as usize);
-                    set_register!(self, dest as usize, val);
+                    self.set_register(dest as usize, val);
                 }
                 CONST => {
                     let (dest, src) = decode2!(self.ip_ptr, wide);
                     let val = chunk.constants[src as usize];
-                    set_register!(self, dest as usize, val);
+                    self.set_register(dest as usize, val);
                 }
                 DEF => {
                     let src = decode1!(self.ip_ptr, wide);
@@ -657,7 +580,7 @@ impl<ENV> GVm<ENV> {
                         decode_u16!(self.ip_ptr) as u32
                     };
                     let val = self.register(src as usize);
-                    if let Value::Undefined = self.globals.get(idx) {
+                    if let Value::Undefined = self.roots.globals.get(idx) {
                         self.set_global(idx, val);
                     }
                 }
@@ -668,43 +591,43 @@ impl<ENV> GVm<ENV> {
                     } else {
                         decode_u16!(self.ip_ptr) as u32
                     };
-                    mov_register!(self, dest as usize, self.globals.get(idx));
+                    self.mov_register(dest as usize, self.roots.globals.get(idx));
                 }
                 CLRREG => {
                     let dest = decode1!(self.ip_ptr, wide);
-                    mov_register!(self, dest as usize, Value::Undefined);
+                    self.mov_register(dest as usize, Value::Undefined);
                 }
                 REGT => {
                     let dest = decode1!(self.ip_ptr, wide);
-                    set_register!(self, dest as usize, Value::True);
+                    self.set_register(dest as usize, Value::True);
                 }
                 REGF => {
                     let dest = decode1!(self.ip_ptr, wide);
-                    set_register!(self, dest as usize, Value::False);
+                    self.set_register(dest as usize, Value::False);
                 }
                 REGN => {
                     let dest = decode1!(self.ip_ptr, wide);
-                    set_register!(self, dest as usize, Value::Nil);
+                    self.set_register(dest as usize, Value::Nil);
                 }
                 REGC => {
                     let dest = decode1!(self.ip_ptr, wide);
-                    set_register!(self, dest as usize, Value::Undefined);
+                    self.set_register(dest as usize, Value::Undefined);
                 }
                 REGB => {
                     let (dest, i) = decode2!(self.ip_ptr, wide);
-                    set_register!(self, dest as usize, Value::Byte(i as u8));
+                    self.set_register(dest as usize, Value::Byte(i as u8));
                 }
                 REGI => {
                     let (dest, i) = decode2!(self.ip_ptr, wide);
                     let i: Value = (i as i64).into();
-                    set_register!(self, dest as usize, i);
+                    self.set_register(dest as usize, i);
                 }
                 CLOSE => {
                     let (dest, src) = decode2!(self.ip_ptr, wide);
                     //let lambda = self.register(src as usize);
                     let lambda = self.register_unref(src as usize);
                     let (lambda, caps) = if let Value::Lambda(h) = lambda {
-                        let l = self.heap().get_lambda(h);
+                        let l = self.heap.get_lambda(h);
                         let mut caps = Vec::new();
                         if let Some(captures) = &l.captures {
                             for c in captures {
@@ -713,7 +636,7 @@ impl<ENV> GVm<ENV> {
                                     caps.push(b);
                                 } else {
                                     let val = self.new_upval(r);
-                                    mov_register!(self, *c as usize, val);
+                                    self.mov_register(*c as usize, val);
                                     caps.push(val.get_handle().unwrap());
                                 }
                             }
@@ -725,16 +648,17 @@ impl<ENV> GVm<ENV> {
                             chunk,
                         ));
                     };
-                    let new_closure = self.alloc_closure(lambda, caps);
-                    set_register!(self, dest as usize, new_closure);
+                    let new_closure = self.new_closure(lambda, caps);
+                    self.set_register(dest as usize, new_closure);
                 }
                 CALL => {
+                    self.keep_wide(wide);
                     let (lambda, num_args, first_reg) = decode3!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
                     chunk = self.make_call(lambda, chunk, first_reg, num_args, false)?;
-                    self.make_registers();
                 }
                 CALLG => {
+                    self.keep_wide(wide);
                     let idx = if wide {
                         decode_u32!(self.ip_ptr)
                     } else {
@@ -743,19 +667,19 @@ impl<ENV> GVm<ENV> {
                     let (num_args, first_reg) = decode2!(self.ip_ptr, wide);
                     let lambda = self.get_global(idx);
                     chunk = self.make_call(lambda, chunk, first_reg, num_args, false)?;
-                    self.make_registers();
                 }
                 TCALL => {
+                    self.keep_wide(wide);
                     let (lambda, num_args) = decode2!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
-                    let done = self.tail_builtin_exit(lambda);
+                    let done = self.tail_call_exit(lambda);
                     chunk = self.make_call(lambda, chunk, 0, num_args, true)?;
                     if done {
                         return Ok(());
                     }
-                    self.make_registers(); // In case of a builtin call
                 }
                 TCALLG => {
+                    self.keep_wide(wide);
                     let idx = if wide {
                         decode_u32!(self.ip_ptr)
                     } else {
@@ -763,18 +687,16 @@ impl<ENV> GVm<ENV> {
                     };
                     let num_args = decode1!(self.ip_ptr, wide);
                     let lambda = self.get_global(idx);
-                    let done = self.tail_builtin_exit(lambda);
+                    let done = self.tail_call_exit(lambda);
                     chunk = self.make_call(lambda, chunk, 0, num_args, true)?;
                     if done {
                         return Ok(());
                     }
-                    self.make_registers(); // In case of a builtin call
                 }
                 CALLM => {
                     let (num_args, first_reg) = decode2!(self.ip_ptr, wide);
-                    if let Some(this_fn) = self.this_fn {
+                    if let Some(this_fn) = self.roots.this_fn {
                         chunk = self.make_call(this_fn, chunk, first_reg, num_args, false)?;
-                        self.make_registers();
                     } else {
                         let line = self.get_line(wide, &chunk);
                         return Err((
@@ -788,9 +710,8 @@ impl<ENV> GVm<ENV> {
                 }
                 TCALLM => {
                     let num_args = decode1!(self.ip_ptr, wide);
-                    if let Some(this_fn) = self.this_fn {
+                    if let Some(this_fn) = self.roots.this_fn {
                         chunk = self.make_call(this_fn, chunk, 0, num_args, true)?;
-                        self.make_registers(); // In case of a builtin call
                     } else {
                         let line = self.get_line(wide, &chunk);
                         return Err((
@@ -905,12 +826,12 @@ impl<ENV> GVm<ENV> {
                     let val = self
                         .is_identical(reg1, reg2)
                         .map_err(|e| (e, chunk.clone()))?;
-                    set_register!(self, dest as usize, val);
+                    self.set_register(dest as usize, val);
                 }
                 EQUAL => {
                     let (dest, reg1, reg2) = decode3!(self.ip_ptr, wide);
                     let val = self.is_equal(reg1, reg2).map_err(|e| (e, chunk.clone()))?;
-                    set_register!(self, dest as usize, val);
+                    self.set_register(dest as usize, val);
                 }
                 ISERR => {
                     let (dest, testreg) = decode2!(self.ip_ptr, wide);
@@ -920,7 +841,7 @@ impl<ENV> GVm<ENV> {
                     } else {
                         Value::False
                     };
-                    set_register!(self, dest as usize, val);
+                    self.set_register(dest as usize, val);
                 }
                 ISOK => {
                     let (dest, testreg) = decode2!(self.ip_ptr, wide);
@@ -930,7 +851,7 @@ impl<ENV> GVm<ENV> {
                     } else {
                         Value::True
                     };
-                    set_register!(self, dest as usize, val);
+                    self.set_register(dest as usize, val);
                 }
                 NOT => {
                     let (dest, val) = decode2!(self.ip_ptr, wide);
@@ -940,7 +861,7 @@ impl<ENV> GVm<ENV> {
                     } else {
                         Value::False
                     };
-                    set_register!(self, dest as usize, res);
+                    self.set_register(dest as usize, res);
                 }
                 ERR => {
                     let (key, val) = decode2!(self.ip_ptr, wide);
@@ -985,62 +906,62 @@ impl<ENV> GVm<ENV> {
                         ));
                     };
                     let err = Error { keyword, data };
-                    let err = self.alloc_error(err);
-                    set_register!(self, dest as usize, err);
+                    let err = self.new_error(err);
+                    self.set_register(dest as usize, err);
                 }
                 CCC => {
+                    self.keep_wide(wide);
                     let (lambda, first_reg) = decode2!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
-                    let mut defers = vec![Value::Undefined; self.defers.len()];
-                    defers.copy_from_slice(&self.defers[..]);
                     let frame = CallFrame {
-                        id: self.callframe_id, // This will duplicate the id for lambda ccc calls on purpose.
+                        id: 0,
                         chunk: chunk.clone(),
                         ip: self.ip_ptr,
                         current_ip: self.current_ip_ptr,
-                        stack_top: self.stack_top,
-                        this_fn: self.this_fn,
-                        defers,
-                        on_error: self.on_error,
+                        stack_top: self.roots.stack.top(),
+                        this_fn: self.roots.this_fn,
+                        defers: self.roots.defers.clone(),
+                        on_error: self.roots.on_error,
                         called: Value::Undefined,
                     };
-                    let mut stack = Vec::with_capacity(self.stack_max);
-                    stack.resize(self.stack_max, Value::Undefined);
-                    stack[..].copy_from_slice(&self.stack_slice()[0..self.stack_max]);
+                    let stack = self.stack_slice()[0..=self.roots.stack.max()].to_vec();
                     let k = Continuation {
                         frame,
-                        arg_reg: self.stack_top + first_reg as usize, //stack_len,
+                        depth: self.roots.nested.len(),
+                        call_id: self.roots.nested.last().map_or(0, |run| run.call_id),
+                        run_id: self.roots.nested.last().map_or(0, |run| run.run_id),
+                        arg_reg: self.roots.stack.top() + first_reg as usize, //stack_len,
                         stack,
                     };
-                    let k_obj = self.alloc_continuation(k);
-                    mov_register!(self, (first_reg + 1) as usize, k_obj);
+                    let k_obj = self.new_continuation(k);
+                    self.mov_register((first_reg + 1) as usize, k_obj);
                     chunk = self.make_call(lambda, chunk, first_reg, 1, false)?;
-                    self.make_registers();
                 }
                 DFR => {
                     let lambda = decode1!(self.ip_ptr, wide);
                     let lambda = self.register(lambda as usize);
-                    self.defers.push(lambda);
+                    self.last_defer_id += 1;
+                    let id = self.last_defer_id;
+                    self.roots.defers.push(Defer { id, lambda });
                 }
                 DFRPOP => {
-                    if let Some(defer) = self.defers.pop() {
-                        let first_reg = (chunk.input_regs + chunk.extra_regs + 1) as u16;
-                        chunk = self.make_call(defer, chunk, first_reg, 0, false)?;
-                        self.make_registers();
+                    if !self.roots.defers.is_empty() {
+                        chunk = self.call_defer(chunk)?;
                     }
                 }
+                ERRDONE => self.roots.stack.free_reserve(),
                 ONERR => {
                     let on_error_reg = decode1!(self.ip_ptr, wide);
                     let on_error = self.register(on_error_reg as usize);
-                    if let Some(oe) = self.on_error {
-                        mov_register!(self, on_error_reg as usize, oe);
+                    if let Some(oe) = self.roots.on_error {
+                        self.mov_register(on_error_reg as usize, oe);
                     } else {
-                        mov_register!(self, on_error_reg as usize, Value::Nil);
+                        self.mov_register(on_error_reg as usize, Value::Nil);
                     }
                     if let Value::Nil = on_error {
-                        self.on_error = None;
+                        self.roots.on_error = None;
                     } else {
-                        self.on_error = Some(on_error);
+                        self.roots.on_error = Some(on_error);
                     }
                 }
                 ADD => binary_math!(self, chunk, self.ip_ptr, |a, b| a + b, wide),
@@ -1068,8 +989,8 @@ impl<ENV> GVm<ENV> {
                     let (dest, op2, op3) = decode3!(self.ip_ptr, wide);
                     let car = self.register(op2 as usize);
                     let cdr = self.register(op3 as usize);
-                    let pair = self.alloc_pair(car, cdr);
-                    set_register!(self, dest as usize, pair);
+                    let pair = self.new_pair(car, cdr);
+                    self.set_register(dest as usize, pair);
                 }
                 CAR => {
                     let (dest, op) = decode2!(self.ip_ptr, wide);
@@ -1077,12 +998,12 @@ impl<ENV> GVm<ENV> {
                     match op {
                         Value::Pair(_) | Value::List(_, _) => {
                             let (car, _) = op.get_pair(self).expect("Pair not a pair?");
-                            set_register!(self, dest as usize, car);
+                            self.set_register(dest as usize, car);
                         }
-                        Value::Nil => set_register!(self, dest as usize, Value::Nil),
+                        Value::Nil => self.set_register(dest as usize, Value::Nil),
                         Value::Error(h) => {
                             let err = self.get_error(h);
-                            set_register!(self, dest as usize, Value::Keyword(err.keyword));
+                            self.set_register(dest as usize, Value::Keyword(err.keyword));
                         }
                         _ => {
                             return Err((
@@ -1101,26 +1022,24 @@ impl<ENV> GVm<ENV> {
                     match op {
                         Value::Pair(_) | Value::List(_, _) => {
                             let (_, cdr) = op.get_pair(self).expect("Pair not a pair?");
-                            set_register!(self, dest as usize, cdr);
+                            self.set_register(dest as usize, cdr);
                         }
-                        Value::Nil => set_register!(self, dest as usize, Value::Nil),
+                        Value::Nil => self.set_register(dest as usize, Value::Nil),
                         Value::Error(h) => {
                             let err = self.get_error(h);
-                            set_register!(self, dest as usize, err.data);
+                            self.set_register(dest as usize, err.data);
                         }
                         _ => return Err((VMError::new_vm("CDR: Not a pair/conscell."), chunk)),
                     }
                 }
                 LIST => {
-                    self.pause_gc();
-                    let r = self.list(wide).map_err(|e| (e, chunk.clone()));
-                    self.unpause_gc();
-                    r?
+                    // Each pair is in the next one, and an allocation marks what it will hold.
+                    self.list(wide).map_err(|e| (e, chunk.clone()))?
                 }
                 APND => {
-                    self.pause_gc();
+                    let scope = self.begin_scope();
                     let r = self.append(wide).map_err(|e| (e, chunk.clone()));
-                    self.unpause_gc();
+                    self.end_scope(scope);
                     r?;
                 }
                 XAR => self.xar(wide).map_err(|e| (e, chunk.clone()))?,
@@ -1128,15 +1047,15 @@ impl<ENV> GVm<ENV> {
                 VEC => {
                     let (dest, start, end) = decode3!(self.ip_ptr, wide);
                     if end == start {
-                        let vh = self.alloc_vector(Vec::new());
-                        set_register!(self, dest as usize, vh);
+                        let vh = self.new_vector(Vec::new());
+                        self.set_register(dest as usize, vh);
                     } else {
                         let mut v = Vec::new();
                         for i in start..end {
                             v.push(self.register(i as usize));
                         }
-                        let vh = self.alloc_vector(v);
-                        set_register!(self, dest as usize, vh);
+                        let vh = self.new_vector(v);
+                        self.set_register(dest as usize, vh);
                     }
                 }
                 MAPMK => {
@@ -1162,8 +1081,8 @@ impl<ENV> GVm<ENV> {
                         }
                         map
                     };
-                    let mh = self.alloc_map(map);
-                    set_register!(self, dest as usize, mh);
+                    let mh = self.new_map(map);
+                    self.set_register(dest as usize, mh);
                 }
                 VECMK => {
                     let (dest, op) = decode2!(self.ip_ptr, wide);
@@ -1171,8 +1090,10 @@ impl<ENV> GVm<ENV> {
                         .register(op as usize)
                         .get_int(self)
                         .map_err(|e| (e, chunk.clone()))?;
-                    let val = self.alloc_vector(Vec::with_capacity(len as usize));
-                    set_register!(self, dest as usize, val);
+                    let mut v = Vec::new();
+                    reserve(&mut v, len).map_err(|e| (e, chunk.clone()))?;
+                    let val = self.new_vector(v);
+                    self.set_register(dest as usize, val);
                 }
                 VECELS => {
                     let (dest, op) = decode2!(self.ip_ptr, wide);
@@ -1182,10 +1103,10 @@ impl<ENV> GVm<ENV> {
                         .map_err(|e| (e, chunk.clone()))?;
                     if let Value::Vector(h) = self.register(dest as usize) {
                         let v = self
-                            .heap_mut()
+                            .heap
                             .get_vector_mut(h)
                             .map_err(|e| (e, chunk.clone()))?;
-                        v.resize(len as usize, Value::Undefined);
+                        resize(v, len, Value::Undefined).map_err(|e| (e, chunk.clone()))?;
                     }
                 }
                 VECPSH => {
@@ -1193,7 +1114,7 @@ impl<ENV> GVm<ENV> {
                     let val = self.register(op as usize);
                     if let Value::Vector(h) = self.register(dest as usize) {
                         let v = self
-                            .heap_mut()
+                            .heap
                             .get_vector_mut(h)
                             .map_err(|e| (e, chunk.clone()))?;
                         v.push(val);
@@ -1203,7 +1124,7 @@ impl<ENV> GVm<ENV> {
                     let (vc, dest) = decode2!(self.ip_ptr, wide);
                     let val = if let Value::Vector(h) = self.register(vc as usize) {
                         let v = self
-                            .heap_mut()
+                            .heap
                             .get_vector_mut(h)
                             .map_err(|e| (e, chunk.clone()))?;
                         if let Some(val) = v.pop() {
@@ -1214,7 +1135,7 @@ impl<ENV> GVm<ENV> {
                     } else {
                         return Err((VMError::new_vm("VECPOP: Not a vector."), chunk));
                     };
-                    set_register!(self, dest as usize, val);
+                    self.set_register(dest as usize, val);
                 }
                 VECMKD => {
                     let (dest, len, dfn) = decode3!(self.ip_ptr, wide);
@@ -1223,12 +1144,10 @@ impl<ENV> GVm<ENV> {
                         .get_int(self)
                         .map_err(|e| (e, chunk.clone()))?;
                     let dfn = self.register(dfn as usize);
-                    let mut v = Vec::with_capacity(len as usize);
-                    for _ in 0..len {
-                        v.push(dfn);
-                    }
-                    let val = self.alloc_vector(v);
-                    set_register!(self, dest as usize, val);
+                    let mut v = Vec::new();
+                    resize(&mut v, len, dfn).map_err(|e| (e, chunk.clone()))?;
+                    let val = self.new_vector(v);
+                    self.set_register(dest as usize, val);
                 }
                 LEN => {
                     let (dest, v) = decode2!(self.ip_ptr, wide);
@@ -1257,6 +1176,9 @@ impl<ENV> GVm<ENV> {
                                 cdr = c;
                                 len += 1;
                             }
+                            if let Value::List(h, i) = cdr {
+                                len += self.get_vector(h).len() as i64 - i as i64;
+                            }
                             len
                         }
                         Value::Map(h) => self.get_map(h).len() as i64,
@@ -1267,7 +1189,7 @@ impl<ENV> GVm<ENV> {
                                 ))),
                                 */
                     };
-                    set_register!(self, dest as usize, len.into());
+                    self.set_register(dest as usize, len.into());
                 }
                 CLR => {
                     let v = decode1!(self.ip_ptr, wide);
@@ -1275,7 +1197,7 @@ impl<ENV> GVm<ENV> {
                     match val {
                         Value::Vector(h) => {
                             let v = self
-                                .heap_mut()
+                                .heap
                                 .get_vector_mut(h)
                                 .map_err(|e| (e, chunk.clone()))?;
                             v.clear();
@@ -1308,13 +1230,13 @@ impl<ENV> GVm<ENV> {
                 STR => {
                     let (dest, reg1, reg2) = decode3!(self.ip_ptr, wide);
                     let val = self.mk_str(reg1, reg2).map_err(|e| (e, chunk.clone()))?;
-                    set_register!(self, dest as usize, val);
+                    self.set_register(dest as usize, val);
                 }
                 TYPE => {
                     let (dest, val) = decode2!(self.ip_ptr, wide);
                     let val = self.register(val as usize);
                     let t = Value::Keyword(self.intern_static(val.display_type(self)));
-                    set_register!(self, dest as usize, t);
+                    self.set_register(dest as usize, t);
                 }
                 _ => {
                     return Err((VMError::new_vm(format!("Invalid opcode {opcode}")), chunk));

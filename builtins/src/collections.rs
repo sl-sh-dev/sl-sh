@@ -52,17 +52,10 @@ pub fn vec_to_list(vm: &mut SloshVm, registers: &[Value]) -> VMResult<Value> {
         ));
     }
     if let Value::Vector(vhandle) = registers[0] {
-        // Do this so we can use vector as a slice and not allocate a new useless vector instead.
-        // This is safe since we only call alloc_pair and that will not mess with vector.
-        // Note, this also needs register[0] to NOT be garbage collected during a call to alloc_pair,
-        // this should be fine since it is from a register and therefore will be a root.
-        let unsafe_vm: &mut SloshVm = unsafe { (vm as *mut SloshVm).as_mut().unwrap() };
-        let vector = vm.get_vector(vhandle);
-
+        let items = vm.get_vector(vhandle).to_vec();
         let mut last = Value::Nil;
-        for item in vector.iter().rev() {
-            let old_last = last;
-            last = unsafe_vm.alloc_pair(*item, old_last);
+        for item in items.iter().rev() {
+            last = vm.alloc_pair(*item, last);
         }
         Ok(last)
     } else {
@@ -199,9 +192,7 @@ pub fn to_vec(environment: &mut SloshVm, src: Value) -> VMResult<Value> {
 /// Section: core
 #[sl_sh_fn(fn_name = "to-list", takes_env = true)]
 pub fn to_list(environment: &mut SloshVm, src: Value) -> VMResult<Value> {
-    let v = environment.alloc_vector(src.iter_all(environment).collect::<Vec<Value>>());
-    let h = v.get_handle().unwrap();
-    Ok(Value::List(h, 0))
+    Ok(environment.alloc_list(src.iter_all(environment).collect::<Vec<Value>>()))
 }
 
 ///  Usage: (hash-keys hashmap)
